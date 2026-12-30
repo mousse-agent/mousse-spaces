@@ -430,6 +430,28 @@ fn a_new_admission_keeps_its_name_within_64_characters() {
 }
 
 #[test]
+fn a_longer_name_waits_for_every_device_and_a_blank_one_never_passes() {
+    // Past 64 characters, and ten times that.
+    for (op, n) in [("op1", 65), ("op2", 640)] {
+        let (db, mut w) = (db(), World::new());
+        let mut long = consent(&mut w, op);
+        long.admission.name = "n".repeat(n);
+        // A device that has not announced it: refused, nothing registered.
+        assert_eq!(run(&db, &mut w, long.clone()), Err(INVALID));
+        assert!(w.registered.is_empty());
+        // Every device announced it: added, under that name.
+        w.bot_text_uncapped = true;
+        let bot = run(&db, &mut w, long.clone()).unwrap();
+        assert_eq!(w.visible(), [bot]);
+    }
+    let (db, mut w) = (db(), World::new());
+    w.bot_text_uncapped = true;
+    let mut blank = consent(&mut w, "op3");
+    blank.admission.name = " ".repeat(100);
+    assert_eq!(run(&db, &mut w, blank), Err(INVALID));
+}
+
+#[test]
 fn changed_intent_under_the_same_op_conflicts_and_changes_nothing_across_a_restart() {
     let (db, mut w) = (db(), World::new());
     let input = consent(&mut w, "op1");
