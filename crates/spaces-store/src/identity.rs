@@ -362,6 +362,12 @@ mod tests {
             .unwrap();
         assert_eq!(stored, identity(&digest, &records));
         assert_ne!(stored, identity(&digest, &Records::default()));
+        // The first file record raises the floor to files, past W: a build
+        // that reads only W refuses the file, this one opens it.
+        let (_, floor) = crate::version::read(&g.file()).unwrap();
+        assert_eq!(floor, crate::version::FLOOR_FILES);
+        assert!(floor > crate::version::FLOOR_W && !old_build_opens(g.version()));
+        assert!(crate::version::readable(g.version()));
     }
 
     #[test]

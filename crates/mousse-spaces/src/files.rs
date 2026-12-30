@@ -99,7 +99,6 @@ mod tests {
     fn without_the_format_floor_files_are_not_offered() {
         assert!(!super::offered_with(false));
         assert!(super::offered_with(true));
-        // Tests build with `files-unfloored`, so the file tests still run.
         assert!(super::offered());
     }
 }
