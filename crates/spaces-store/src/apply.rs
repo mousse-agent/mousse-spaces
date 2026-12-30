@@ -133,6 +133,7 @@ impl Session<'_> {
                 return Err(Denied.into());
             }
 
+            command.within_name_limits()?;
             let intent = command.intent(expected)?;
             let member_intent = command.member_invite_intent(intent);
             let key = self.key.as_bytes().as_slice();

@@ -112,7 +112,7 @@ pub struct Selection {
 
 impl Selection {
     fn normalize(&mut self) -> Result<(), Error> {
-        self.name = label(&self.name)?;
+        self.name = read_label(&self.name)?;
         if self.name.eq_ignore_ascii_case("general") {
             return Err(Error::NameUnavailable);
         }
@@ -302,6 +302,28 @@ impl Command {
         })
     }
 
+    /// Refuse a name past the writer limits: [`MAX_LABEL_CHARS`], or
+    /// [`rights::MAX_ROLE_NAME`] for a role. [`Self::intent`] checks only
+    /// what every reader needs ([`read_label`]).
+    pub fn within_name_limits(&self) -> Result<(), Error> {
+        let (name, limit) = match self {
+            Self::Admit { display: name, .. }
+            | Self::RegisterBot { name, .. }
+            | Self::RegisterBotFor { name, .. }
+            | Self::RegisterPersonalBot { name, .. }
+            | Self::Rename(name) => (name, MAX_LABEL_CHARS),
+            Self::Create(selection) | Self::Update(_, selection) => {
+                (&selection.name, MAX_LABEL_CHARS)
+            }
+            Self::SaveRole { name, .. } => (name, rights::MAX_ROLE_NAME),
+            _ => return Ok(()),
+        };
+        match read_label(name) {
+            Ok(name) if name.chars().count() > limit => Err(Error::InvalidName),
+            _ => Ok(()),
+        }
+    }
+
     /// Canonicalize before hashing. Receipts are already scoped by Group, key and operation ID.
     pub fn intent(&mut self, expected: u64) -> Result<[u8; 32], Error> {
         if expected > i64::MAX as u64 {
@@ -313,7 +335,7 @@ impl Command {
                 key,
                 admin,
             } => {
-                *display = label(display)?;
+                *display = read_label(display)?;
                 vec![
                     Text("admit".into()),
                     Text(display.clone()),
@@ -322,7 +344,7 @@ impl Command {
                 ]
             }
             Self::RegisterBot { name, key } => {
-                *name = label(name)?;
+                *name = read_label(name)?;
                 vec![
                     Text("bot".into()),
                     Text(name.clone()),
@@ -330,7 +352,7 @@ impl Command {
                 ]
             }
             Self::RegisterBotFor { name, key, owner } => {
-                *name = label(name)?;
+                *name = read_label(name)?;
                 vec![
                     Text("bot.register".into()),
                     Text(name.clone()),
@@ -339,7 +361,7 @@ impl Command {
                 ]
             }
             Self::RegisterPersonalBot { name, key } => {
-                *name = label(name)?;
+                *name = read_label(name)?;
                 vec![
                     Text("bot.personal".into()),
                     Text(name.clone()),
@@ -389,7 +411,7 @@ impl Command {
                 vec![Text("admin".into()), bytes(member), Uint(*admin as u64)]
             }
             Self::Rename(name) => {
-                *name = label(name)?;
+                *name = read_label(name)?;
                 vec![Text("rename".into()), Text(name.clone())]
             }
             Self::AllowChannelCreation(value) => vec![Text("channels".into()), Uint(*value as u64)],
@@ -425,7 +447,7 @@ impl Command {
                 name,
                 members,
             } => {
-                *name = rights::role_name(name)?;
+                *name = read_label(name)?;
                 rights::normalize_ids(members, rights::MAX_NAMED)?;
                 vec![
                     Text("role.save".into()),
