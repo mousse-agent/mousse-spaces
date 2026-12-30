@@ -8447,7 +8447,8 @@ async fn a_personal_bot_asked_by_another_bot_needs_both_people_in_its_grant() {
 /// The connections one `groups.rights.read` of the owner's own personal bot
 /// opens, its waiting agreements included. The agreements are judged at the
 /// rights version the read itself shows, so the bot's rights are not read a
-/// second time.
+/// second time, and the sealed read runs on one connection. A connection
+/// lost during that read fails the read, and the next read is whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owners_rights_read_reads_the_bots_rights_once() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
@@ -8488,11 +8489,80 @@ async fn an_owners_rights_read_reads_the_bots_rights_once() {
     assert_eq!(rights["personal"], true, "{rights}");
     assert_eq!(rights["version"], first["version"], "{rights}");
     assert_eq!(rights["agreements"], first["agreements"], "{rights}");
-    // The owner's sealed read (6), then its agreements: the owner stream (1),
-    // the owner's term on both sides of the policy read (2), and the policy
-    // read itself (5). Before, the sealed read ran again for the version (6).
-    assert_eq!(opened, 14, "connections opened by one groups.rights.read");
+    // The owner's sealed read on one connection (1), then its agreements:
+    // the owner stream (1), the owner's term on both sides of the policy read
+    // (2), and the policy read itself (5).
+    assert_eq!(opened, 9, "connections opened by one groups.rights.read");
 
+    // The sealed read's connection closes partway: an error, never part of
+    // a read.
+    relay.cut(Relay::REPLY + 6);
+    let cut = ask(&mut p, "groups.rights.read", &at);
+    assert!(cut["result"].is_null(), "{cut}");
+    assert!(cut["error"].is_string(), "{cut}");
+    let again = ask(&mut p, "groups.rights.read", &at)["result"].clone();
+    assert_eq!(again, rights);
+
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A member removed while their `groups.rights.read` is under way: the
+/// session was opened before the removal, and the server refuses every
+/// later phase on it. The read is that refusal, never an earlier answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_removed_during_a_rights_read_gets_the_refusal() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let (store, g, kim, lee, role) = agreement_group(root.path());
+    let (e, stop, task, relay) = serve_relayed(store).await;
+    let owner_profile = tempfile::tempdir().unwrap();
+    let dir = owner_profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watched = p.call(
+        "groups.watch",
+        &json!({"groupId":handle,"channelIds":[hex::encode(g.general)]}),
+    );
+    assert!(watched["result"].is_object(), "{watched}");
+    let bot = admit_notes(&mut p, &handle, &g, kim, lee, role);
+
+    // Kim, in Design, reads the bot's rights.
+    let kim_profile = tempfile::tempdir().unwrap();
+    let kim_dir = kim_profile.path();
+    #[cfg(unix)]
+    protect(kim_dir, 0o700);
+    provision(kim_dir, &e, 10, &[(g.group, 4)]);
+    let mut k = Pipe::start(kim_dir);
+    k.hello();
+    let kim_handle = k.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let at = json!({"groupId":kim_handle,"botId":hex::encode(bot)});
+    let read = k.call("groups.rights.read", &at);
+    assert!(read["result"].is_object(), "{read}");
+
+    // The login reply is held while Mina removes Kim.
+    relay.hold(Relay::REPLY, std::time::Duration::from_secs(5));
+    k.write("groups.rights.read", &at);
+    relay.wait_for_hold().await;
+    let mina_key = key(3);
+    let mut mina = e.open(&mina_key, g.group).await.unwrap();
+    let remove = Action::RemoveMember(kim);
+    mina.command([0x71; 16], remove).await.unwrap();
+    let refused = loop {
+        let frame = k.next_frame();
+        if frame.get("re") == Some(&json!(k.1)) {
+            break frame;
+        }
+    };
+    assert!(refused["result"].is_null(), "{refused}");
+    assert!(refused["error"].is_string(), "{refused}");
+
+    drop(mina);
+    close(k);
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

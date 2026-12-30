@@ -4,7 +4,7 @@
 //! shown only to the owner and admins; the server sends anyone else just
 //! whether they may ask, and this maps it to the contract's shape.
 
-use super::{commands, connect, fixed, object, Profile};
+use super::{commands, connect, fixed, object, private::Session, Profile};
 use crate::{Failure, Result, INVALID};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -229,9 +229,9 @@ fn late(handle: &str, revision: u64) -> bool {
         .is_ok_and(|seen| seen.get(handle).is_some_and(|at| revision < *at))
 }
 
-async fn rights_of(profile: &mut Profile, group: &str, bot_hex: &str) -> Result<Value> {
+/// The server's projection of `bot`'s rights, read on `client`.
+async fn rights_on(client: &mut Session<'_>, group: &str, bot_hex: &str) -> Result<Value> {
     let bot = fixed::<16>(bot_hex)?;
-    let mut client = connect(&profile.groups, group).await?;
     if !client.supports_roles() {
         return Err(UNSUPPORTED);
     }
@@ -288,12 +288,17 @@ pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
         }
         return super::personal_io::runner_read(profile, &req.group_id, &req.bot_id).await;
     }
+    // One connection for the whole read: each phase asks the server again
+    // on it, and a failure in any phase fails the read.
+    let id = fixed::<16>(&req.bot_id)?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
     // The owner of a personal bot reads its sealed record; anyone else gets
     // the server's projection, which never carries a personal bot's holders.
-    if owns_personal(profile, &req.group_id, &req.bot_id).await? {
-        return super::personal_io::owner_read(profile, &req.group_id, &req.bot_id).await;
+    if owns_personal_on(&mut client, id).await? {
+        let read = super::personal_io::OwnerRead::prepare(profile, &req.group_id)?;
+        return read.run(&mut client, &req.group_id, &req.bot_id).await;
     }
-    rights_of(profile, &req.group_id, &req.bot_id).await
+    rights_on(&mut client, &req.group_id, &req.bot_id).await
 }
 
 /// Whether `bot` is this member's own personal bot, by the server's signed
@@ -301,6 +306,11 @@ pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
 pub(super) async fn owns_personal(profile: &mut Profile, group: &str, bot: &str) -> Result<bool> {
     let id = fixed::<16>(bot)?;
     let mut client = connect(&profile.groups, group).await?;
+    owns_personal_on(&mut client, id).await
+}
+
+/// [`owns_personal`], read on `client`.
+async fn owns_personal_on(client: &mut Session<'_>, id: Id) -> Result<bool> {
     if !client.supports_personal() {
         return Ok(false);
     }
@@ -435,7 +445,8 @@ pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Va
         Some(Action::SetAnswerRight { bot, right }),
     )
     .await?;
-    confirmed(rights_of(profile, &req.group_id, &req.bot_id).await?)
+    let mut client = connect(&profile.groups, &req.group_id).await?;
+    confirmed(rights_on(&mut client, &req.group_id, &req.bot_id).await?)
 }
 
 /// The permission methods this client implements at all.
