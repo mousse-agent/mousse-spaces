@@ -831,3 +831,38 @@ async fn existing_operations_answer_only_their_earlier_codes() {
         "unreachable"
     );
 }
+
+/// `groups.features` with `"accountDevices": true` adds `accountDevices`:
+/// whether this Group's server echoed `account-devices`. Without the opt-in
+/// the reply is exactly as before, and a malformed opt-in is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn features_report_account_devices_only_when_asked() {
+    async fn features(w: &mut World, input: Value) -> Result<Value, &'static str> {
+        w.desktop
+            .request(Operation::Features, &input.to_string())
+            .await
+            .map_err(|e| e.code())
+    }
+    for (accounts, echoed) in [(true, true), (false, false)] {
+        let mut w = World::new(accounts).await;
+        // Read before `features` borrows `w` mutably.
+        let handle = w.handle.clone();
+        let plain = features(&mut w, json!({"groupId":handle})).await.unwrap();
+        assert!(plain.get("accountDevices").is_none());
+        let asked = features(&mut w, json!({"groupId":handle,"accountDevices":true}))
+            .await
+            .unwrap();
+        assert_eq!(asked["accountDevices"], json!(echoed));
+        // The opt-in adds that one key and changes nothing else.
+        let mut without = asked.clone();
+        without.as_object_mut().unwrap().remove("accountDevices");
+        assert_eq!(without, plain);
+        let off = features(&mut w, json!({"groupId":handle,"accountDevices":false}))
+            .await
+            .unwrap();
+        assert_eq!(off, plain);
+        // Not a boolean: refused, as the other opt-ins are.
+        let bad = json!({"groupId":handle,"accountDevices":"yes"});
+        assert_eq!(features(&mut w, bad).await.unwrap_err(), "invalid_request");
+    }
+}
