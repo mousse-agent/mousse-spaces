@@ -49,7 +49,7 @@ the one before it is in.
 | Personal bot about (2,000) and skills (256) | S1 within one entry; beyond it, S2 |
 | Private reply length inside the seal (16 KiB), owner entry size (32 KiB) | S2 |
 | Group bot about / skills (4,096 B / 64) | R (dead check; Group bot descriptions are not stored, decision 8) |
-| **Visible names (120 characters), role names (64)** | **Remain: product rule or cap? (decision 5)** |
+| Visible names (120 characters), role names (64) | Names stage, `long-names-v1` (section 5, decided: cap, goes) |
 
 **Compatibility.**
 - Old readers never get an item their decoder refuses. They get a legacy-readable form, "unreadable", or
@@ -85,7 +85,7 @@ the one before it is in.
 2. The degrade rule (section 4).
 3. Messages over 16 KiB: Option A (recommended), B or C (section 6).
 4. The format floor per stage and its rollback consequence (section 7.4).
-5. 120-character names and 64-character role names: product rule (stay) or cap (go).
+5. 120-character names and 64-character role names: decided, a cap; it goes (section 5, Names).
 6. Sealed records: device and epoch abilities records, with an epoch-level marker and no per-reply marker
    (section 8.1).
 7. Recovery policy for old devices in sealed conversations: rekey to legacy (recommended) or exclude until
@@ -415,6 +415,31 @@ What the server sends a connection without `unbounded-v1`:
 | Requests chain over the old step or receiver counts | `update_required` |
 | `role.list` / `right.read` over 64 roles or 1,024 names; `private.list` over 1,024 people | `update_required`; declared readers get the paged form |
 | `channel.info` lists or unpaged `bot.pending` over 256 | unchanged: `update_required` (already) |
+
+### Names: no character limit (`long-names-v1`)
+
+Owner decision 5: the 120-character name limit (Group, channel, display and bot names) and the 64-character role
+name limit go. What stays: a name is trimmed, NFC, not empty, has no control characters and is at most
+`MAX_LABEL_BYTES` (4,096 B), which keeps a row inside its frame.
+
+Old readers refuse a longer name for the whole reply: `wire::name` in channel, member and bot rows, `role.list`,
+and `group.info` (**reply**; on the bridge the call fails). Desktop's own reader also refuses one
+(`src/mms/groups/validation.ts`, `name`), and a refused reply there stops the session, as the watch `limits`
+field did (#206). Old readers also refuse a directory page with a cursor and fewer rows than asked, so a server
+cannot shorten a page for them. So, in order:
+
+1. Readers (Rust): any `read_label` name in replies; a directory page may be short if it ends at its cursor.
+   Writers and server-side request checks keep the old limits. No behaviour change.
+2. The bridge declares `long-names-v1` in `hello` only for a host that opted in (a session-level flag, like
+   `limits` in section 9.3). A host opts in once its own readers and inputs take long names.
+3. Server: to a connection without `long-names-v1`, a name over the old limit goes in a legacy form (the
+   first 119 characters and `…`, 63 for roles), so its pages keep the old byte bound and full length. Such a
+   connection writing back exactly the legacy form of the current name keeps the current name (no silent
+   rename from an old client's edit). To a `long-names-v1` connection, directory pages fill only as far as
+   their frame holds. The server echoes `long-names-v1` once this is in.
+4. Writers: the server accepts a longer name only on a connection that declared `long-names-v1`; clients
+   write one only where the server echoed it. `unbounded-v1` is not reused: today's `unbounded-v1` clients
+   still refuse long names.
 
 ## 6. Messages over 16 KiB (Stage L, `long-body-v1`)
 
@@ -928,7 +953,6 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
 | `PURPOSE_MAX`, `ENVELOPE_MAX`, pass lifetime and skew | Auth bounds on a pass signed by the issuer |
 | `answer::MAX` 1,024 B | Fixed fields of one signed envelope |
 | `MAX_ABILITY` 32 B, `BOT_LOOK_MAX` 64 B, `MAX_LABEL_BYTES` 4,096 B | Identifier formats |
-| 120-character visible name, 64-character role name | Owner decision 5: product rule or cap |
 | Locator `MAX_INPUT` 4,096 B | Input format, not protocol |
 | `hello` field 2 `[1]`, Frame field 1 = 1, `mousse.spaces.v1` | Version markers; behaviour changes go through feature names |
 | Creator pairing `MAX_ATTEMPTS` 5 | Anti-guessing bound on a short secret |

@@ -1,6 +1,6 @@
 //! Member-facing reads. Requests are closed maps, responses allow extensions.
 use super::{
-    bytes, count, ensure, flag, name, optional_id, pack, read_ids, text, Fields, Invalid, Result,
+    bytes, count, ensure, flag, optional_id, pack, read_ids, shown, text, Fields, Invalid, Result,
     Value, Value::*,
 };
 use crate::{ids, Id};
@@ -112,8 +112,10 @@ impl<T: Item> Page<T> {
             }
             items.push(item);
         }
+        // A page with more after it ends at its cursor. It may hold fewer than
+        // `limit` rows: a server fills a page only as far as its frame allows.
         if let Some(id) = next {
-            ensure(items.len() as u64 == limit && items.last().map(T::id) == Some(id))?;
+            ensure(items.last().map(T::id) == Some(id))?;
         }
         Ok(Self {
             items,
@@ -157,7 +159,7 @@ impl Item for ChannelSummary {
         Map(fields)
     }
     fn decode(mut f: Fields) -> Result<Self> {
-        let name = name(&mut f, 2)?;
+        let name = shown(&mut f, 2)?;
         let is_general = flag(&mut f, 3)?;
         ensure(is_general == name.eq_ignore_ascii_case("general"))?;
         Ok(Self {
@@ -202,7 +204,7 @@ impl Item for Member {
         ensure(matches!(role.as_str(), "owner" | "admin" | "member"))?;
         Ok(Self {
             id: f.fixed(1)?,
-            name: name(&mut f, 2)?,
+            name: shown(&mut f, 2)?,
             role,
         })
     }
@@ -268,7 +270,7 @@ impl Item for Bot {
         };
         Ok(Self {
             id: f.fixed(1)?,
-            name: name(&mut f, 2)?,
+            name: shown(&mut f, 2)?,
             owner_member_id: f.fixed(3)?,
             online,
             look,

@@ -81,6 +81,9 @@ fn page_bounds_progress_and_response_extensions() {
     assert!(decode(vec![row(1), row(1)], 1).is_err());
     assert!(decode(vec![row(1), row(2), row(3)], 3).is_err());
     assert!(decode(vec![], 1).is_err());
+    // A short page still ends at its cursor (a server fills to its frame).
+    assert!(decode(vec![row(1)], 1).is_ok());
+    assert!(decode(vec![row(1)], 2).is_err());
     let max_look = format!(
         "v1|{}|{}|{}|{}|{}",
         "a".repeat(12),
@@ -179,5 +182,49 @@ fn a_roster_bot_reads_kind_only_as_one() {
         items.retain(|(k, _)| *k != 7);
         items.push((7, bad));
         assert!(Bot::decode(fields(&pack(items))).is_err());
+    }
+}
+
+#[test]
+fn names_past_the_old_writer_limit_read_in_every_list() {
+    let long = "n".repeat(crate::MAX_LABEL_CHARS + 1);
+    assert!(crate::label(&long).is_err());
+    let channel = |name: &str| ChannelSummary {
+        id: [1; 16],
+        name: name.into(),
+        is_general: false,
+        head: 0,
+        floor: 0,
+        max_read: None,
+    };
+    let member = |name: &str| Member {
+        id: [1; 16],
+        name: name.into(),
+        role: "member".into(),
+    };
+    let bot = |name: &str| Bot {
+        id: [1; 16],
+        name: name.into(),
+        owner_member_id: [5; 16],
+        online: false,
+        look: None,
+        inactive: false,
+        personal: false,
+    };
+    let row = |v: Value| Fields::from_value(v).unwrap();
+    assert_eq!(
+        ChannelSummary::decode(row(channel(&long).encode())).unwrap(),
+        channel(&long)
+    );
+    assert_eq!(
+        Member::decode(row(member(&long).encode())).unwrap(),
+        member(&long)
+    );
+    assert_eq!(Bot::decode(row(bot(&long).encode())).unwrap(), bot(&long));
+    let over = "n".repeat(crate::MAX_LABEL_BYTES + 1);
+    for bad in ["", "a\nb", " padded", over.as_str()] {
+        assert!(ChannelSummary::decode(row(channel(bad).encode())).is_err());
+        assert!(Member::decode(row(member(bad).encode())).is_err());
+        assert!(Bot::decode(row(bot(bad).encode())).is_err());
     }
 }

@@ -17,7 +17,7 @@ mod signer;
 pub mod unread;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
-use crate::{label, Id, PublicKey, Selection};
+use crate::{label, read_label, Id, PublicKey, Selection};
 pub use mousse_net_core::cbor::{Fields, Value};
 use mousse_net_core::{
     cbor::{encode, FieldError},
@@ -169,9 +169,16 @@ pub fn flag(f: &mut Fields, n: u64) -> Result<bool> {
         _ => Err(Invalid),
     }
 }
+/// A name a client writes: the writer's [`label`] rule.
 fn name(f: &mut Fields, n: u64) -> Result<String> {
     let s = f.text(n)?;
     ensure(label(&s).map_err(|_| Invalid)? == s)?;
+    Ok(s)
+}
+/// A name a server sends: any [`read_label`], so a longer name still reads.
+fn shown(f: &mut Fields, n: u64) -> Result<String> {
+    let s = f.text(n)?;
+    ensure(read_label(&s).map_err(|_| Invalid)? == s)?;
     Ok(s)
 }
 fn sign(record: Vec<u8>, k: &SoftwareKey) -> Vec<u8> {
@@ -1838,6 +1845,26 @@ mod tests {
     }
 
     #[test]
+    fn writers_keep_the_name_limit_while_readers_take_any_length() {
+        let field = |s: &str| Fields::decode(&pack(vec![(1, text(s))])).unwrap();
+        let long = "a".repeat(crate::MAX_LABEL_CHARS + 1);
+        assert!(name(&mut field(&long), 1).is_err());
+        assert_eq!(shown(&mut field(&long), 1).unwrap(), long);
+        let widest = "🦀".repeat(crate::MAX_LABEL_BYTES / 4);
+        assert_eq!(shown(&mut field(&widest), 1).unwrap(), widest);
+        // Not trimmed, not NFC, empty, control characters or over the byte bound.
+        for bad in [
+            " a",
+            "Cafe\u{301}",
+            "",
+            "a\u{1b}b",
+            &"a".repeat(crate::MAX_LABEL_BYTES + 1),
+        ] {
+            assert!(shown(&mut field(bad), 1).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn applicant_proof_binds_id_and_operation_even_if_both_labels_are_rewritten() {
         let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
         let challenge = |n| Challenge {
@@ -1955,7 +1982,7 @@ mod tests {
 /// that echo [`FEATURE_ROLES`].
 pub mod roles {
     use super::{bytes, ensure, pack, read_ids, sorted_ids, text, Fields, Invalid, Result, Value};
-    use crate::rights::{role_name, AnswerRight, Role, MAX_NAMED, MAX_ROLES};
+    use crate::rights::{AnswerRight, Role, MAX_NAMED, MAX_ROLES};
     use crate::Id;
     use Value::*;
 
@@ -2007,7 +2034,7 @@ pub mod roles {
             for item in items {
                 let mut r = Fields::from_value(item).map_err(|_| Invalid)?;
                 let id = r.fixed(1)?;
-                let name = role_name(&r.text(2)?).map_err(|_| Invalid)?;
+                let name = crate::read_label(&r.text(2)?).map_err(|_| Invalid)?;
                 let members = read_ids(&mut r, 3, MAX_NAMED)?;
                 // One join revision per member, in the members' order.
                 let joined = match r.optional(4) {
@@ -2145,6 +2172,31 @@ pub mod roles {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_role_name_past_the_old_writer_limit_reads() {
+            let long = "r".repeat(crate::rights::MAX_ROLE_NAME + 1);
+            assert!(crate::rights::role_name(&long).is_err());
+            let list = |name: String| RoleList {
+                revision: 1,
+                roles: vec![Role {
+                    id: [1; 16],
+                    name,
+                    members: vec![],
+                    joined: vec![],
+                }],
+            };
+            let read =
+                |name: String| RoleList::decode(Fields::decode(&list(name).encode()).unwrap());
+            assert_eq!(read(long.clone()).unwrap(), list(long));
+            for bad in [
+                String::new(),
+                "a\u{0}b".into(),
+                "a".repeat(crate::MAX_LABEL_BYTES + 1),
+            ] {
+                assert!(read(bad).is_err());
+            }
+        }
 
         #[test]
         fn replies_read_back_and_unset_differs_from_nobody() {

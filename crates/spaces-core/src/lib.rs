@@ -56,12 +56,28 @@ pub enum Error {
     Conflict,
 }
 
+/// The most characters a name may have when written. Readers accept any
+/// [`read_label`]; writers keep this until every reader announces long names.
+pub const MAX_LABEL_CHARS: usize = 120;
+
+/// A name as written: a [`read_label`] of at most [`MAX_LABEL_CHARS`] characters.
 pub fn label(raw: &str) -> Result<String, Error> {
+    let name = read_label(raw)?;
+    if name.chars().count() > MAX_LABEL_CHARS {
+        return Err(Error::InvalidName);
+    }
+    Ok(name)
+}
+
+/// A name as read: trimmed, NFC, not empty, without control characters and
+/// at most [`MAX_LABEL_BYTES`], which keeps a row inside its frame. No
+/// character count: a longer name from a newer writer is still read.
+pub fn read_label(raw: &str) -> Result<String, Error> {
     if raw.len() > MAX_LABEL_BYTES || raw.chars().any(char::is_control) {
         return Err(Error::InvalidName);
     }
     let name: String = raw.trim().nfc().collect();
-    if !(1..=120).contains(&name.chars().count()) {
+    if name.is_empty() {
         return Err(Error::InvalidName);
     }
     Ok(name)
@@ -442,6 +458,12 @@ mod tests {
         assert!(label(&"🦀".repeat(120)).is_ok());
         for bad in [" ", "a\nb", &"a".repeat(121)] {
             assert_eq!(label(bad), Err(Error::InvalidName));
+        }
+        // Readers take any length that fits the byte bound, nothing else more.
+        assert_eq!(read_label(&"a".repeat(121)), Ok("a".repeat(121)));
+        assert!(read_label(&"🦀".repeat(MAX_LABEL_BYTES / 4)).is_ok());
+        for bad in [" ", "\t", "a\u{7f}b", &"a".repeat(MAX_LABEL_BYTES + 1)] {
+            assert_eq!(read_label(bad), Err(Error::InvalidName));
         }
         let mut spec = Selection {
             name: "GENERAL".into(),
