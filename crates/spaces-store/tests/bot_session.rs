@@ -1880,3 +1880,147 @@ fn a_bot_reads_the_files_of_the_message_that_mentions_it_and_no_others() {
     assert!(page.rows.iter().all(|r| r.files.is_some()));
     assert!(jo.file_read(a.design, [21; 16], 0, 0, now).is_ok());
 }
+
+// ---- Bots asking bots past the old 32 mentions -------------------------------
+
+/// The key of bot `n` that [`Atlas::many_bots`] registers.
+fn many_key(n: u16) -> SoftwareKey {
+    let mut secret = [0x40; 32];
+    secret[..2].copy_from_slice(&n.to_be_bytes());
+    SoftwareKey::from_secret_bytes(&secret).unwrap()
+}
+
+/// A signed message of `k` (member `member`) naming `mentions`: the first 32
+/// in its annotation (with `bot` for a bot's reply), the rest in its
+/// mentions extension.
+fn extended(
+    a: &Atlas,
+    k: &SoftwareKey,
+    member: Id,
+    id: u8,
+    mentions: Vec<Id>,
+    bot: Option<Id>,
+) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
+    let raw = Message {
+        group: a.group,
+        channel: a.general,
+        id: [id; 16],
+        member,
+        author: k.public_key(),
+        created: 1,
+        text: format!("Message {id}"),
+    }
+    .signed(k)
+    .unwrap();
+    let (head, rest) = wire::mentions::split(mentions);
+    let meta = Meta::for_message(&raw, head, bot)
+        .unwrap()
+        .signed_with(k)
+        .unwrap();
+    let extension = (!rest.is_empty()).then(|| {
+        wire::mentions::Mentions::for_message(&raw, &meta, rest)
+            .unwrap()
+            .signed_with(k)
+            .unwrap()
+    });
+    (raw, meta, extension)
+}
+
+#[test]
+fn a_bots_reply_naming_more_than_32_bots_starts_each_once_across_both_records() {
+    let a = atlas();
+    a.grant(a.build, 30);
+    a.grant(a.notes, 31);
+    let mut others: Vec<(Id, SoftwareKey)> = (0..40u16)
+        .map(|n| {
+            let k = many_key(n);
+            (Id::default(), k)
+        })
+        .collect();
+    a.many_bots(40);
+    for (n, (id, k)) in others.iter_mut().enumerate() {
+        *id = a
+            .store
+            .bot(&proof(a.group, k, Login::Bot))
+            .unwrap()
+            .identity()
+            .unwrap()
+            .bot;
+        a.grant(*id, 100 + n as u8);
+    }
+    others.sort_by_key(|(id, _)| *id);
+    let ids: Vec<Id> = others.iter().map(|(id, _)| *id).collect();
+    // Jo asks Build and the 32 lowest of the others: one of them is named
+    // only in the extension of Jo's message.
+    let mut root = vec![a.build];
+    root.extend_from_slice(&ids[..32]);
+    let (raw, meta, ext) = extended(&a, &key(JO), a.jo, 1, root, None);
+    assert!(ext.is_some());
+    a.person(JO)
+        .send_extended(&raw, Some(&meta), ext.as_deref(), 1)
+        .unwrap();
+    // Build names everyone, itself too: 42 bots across both records. The
+    // eight highest others are in its extension.
+    let mut all = ids.clone();
+    all.extend([a.notes, a.build]);
+    let (raw, meta, ext) = extended(&a, &key(BUILD), a.jo, 2, all.clone(), Some(a.build));
+    let (_, rest) = wire::mentions::split(all.clone());
+    assert!(ids[32..].iter().all(|b| rest.contains(b)));
+    let build = a.bot(BUILD);
+    build
+        .send_extended(&raw, &meta, ext.as_deref(), Some([1; 16]), None, None, 1)
+        .unwrap();
+    let bots_rows = |k: &SoftwareKey| -> Vec<(u64, Option<Id>, bool)> {
+        a.store
+            .bot(&proof(a.group, k, Login::Bot))
+            .unwrap()
+            .mentions_with(0, 12, true)
+            .unwrap()
+            .iter()
+            .filter(|m| m.ask.is_some())
+            .map(|m| {
+                let root = m
+                    .ask
+                    .as_ref()
+                    .map(|x| Message::verify(&x.root).unwrap().0.id);
+                (m.cursor, root, m.allowed)
+            })
+            .collect()
+    };
+    // Named by Jo's message, in either record: never again by Build.
+    for (_, k) in &others[..32] {
+        assert!(bots_rows(k).is_empty());
+    }
+    // The rest, named only in Build's extension, start once, under Jo's.
+    for (_, k) in &others[32..] {
+        let rows = bots_rows(k);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, Some([1; 16]));
+        assert!(rows[0].2);
+    }
+    assert_eq!(a.asks(NOTES).len(), 1);
+    // Notes names them all again, and Build: nothing new for anyone.
+    let (raw, meta, ext) = extended(&a, &key(NOTES), a.jo, 3, all.clone(), Some(a.notes));
+    a.bot(NOTES)
+        .send_extended(&raw, &meta, ext.as_deref(), Some([2; 16]), None, None, 1)
+        .unwrap();
+    for (_, k) in &others[32..] {
+        assert_eq!(bots_rows(k).len(), 1);
+    }
+    assert_eq!(a.asks(BUILD), [(1, None, true)]);
+    // A right revoked for one named only in the extension stops its answer;
+    // another one's commits.
+    let (t, tk) = &others[32];
+    a.by(MINA, 90, a.right(*t, false, vec![], vec![])).unwrap();
+    assert!(!bots_rows(tk)[0].2);
+    let answer = |k: &SoftwareKey, bot: Id, id: u8| {
+        let (raw, meta, _) = extended(&a, k, a.jo, id, vec![], Some(bot));
+        a.store
+            .bot(&proof(a.group, k, Login::Bot))
+            .unwrap()
+            .send(&raw, &meta, Some([2; 16]), 1)
+    };
+    assert!(denied(answer(tk, *t, 4)));
+    let (u, uk) = &others[33];
+    answer(uk, *u, 5).unwrap();
+}
