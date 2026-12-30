@@ -24,3 +24,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+# rustc 1.96 does not finish building spaces-store with the default release
+# profile (16 codegen units with thin-local LTO): since #191 the release build
+# stalls past 40 minutes, while one codegen unit or opt-level 2 builds it in
+# about a minute. The store waits on SQLite and the disk, so one optimization
+# level less costs it next to nothing at run time. Drop this once the
+# toolchain moves past 1.96.
+[profile.release.package.spaces-store]
+opt-level = 2
