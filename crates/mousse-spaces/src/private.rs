@@ -324,6 +324,7 @@ pub(crate) fn devices(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) 
                 device: d.device,
                 seal,
                 proof: d.proof,
+                abilities: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
