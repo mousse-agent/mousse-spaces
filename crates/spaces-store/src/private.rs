@@ -240,7 +240,7 @@ fn tables(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn exists(db: &Connection) -> Result<bool> {
+pub(crate) fn exists(db: &Connection) -> Result<bool> {
     crate::bots::has_table(db, "private_conversations")
 }
 
@@ -480,7 +480,7 @@ pub(crate) fn clear_pending(db: &Connection, member: Id) -> Result<()> {
     Ok(())
 }
 
-fn current_epoch(db: &Connection, id: Id) -> Result<u64> {
+pub(crate) fn current_epoch(db: &Connection, id: Id) -> Result<u64> {
     counter(db.query_row(
         "SELECT epoch FROM private_conversations WHERE id=?",
         [id],
@@ -514,7 +514,7 @@ fn ids(blob: &[u8]) -> Result<Vec<Id>> {
 }
 
 /// The current readers and bots, each sorted.
-fn members(db: &Connection, id: Id) -> Result<(Vec<Id>, Vec<Id>)> {
+pub(crate) fn members(db: &Connection, id: Id) -> Result<(Vec<Id>, Vec<Id>)> {
     let list = |sql: &str| -> Result<Vec<Id>> {
         let mut q = db.prepare(sql)?;
         let rows = q.query_map([id], |r| r.get::<_, Id>(0))?;
@@ -529,7 +529,7 @@ fn members(db: &Connection, id: Id) -> Result<(Vec<Id>, Vec<Id>)> {
 /// The enrolled seal keys of the unrevoked devices of `readers`, sorted and
 /// without repeats. A bot reads on its owner's devices, and its owner is a
 /// reader, so this is every device a key record must be sealed to.
-fn recipients(db: &Connection, readers: &[Id]) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn recipients(db: &Connection, readers: &[Id]) -> Result<Vec<Vec<u8>>> {
     if !crate::bots::has_table(db, "private_seal_keys")? {
         return Ok(Vec::new());
     }
@@ -588,7 +588,7 @@ fn store_key(db: &Connection, id: Id, epoch: u64, key: &EpochKey) -> Result<()> 
         };
     }
     if let Some(mark) = &key.abilities {
-        crate::private_abilities::store_mark(db, id, integer(epoch)?, mark)?;
+        crate::private_abilities::store_mark(db, id, integer(epoch)?, mark, &devices)?;
     }
     db.execute(
         "INSERT INTO private_keys VALUES(?,?,?,?,?)",
@@ -1253,7 +1253,7 @@ impl Session<'_> {
                     r.get::<_, Vec<u8>>(3)?,
                 ))
             })?;
-            let mut keys = Vec::new();
+            let mut keys: Vec<PrivateKey> = Vec::new();
             for row in rows {
                 let (at, readers, bots, record) = row?;
                 let mine = match &actor {
@@ -1267,6 +1267,15 @@ impl Session<'_> {
                         record,
                         abilities: mark.map(|m| m.signed),
                     });
+                }
+            }
+            // A device sealed to a capable epoch it no longer reads gets
+            // `update_required` for the page, never a page it can't open.
+            if let Principal::Person { device, .. } = &actor {
+                for k in keys.iter().filter(|k| k.abilities.is_some()) {
+                    if crate::private_abilities::downgraded(db, id, integer(k.epoch)?, *device)? {
+                        return Err(crate::Error::UpdateRequired);
+                    }
                 }
             }
             Ok(PrivateOpen {
@@ -1554,12 +1563,7 @@ pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
 /// epoch is counted in `private_device_epochs` and left out of it.
 fn devices_changed(db: &Connection, member: Id) -> Result<()> {
     if exists(db)? {
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS private_device_epochs (
-                conversation BLOB PRIMARY KEY CHECK(length(conversation)=16),
-                bumps INTEGER NOT NULL CHECK(bumps>0)
-             ) STRICT;",
-        )?;
+        device_epochs_table(db)?;
         db.execute(
             "INSERT INTO private_device_epochs
                 SELECT conversation, 1 FROM private_readers WHERE member=?
@@ -1573,6 +1577,29 @@ fn devices_changed(db: &Connection, member: Id) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn device_epochs_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS private_device_epochs (
+            conversation BLOB PRIMARY KEY CHECK(length(conversation)=16),
+            bumps INTEGER NOT NULL CHECK(bumps>0)
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// Move conversation `id` to a new epoch for a change of its devices alone
+/// (abilities that no longer cover its epoch, 8.3): the readers did not
+/// change, so neither does the audience version.
+pub(crate) fn advance_for_devices(db: &Connection, id: Id) -> Result<()> {
+    device_epochs_table(db)?;
+    db.execute(
+        "INSERT INTO private_device_epochs VALUES(?,1)
+         ON CONFLICT(conversation) DO UPDATE SET bumps=bumps+1",
+        [id],
+    )?;
+    advance(db, id)
 }
 
 /// The audience version: the epoch less the epochs only devices started. It

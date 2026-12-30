@@ -17,8 +17,14 @@
 //! ([`EpochMark`]), kept beside its key record: it is taken only when every
 //! device the key record is sealed to has all of them in its effective set,
 //! and a send into that epoch is refused (`readers_changed`) once any of
-//! them no longer has. Advancing such epochs when a device's abilities
-//! shrink comes next (8.3).
+//! them no longer has.
+//!
+//! Recovery (8.3): in the transaction that shrinks a device's effective
+//! abilities (a withdrawal, or a newer declaration with fewer names), every
+//! conversation its member reads whose current epoch those abilities no
+//! longer cover moves to a new epoch, so the next sender seals again. A new
+//! seal key already moves them all. A device sealed to a capable epoch it
+//! no longer reads gets `update_required` for a page with that epoch.
 //!
 //! The first declaration or epoch record raises the Group file's floor to
 //! [`crate::version::FLOOR_S`], so no older build serves the file without
@@ -99,6 +105,12 @@ fn epoch_table(db: &Connection) -> Result<()> {
             signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 4096),
             required TEXT NOT NULL,
             PRIMARY KEY(conversation, epoch)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS private_epoch_devices (
+            conversation BLOB NOT NULL CHECK(length(conversation)=16),
+            epoch INTEGER NOT NULL CHECK(epoch>0),
+            seal_key BLOB NOT NULL,
+            PRIMARY KEY(conversation, epoch, seal_key)
          ) STRICT;",
     )?;
     Ok(())
@@ -152,8 +164,14 @@ pub(crate) fn mark_of(db: &Connection, id: Id, epoch: i64) -> Result<Option<Epoc
 }
 
 /// Keep `mark` beside the key record of `epoch`, in the transaction that
-/// stores that record.
-pub(crate) fn store_mark(db: &Connection, id: Id, epoch: i64, mark: &EpochMark) -> Result<()> {
+/// stores that record, with the seal keys it is sealed to.
+pub(crate) fn store_mark(
+    db: &Connection,
+    id: Id,
+    epoch: i64,
+    mark: &EpochMark,
+    devices: &[Vec<u8>],
+) -> Result<()> {
     if mark.signed.is_empty() || mark.required.is_empty() {
         return Err(Denied.into());
     }
@@ -165,17 +183,75 @@ pub(crate) fn store_mark(db: &Connection, id: Id, epoch: i64, mark: &EpochMark) 
         "INSERT INTO private_epoch_abilities VALUES(?,?,?,?)",
         params![id, epoch, mark.signed, join(&mark.required)],
     )?;
+    let mut q = db.prepare("INSERT OR IGNORE INTO private_epoch_devices VALUES(?,?,?)")?;
+    for seal_key in devices {
+        q.execute(params![id, epoch, seal_key])?;
+    }
     crate::version::raise(db, crate::version::FLOOR_S)
+}
+
+/// Whether `device` was sealed to capable `epoch` of conversation `id` and
+/// no longer has all the abilities it needs.
+pub(crate) fn downgraded(db: &Connection, id: Id, epoch: i64, device: Id) -> Result<bool> {
+    let Some(mark) = mark_of(db, id, epoch)? else {
+        return Ok(false);
+    };
+    let seal_key: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT seal_key FROM private_seal_keys WHERE device=?",
+            [device],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(seal_key) = seal_key else {
+        return Ok(false);
+    };
+    let sealed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM private_epoch_devices
+         WHERE conversation=? AND epoch=? AND seal_key=?)",
+        params![id, epoch, seal_key],
+        |r| r.get(0),
+    )?;
+    Ok(sealed && !covered(db, &[seal_key], &mark.required)?)
+}
+
+/// Move every conversation `member` reads whose current epoch its devices'
+/// effective abilities no longer cover to a new epoch.
+fn recover(db: &Connection, member: Id) -> Result<()> {
+    if !has_table(db, "private_epoch_abilities")? || !crate::private::exists(db)? {
+        return Ok(());
+    }
+    let conversations: Vec<Id> = db
+        .prepare("SELECT conversation FROM private_readers WHERE member=?")?
+        .query_map([member], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    for id in conversations {
+        let epoch = crate::private::current_epoch(db, id)?;
+        let epoch = i64::try_from(epoch).map_err(|_| crate::Error::Invalid)?;
+        let Some(mark) = mark_of(db, id, epoch)? else {
+            continue;
+        };
+        let (readers, _) = crate::private::members(db, id)?;
+        let devices = crate::private::recipients(db, &readers)?;
+        if !covered(db, &devices, &mark.required)? {
+            crate::private::advance_for_devices(db, id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Drop the abilities records whose key records were purged.
 pub(crate) fn forget_epochs(db: &Connection, id: Id) -> Result<()> {
     if has_table(db, "private_epoch_abilities")? {
-        db.execute(
-            "DELETE FROM private_epoch_abilities WHERE conversation=?1
-             AND epoch NOT IN (SELECT epoch FROM private_keys WHERE conversation=?1)",
-            [id],
-        )?;
+        for table in ["private_epoch_abilities", "private_epoch_devices"] {
+            db.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE conversation=?1
+                     AND epoch NOT IN (SELECT epoch FROM private_keys WHERE conversation=?1)"
+                ),
+                [id],
+            )?;
+        }
     }
     Ok(())
 }
@@ -259,7 +335,9 @@ impl Session<'_> {
                     effective=excluded.effective",
                 params![device, id, declaration, counter, join(abilities)],
             )?;
-            crate::version::raise(db, crate::version::FLOOR_S)
+            crate::version::raise(db, crate::version::FLOOR_S)?;
+            // Fewer names than before: what they no longer cover moves on.
+            recover(db, *id)
         })
     }
 
@@ -289,7 +367,7 @@ impl Session<'_> {
             return Ok(false);
         }
         self.transaction(Immediate, |db, actor| {
-            let Principal::Person { device, .. } = &actor else {
+            let Principal::Person { id, device, .. } = &actor else {
                 return Ok(false);
             };
             let Some(a) = of(db, *device)? else {
@@ -303,6 +381,7 @@ impl Session<'_> {
                 "UPDATE private_device_abilities SET effective=? WHERE device=?",
                 params![join(&kept), device],
             )?;
+            recover(db, *id)?;
             Ok(true)
         })
     }

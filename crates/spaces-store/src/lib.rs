@@ -120,6 +120,10 @@ pub enum Error {
     /// The upload expired, or the message (and so its files) is gone.
     #[error("gone")]
     Gone,
+    /// This device was sealed to an epoch whose content needs abilities it
+    /// no longer has (`docs/groups-wire-caps.md` 8.2): update to read it.
+    #[error("update_required")]
+    UpdateRequired,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
