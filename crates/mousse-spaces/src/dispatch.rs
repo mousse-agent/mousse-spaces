@@ -1155,6 +1155,8 @@ impl Engine {
                         echoed.push(Text(wire::FEATURE_PARTS.into()));
                     }
                 }
+                // `role.list` reads in pages (no client declares it).
+                echoed.push(Text(wire::FEATURE_ROLE_PAGES.into()));
                 // Longer names are sent to and taken from this client.
                 if features.long_names {
                     echoed.push(Text(wire::FEATURE_LONG_NAMES.into()));
@@ -1465,31 +1467,59 @@ impl Engine {
                         features.shown(&mut info.summary.name);
                         info.encode(lists)
                     }
-                    "role.list" => {
-                        Fields::decode(&r.body)?.finish()?;
-                        let mut list = session.roles()?;
-                        // An older client refuses key 4.
-                        if !features.personal {
-                            for role in &mut list.roles {
-                                role.joined.clear();
+                    "role.list" => match wire::roles::RolePage::parse_request(&r.body)? {
+                        Some((after, limit)) => {
+                            let take = limit as usize;
+                            let (mut roles, revision) = session.roles_after(after, take + 1)?;
+                            let more = roles.len() > take;
+                            roles.truncate(take);
+                            let next = roles.last().filter(|_| more).map(|r| r.id);
+                            let rows = roles
+                                .into_iter()
+                                .map(|mut role| {
+                                    // As the whole list does for this reader.
+                                    if !features.personal {
+                                        role.joined.clear();
+                                    }
+                                    if !features.long_names {
+                                        role.name = spaces_core::shortened(
+                                            &role.name,
+                                            spaces_core::rights::MAX_ROLE_NAME,
+                                        );
+                                    }
+                                    (role.id, wire::roles::encode_role(&role))
+                                })
+                                .collect();
+                            let (rows, cut) = fill(rows, wire::FRAME - 1024);
+                            let mut fields = vec![(1, Uint(revision)), (2, Array(rows))];
+                            fields.extend(cut.or(next).map(|id| (3, bytes(&id))));
+                            pack(fields)
+                        }
+                        None => {
+                            let mut list = session.roles()?;
+                            // An older client refuses key 4.
+                            if !features.personal {
+                                for role in &mut list.roles {
+                                    role.joined.clear();
+                                }
                             }
-                        }
-                        if !features.long_names {
-                            for role in &mut list.roles {
-                                role.name = spaces_core::shortened(
-                                    &role.name,
-                                    spaces_core::rights::MAX_ROLE_NAME,
-                                );
+                            if !features.long_names {
+                                for role in &mut list.roles {
+                                    role.name = spaces_core::shortened(
+                                        &role.name,
+                                        spaces_core::rights::MAX_ROLE_NAME,
+                                    );
+                                }
                             }
+                            let body = list.encode();
+                            // Room for the reply's framing; a list too large for
+                            // one frame is refused rather than cut short.
+                            if body.len() > wire::FRAME - 1024 {
+                                return Err(spaces_core::Error::Limit.into());
+                            }
+                            body
                         }
-                        let body = list.encode();
-                        // Room for the reply's framing; a list too large for
-                        // one frame is refused rather than cut short.
-                        if body.len() > wire::FRAME - 1024 {
-                            return Err(spaces_core::Error::Limit.into());
-                        }
-                        body
-                    }
+                    },
                     "right.read" => {
                         let bot = wire::roles::RightRead::target(&r.body)?;
                         let mut read = session.answer_right(bot)?;

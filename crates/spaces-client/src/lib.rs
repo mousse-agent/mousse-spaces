@@ -1514,17 +1514,52 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if !self.transport.server_roles {
             return Err(Error::UpdateRequired);
         }
-        let f = self
-            .ready()
-            .await?
-            .exchange("role.list", pack(vec![]), "ok")
-            .await?;
-        let list = wire::roles::RoleList::decode(f)?;
+        let list = if self.transport.server_role_pages {
+            match self.read_role_pages().await {
+                // The Group changed between two pages: read it once more.
+                Err(Error::Stale) => self.read_role_pages().await?,
+                result => result?,
+            }
+        } else {
+            let f = self
+                .ready()
+                .await?
+                .exchange("role.list", pack(vec![]), "ok")
+                .await?;
+            wire::roles::RoleList::decode(f)?
+        };
         if list.revision < self.revision {
             return Err(Error::Invalid);
         }
         self.revision = list.revision;
         Ok(list)
+    }
+
+    /// Every role, page by page past the last role read, all at one
+    /// revision: `Stale` when the Group changed between pages.
+    async fn read_role_pages(&mut self) -> Result<wire::roles::RoleList> {
+        use wire::roles::{RolePage, ROLE_PAGE};
+        let mut roles: Vec<spaces_core::rights::Role> = Vec::new();
+        let mut read_at = None;
+        loop {
+            let after = roles.last().map(|r| r.id);
+            let f = self
+                .ready()
+                .await?
+                .exchange("role.list", RolePage::request(after, ROLE_PAGE), "ok")
+                .await?;
+            let page = RolePage::decode(f, after, ROLE_PAGE)?;
+            if *read_at.get_or_insert(page.revision) != page.revision {
+                return Err(Error::Stale);
+            }
+            roles.extend(page.roles);
+            if page.next.is_none() {
+                return Ok(wire::roles::RoleList {
+                    revision: page.revision,
+                    roles,
+                });
+            }
+        }
     }
 
     /// A bot's answer right, as this member may see it.
