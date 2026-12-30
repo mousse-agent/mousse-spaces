@@ -137,38 +137,46 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// The whole long body of a row that has one, read page by page and
     /// checked against its record and lead-in.
     pub async fn long_text(&mut self, row: &crate::Row) -> Result<String> {
-        let record = row.body.as_deref().ok_or(Error::Invalid)?;
-        if !self.supports_parts() {
+        if row.body.is_some() && !self.supports_parts() {
             return Err(Error::UpdateRequired);
         }
-        let channel = row.message.channel;
-        let mut out = Vec::new();
-        loop {
-            let req = pack(vec![
-                (1, bytes(&channel)),
-                (2, bytes(&row.message.id)),
-                (3, Uint(out.len() as u64)),
-            ]);
-            let mut f = self.ready().await?.exchange("body.read", req, "ok").await?;
-            let offset = count(&mut f, 1)?;
-            let length = count(&mut f, 2)?;
-            let _sha: [u8; 32] = f.fixed(3)?;
-            let data = f.bytes(4)?;
-            let more = count(&mut f, 5)? == 1;
-            f.finish()?;
-            if offset != out.len() as u64 || length != record.length || data.len() > CHUNK {
-                return Err(Error::Invalid);
-            }
-            if data.is_empty() && more {
-                return Err(Error::Invalid);
-            }
-            out.extend_from_slice(&data);
-            if !more {
-                break;
-            }
-        }
-        Ok(record.check(&row.message.text, &out)?)
+        read_long(self.ready().await?, row).await
     }
+}
+
+/// Read a row's long body with `body.read`, page by page, and check it.
+pub(crate) async fn read_long(
+    t: &mut crate::transport::Transport,
+    row: &crate::Row,
+) -> Result<String> {
+    let record = row.body.as_deref().ok_or(Error::Invalid)?;
+    let channel = row.message.channel;
+    let mut out = Vec::new();
+    loop {
+        let req = pack(vec![
+            (1, bytes(&channel)),
+            (2, bytes(&row.message.id)),
+            (3, Uint(out.len() as u64)),
+        ]);
+        let mut f = t.exchange("body.read", req, "ok").await?;
+        let offset = count(&mut f, 1)?;
+        let length = count(&mut f, 2)?;
+        let _sha: [u8; 32] = f.fixed(3)?;
+        let data = f.bytes(4)?;
+        let more = count(&mut f, 5)? == 1;
+        f.finish()?;
+        if offset != out.len() as u64 || length != record.length || data.len() > CHUNK {
+            return Err(Error::Invalid);
+        }
+        if data.is_empty() && more {
+            return Err(Error::Invalid);
+        }
+        out.extend_from_slice(&data);
+        if !more {
+            break;
+        }
+    }
+    Ok(record.check(&row.message.text, &out)?)
 }
 
 /// Whether `text` needs the long path: longer than one message holds.

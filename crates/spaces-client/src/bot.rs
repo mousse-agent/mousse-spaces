@@ -274,6 +274,8 @@ impl BotClient<'_> {
                 _ => return Err(Error::Invalid),
             };
             let files = crate::files::verified_files(&signed, record)?;
+            // A long message's body record (`parts-v1`), read with `long_text`.
+            let body = crate::body::verified_body(&signed, crate::optional_bytes(&mut row, 11)?)?;
             row.finish()?;
             // Named in the annotation or the extension.
             let named = meta.as_ref().is_some_and(|m| {
@@ -316,15 +318,22 @@ impl BotClient<'_> {
                     meta,
                     extension,
                     files,
-                    // Bot mention rows carry no body record yet: read the
-                    // message by history for it.
-                    body: None,
+                    body,
                     seq,
                     committed,
                 },
             });
         }
         Ok(Mentions { rows: out, head })
+    }
+
+    /// The whole long body (`parts-v1`) of a message this bot read, in a
+    /// mention or its history, checked against its record and lead-in.
+    pub async fn long_text(&mut self, row: &Row) -> Result<String> {
+        if row.body.is_some() && !(self.transport.server_parts && self.transport.server_files) {
+            return Err(Error::UpdateRequired);
+        }
+        crate::body::read_long(&mut self.transport, row).await
     }
 
     /// Sign a reply as this bot. On a server with [`Self::bot_asks`], each
