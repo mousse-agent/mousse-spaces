@@ -136,6 +136,10 @@ pub const FEATURE_LONG_NAMES: &str = "long-names-v1";
 /// then may a bot's `mentions` request carry field 3 = 1, which asks for
 /// those rows too, each with its root as row field 9.
 pub const FEATURE_BOT_ASKS: &str = "bot-asks-v1";
+/// Echoed by every server that reads `role.list` in pages
+/// ([`roles::RolePage`]); clients do not declare it. A client asks for pages
+/// only where it was echoed, and asks the whole list in one reply elsewhere.
+pub const FEATURE_ROLE_PAGES: &str = "role-pages";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -2124,31 +2128,7 @@ pub mod roles {
 
     impl RoleList {
         pub fn encode(&self) -> Vec<u8> {
-            let roles = self
-                .roles
-                .iter()
-                .map(|r| {
-                    let mut pairs: Vec<(Id, Option<u64>)> = r
-                        .members
-                        .iter()
-                        .enumerate()
-                        .map(|(i, m)| (*m, r.joined.get(i).copied()))
-                        .collect();
-                    pairs.sort_unstable_by_key(|p| p.0);
-                    let mut fields = vec![
-                        (1, Bytes(r.id.to_vec())),
-                        (2, text(&r.name)),
-                        (3, Array(pairs.iter().map(|p| bytes(&p.0)).collect())),
-                    ];
-                    if !r.joined.is_empty() && r.joined.len() == r.members.len() {
-                        fields.push((
-                            4,
-                            Array(pairs.iter().map(|p| Uint(p.1.unwrap_or(0))).collect()),
-                        ));
-                    }
-                    Map(fields)
-                })
-                .collect();
+            let roles = self.roles.iter().map(encode_role).collect();
             pack(vec![(1, Uint(self.revision)), (2, Array(roles))])
         }
 
@@ -2159,37 +2139,140 @@ pub mod roles {
                 return Err(Invalid);
             };
             ensure(items.len() <= MAX_ROLES)?;
-            let mut roles: Vec<Role> = Vec::with_capacity(items.len());
-            for item in items {
-                let mut r = Fields::from_value(item).map_err(|_| Invalid)?;
-                let id = r.fixed(1)?;
-                let name = crate::read_label(&r.text(2)?).map_err(|_| Invalid)?;
-                let members = read_ids(&mut r, 3, MAX_NAMED)?;
-                // One join revision per member, in the members' order.
-                let joined = match r.optional(4) {
-                    None => Vec::new(),
-                    Some(Array(revs)) if revs.len() == members.len() => revs
-                        .into_iter()
-                        .map(|v| match v {
-                            Uint(n) if n <= super::MAX => Ok(n),
-                            _ => Err(Invalid),
-                        })
-                        .collect::<Result<Vec<u64>>>()?,
-                    Some(_) => return Err(Invalid),
-                };
-                let role = Role {
-                    id,
-                    name,
-                    members,
-                    joined,
-                };
-                r.finish()?;
-                // Ordered by ID, without repeats.
-                ensure(roles.last().is_none_or(|last| last.id < role.id))?;
-                roles.push(role);
-            }
+            let roles = decode_roles(items, None)?;
             f.finish()?;
             Ok(Self { revision, roles })
+        }
+    }
+
+    /// One role as `role.list` carries it: members ordered by ID, and their
+    /// join revisions in the same order when known.
+    pub fn encode_role(r: &Role) -> Value {
+        let mut pairs: Vec<(Id, Option<u64>)> = r
+            .members
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (*m, r.joined.get(i).copied()))
+            .collect();
+        pairs.sort_unstable_by_key(|p| p.0);
+        let mut fields = vec![
+            (1, Bytes(r.id.to_vec())),
+            (2, text(&r.name)),
+            (3, Array(pairs.iter().map(|p| bytes(&p.0)).collect())),
+        ];
+        if !r.joined.is_empty() && r.joined.len() == r.members.len() {
+            fields.push((
+                4,
+                Array(pairs.iter().map(|p| Uint(p.1.unwrap_or(0))).collect()),
+            ));
+        }
+        Map(fields)
+    }
+
+    /// Roles ordered by ID without repeats, each past `after` when given.
+    fn decode_roles(items: Vec<Value>, after: Option<Id>) -> Result<Vec<Role>> {
+        let mut roles: Vec<Role> = Vec::with_capacity(items.len());
+        for item in items {
+            let mut r = Fields::from_value(item).map_err(|_| Invalid)?;
+            let id = r.fixed(1)?;
+            let name = crate::read_label(&r.text(2)?).map_err(|_| Invalid)?;
+            let members = read_ids(&mut r, 3, MAX_NAMED)?;
+            // One join revision per member, in the members' order.
+            let joined = match r.optional(4) {
+                None => Vec::new(),
+                Some(Array(revs)) if revs.len() == members.len() => revs
+                    .into_iter()
+                    .map(|v| match v {
+                        Uint(n) if n <= super::MAX => Ok(n),
+                        _ => Err(Invalid),
+                    })
+                    .collect::<Result<Vec<u64>>>()?,
+                Some(_) => return Err(Invalid),
+            };
+            let role = Role {
+                id,
+                name,
+                members,
+                joined,
+            };
+            r.finish()?;
+            ensure(
+                roles
+                    .last()
+                    .map(|last| last.id)
+                    .or(after)
+                    .is_none_or(|before| before < role.id),
+            )?;
+            roles.push(role);
+        }
+        Ok(roles)
+    }
+
+    /// The most roles one `role.list` page asks for.
+    pub const ROLE_PAGE: u64 = 256;
+
+    /// One page of `role.list` from a server that echoed `role-pages`: the
+    /// roles past `after` by ID, at most `limit` and as many as fit a
+    /// frame. `next`, when set, is the last role's ID: ask again past it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RolePage {
+        pub revision: u64,
+        pub roles: Vec<Role>,
+        pub next: Option<Id>,
+    }
+
+    impl RolePage {
+        /// The paged request. An empty body asks for the whole list
+        /// ([`RoleList`]), as every older client does.
+        pub fn request(after: Option<Id>, limit: u64) -> Vec<u8> {
+            let mut fields = vec![(2, Uint(limit))];
+            fields.extend(after.map(|id| (1, bytes(&id))));
+            pack(fields)
+        }
+
+        /// `None` for the whole list (an empty body), else the cursor and
+        /// limit of a page.
+        pub fn parse_request(body: &[u8]) -> Result<Option<(Option<Id>, u64)>> {
+            let mut f = Fields::decode(body)?;
+            let after = super::optional_id(&mut f, 1)?;
+            let limit = match f.optional(2) {
+                None if after.is_none() => None,
+                Some(Uint(n)) if (1..=ROLE_PAGE).contains(&n) => Some(n),
+                _ => return Err(Invalid),
+            };
+            f.finish()?;
+            Ok(limit.map(|limit| (after, limit)))
+        }
+
+        pub fn encode(self) -> Vec<u8> {
+            let mut fields = vec![
+                (1, Uint(self.revision)),
+                (2, Array(self.roles.iter().map(encode_role).collect())),
+            ];
+            fields.extend(self.next.map(|id| (3, bytes(&id))));
+            pack(fields)
+        }
+
+        /// A page that answers `RolePage::request(after, limit)`.
+        pub fn decode(fields: Fields, after: Option<Id>, limit: u64) -> Result<Self> {
+            let mut f = fields;
+            let revision = super::count(&mut f, 1)?;
+            let Array(items) = f.required(2).map_err(|_| Invalid)? else {
+                return Err(Invalid);
+            };
+            ensure(items.len() as u64 <= limit)?;
+            let roles = decode_roles(items, after)?;
+            let next = super::optional_id(&mut f, 3)?;
+            f.finish()?;
+            // A page with more after it ends at its cursor, and brings a row.
+            if let Some(next) = next {
+                ensure(roles.last().map(|r| r.id) == Some(next))?;
+            }
+            Ok(Self {
+                revision,
+                roles,
+                next,
+            })
         }
     }
 
@@ -2301,6 +2384,45 @@ pub mod roles {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn role_pages_read_back_and_end_at_their_cursor() {
+            let role = |n: u8| Role {
+                id: [n; 16],
+                name: format!("Role {n}"),
+                members: vec![[1; 16]],
+                joined: vec![],
+            };
+            let page = |roles: Vec<Role>, next: Option<Id>| RolePage {
+                revision: 4,
+                roles,
+                next,
+            };
+            let read = |p: RolePage, after, limit| {
+                RolePage::decode(Fields::decode(&p.encode()).unwrap(), after, limit)
+            };
+            let full = page(vec![role(2), role(3)], Some([3; 16]));
+            assert_eq!(read(full.clone(), Some([1; 16]), 2).unwrap(), full);
+            // Short with a cursor: fine when it ends there.
+            assert!(read(page(vec![role(2)], Some([2; 16])), None, 5).is_ok());
+            assert!(read(page(vec![role(2)], Some([3; 16])), None, 5).is_err());
+            assert!(read(page(vec![], Some([3; 16])), None, 5).is_err());
+            assert!(read(page(vec![], None), Some([9; 16]), 5).is_ok());
+            // Past the cursor, in order, within the limit.
+            assert!(read(page(vec![role(2)], None), Some([2; 16]), 5).is_err());
+            assert!(read(page(vec![role(3), role(2)], None), None, 5).is_err());
+            assert!(read(page(vec![role(2), role(3)], None), None, 1).is_err());
+            // Requests: empty for the whole list, else a limit in range.
+            assert_eq!(RolePage::parse_request(&pack(vec![])).unwrap(), None);
+            assert_eq!(
+                RolePage::parse_request(&RolePage::request(Some([2; 16]), 7)).unwrap(),
+                Some((Some([2; 16]), 7))
+            );
+            for bad in [0, ROLE_PAGE + 1] {
+                assert!(RolePage::parse_request(&RolePage::request(None, bad)).is_err());
+            }
+            assert!(RolePage::parse_request(&pack(vec![(1, bytes(&[2; 16]))])).is_err());
+        }
 
         #[test]
         fn a_role_name_past_the_old_writer_limit_reads() {
