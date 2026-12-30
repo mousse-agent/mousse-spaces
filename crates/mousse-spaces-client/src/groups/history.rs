@@ -143,6 +143,7 @@ pub(crate) mod tests {
                     },
                     meta: None,
                     extension: None,
+                    files: None,
                     seq,
                     committed: seq,
                 })

@@ -26,6 +26,20 @@ use spaces_core::{
     Error::*,
 };
 
+/// Whether a Group file can be raised to the format floor that keeps
+/// older builds from opening a file with message files
+/// ([`crate::version::FLOOR_FILES`]): always, now that floors exist. The
+/// server offers `files-v1` only when this is true.
+pub fn files_floor_available() -> bool {
+    true
+}
+
+/// Raise the Group file to the files format floor, in the transaction that
+/// stores its first file record; its single call site is [`attach`].
+fn raise_files_floor(db: &Connection) -> Result<()> {
+    crate::version::raise(db, crate::version::FLOOR_FILES)
+}
+
 /// An upload with no progress for this long goes (D6).
 pub const UPLOAD_TTL: u64 = 24 * 60 * 60 * 1000;
 
@@ -52,6 +66,7 @@ const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS file_uploads (
     id BLOB PRIMARY KEY CHECK(length(id)=16),
     member BLOB NOT NULL CHECK(length(member)=16),
+    device BLOB CHECK(device IS NULL OR length(device)=16),
     channel BLOB NOT NULL CHECK(length(channel)=16),
     sha256 BLOB NOT NULL CHECK(length(sha256)=32),
     size INTEGER NOT NULL CHECK(size>=0),
@@ -84,7 +99,25 @@ BEGIN
 END;";
 
 fn tables(db: &Connection) -> Result<()> {
-    Ok(db.execute_batch(TABLES)?)
+    db.execute_batch(TABLES)?;
+    migrate(db)
+}
+
+/// Tables made before uploads were per device gain the column; their rows
+/// have none and resume, take parts or attach for no device.
+fn migrate(db: &Connection) -> Result<()> {
+    let has: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_uploads') WHERE name='device')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        db.execute_batch(
+            "ALTER TABLE file_uploads ADD COLUMN device BLOB
+             CHECK(device IS NULL OR length(device)=16)",
+        )?;
+    }
+    Ok(())
 }
 
 fn integer(n: u64) -> Result<i64> {
@@ -95,9 +128,11 @@ fn counter(n: i64) -> Result<u64> {
 }
 
 /// Only people upload: a bot never sends files.
-fn uploader(actor: &Principal) -> Result<Id> {
+/// The uploading member and device. An upload belongs to one device: a
+/// member's other device never resumes, extends or sends it.
+fn uploader(actor: &Principal) -> Result<(Id, Id)> {
     match actor {
-        Principal::Person { id, .. } => Ok(*id),
+        Principal::Person { id, device, .. } => Ok((*id, *device)),
         Principal::Bot(_) => Err(Denied.into()),
     }
 }
@@ -164,7 +199,7 @@ impl Session<'_> {
             return Err(Error::Request);
         }
         self.transaction(Immediate, |db, actor| {
-            let member = uploader(&actor)?;
+            let (member, device) = uploader(&actor)?;
             actor.channel(db, channel)?;
             crate::channel_prefs::check_post(db, &actor, channel)?;
             tables(db)?;
@@ -172,8 +207,8 @@ impl Session<'_> {
             let prior = db
                 .query_row(
                     "SELECT id,received FROM file_uploads WHERE message IS NULL
-                     AND member=? AND channel=? AND sha256=? AND size=? AND name=? AND type=?",
-                    params![member, channel, sha256, integer(size)?, name, r#type],
+                     AND member=? AND device=? AND channel=? AND sha256=? AND size=? AND name=? AND type=?",
+                    params![member, device, channel, sha256, integer(size)?, name, r#type],
                     |r| Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?)),
                 )
                 .optional()?;
@@ -188,9 +223,9 @@ impl Session<'_> {
                 None => {
                     let id = crate::random_id()?;
                     db.execute(
-                        "INSERT INTO file_uploads(id,member,channel,sha256,size,name,type,received,touched)
-                         VALUES(?,?,?,?,?,?,?,0,?)",
-                        params![id, member, channel, sha256, integer(size)?, name, r#type, integer(now)?],
+                        "INSERT INTO file_uploads(id,member,device,channel,sha256,size,name,type,received,touched)
+                         VALUES(?,?,?,?,?,?,?,?,0,?)",
+                        params![id, member, device, channel, sha256, integer(size)?, name, r#type, integer(now)?],
                     )?;
                     (id, 0)
                 }
@@ -211,16 +246,18 @@ impl Session<'_> {
             return Err(Error::Request);
         }
         let part = self.transaction(Immediate, |db, actor| {
-            let member = uploader(&actor)?;
+            let (member, device) = uploader(&actor)?;
             if !has_table(db, "file_uploads")? {
                 return Err(Error::Gone);
             }
+            migrate(db)?;
             expire(db, now)?;
             let row = db
                 .query_row(
-                    "SELECT member,channel,size,received,sha256,message IS NOT NULL
-                     FROM file_uploads WHERE id=?",
-                    [upload],
+                    "SELECT member,channel,size,received,sha256,message IS NOT NULL,
+                            device IS NOT NULL AND device=?2
+                     FROM file_uploads WHERE id=?1",
+                    params![upload, device],
                     |r| {
                         Ok((
                             r.get::<_, Id>(0)?,
@@ -229,14 +266,15 @@ impl Session<'_> {
                             r.get::<_, i64>(3)?,
                             r.get::<_, Hash>(4)?,
                             r.get::<_, bool>(5)?,
+                            r.get::<_, bool>(6)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((owner, channel, size, received, sha256, attached)) = row else {
+            let Some((owner, channel, size, received, sha256, attached, same_device)) = row else {
                 return Ok(Part::Gone);
             };
-            if owner != member {
+            if owner != member || !same_device {
                 return Err(Denied.into());
             }
             // Access lost while uploading ends the upload's progress.
@@ -427,8 +465,54 @@ pub(crate) fn stored_digest(db: &Connection, message: Id) -> Result<Option<Hash>
             |r| r.get(0),
         )
         .optional()?;
-    raw.map(|raw| MessageFiles::digest(&raw).map_err(|_| Error::Invalid))
-        .transpose()
+    if let Some(raw) = raw {
+        return Ok(Some(
+            MessageFiles::digest(&raw).map_err(|_| Error::Invalid)?,
+        ));
+    }
+    // Purged: the digest kept for it, so a retry still compares.
+    if !has_table(db, "purged_file_records")? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT digest FROM purged_file_records WHERE message=?",
+            [message],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Before retention deletes a channel's messages up to `upto`: keep each
+/// file record's content digest beside the message's tombstone
+/// (`purged_messages`), so an exact retry of a purged file message still
+/// answers its first receipt and a changed one still conflicts. The record
+/// and the bytes go with the message.
+pub(crate) fn keep_purged(db: &Connection, channel: Id, upto: i64) -> Result<()> {
+    if !has_table(db, "message_files")? {
+        return Ok(());
+    }
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS purged_file_records (
+            message BLOB PRIMARY KEY CHECK(length(message)=16),
+            digest BLOB NOT NULL CHECK(length(digest)=32)
+         ) STRICT;",
+    )?;
+    let rows: Vec<(Id, Vec<u8>)> = db
+        .prepare(
+            "SELECT f.message,f.signed FROM message_files f JOIN messages m ON m.id=f.message
+             WHERE m.channel=? AND m.seq<=?",
+        )?
+        .query_map(params![channel, upto], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (message, signed) in rows {
+        let digest = MessageFiles::digest(&signed).map_err(|_| Error::Invalid)?;
+        db.execute(
+            "INSERT OR IGNORE INTO purged_file_records VALUES(?,?)",
+            params![message, digest],
+        )?;
+    }
+    Ok(())
 }
 
 /// Move the uploads to a just inserted message, in the send transaction.
@@ -441,10 +525,11 @@ pub(crate) fn attach(
     files: &Attach<'_>,
     now: u64,
 ) -> Result<()> {
-    let member = uploader(actor)?;
+    let (member, device) = uploader(actor)?;
     if !has_table(db, "file_uploads")? {
         return Err(Error::Request);
     }
+    migrate(db)?;
     expire(db, now)?;
     for (idx, (upload, file)) in files.uploads.iter().zip(&files.record.files).enumerate() {
         // Unattached, or attached to this message by an earlier entry.
@@ -452,6 +537,7 @@ pub(crate) fn attach(
             .query_row(
                 "SELECT member=?1 AND channel=?2 AND (message IS NULL OR message=?3)
                         AND received=size AND size=?4 AND sha256=?5
+                        AND device IS NOT NULL AND device=?7
                  FROM file_uploads WHERE id=?6",
                 params![
                     member,
@@ -459,7 +545,8 @@ pub(crate) fn attach(
                     message.id,
                     integer(file.size)?,
                     file.sha256,
-                    upload
+                    upload,
+                    device
                 ],
                 |r| r.get(0),
             )
@@ -473,11 +560,43 @@ pub(crate) fn attach(
             params![message.id, integer(idx as u64)?, upload],
         )?;
     }
+    raise_files_floor(db)?;
     db.execute(
         "INSERT INTO message_files VALUES(?,?)",
         params![message.id, files.signed],
     )?;
     Ok(())
+}
+
+/// The column that returns a message's signed file record, if any, for a
+/// query whose `messages` row is named `alias`.
+pub(crate) fn record_column(db: &Connection, alias: &str) -> Result<String> {
+    Ok(if has_table(db, "message_files")? {
+        format!("(SELECT signed FROM message_files WHERE message={alias}.id)")
+    } else {
+        "NULL".into()
+    })
+}
+
+/// [`record_column`] for a history read by `actor`. A bot gets a message's
+/// file record only when that message mentions it, the same rule as for
+/// its bytes ([`Session::file_read`]); people get every record.
+pub(crate) fn record_column_for(db: &Connection, alias: &str, actor: &Principal) -> Result<String> {
+    let Principal::Bot(bot) = actor else {
+        return record_column(db, alias);
+    };
+    Ok(
+        if has_table(db, "message_files")? && has_table(db, "mentions")? {
+            format!(
+                "(SELECT signed FROM message_files WHERE message={alias}.id AND EXISTS(
+                    SELECT 1 FROM mentions WHERE mentions.message={alias}.id
+                    AND mentions.bot=x'{}'))",
+                hex::encode(bot)
+            )
+        } else {
+            "NULL".into()
+        },
+    )
 }
 
 /// Drop every upload, for a deleted Group whose messages are gone.
@@ -486,6 +605,9 @@ pub(crate) fn forget(db: &Connection) -> Result<()> {
         db.execute_batch(
             "DELETE FROM file_chunks; DELETE FROM file_uploads; DELETE FROM message_files;",
         )?;
+    }
+    if has_table(db, "purged_file_records")? {
+        db.execute("DELETE FROM purged_file_records", [])?;
     }
     Ok(())
 }
@@ -496,7 +618,7 @@ pub(crate) fn usage_bytes(db: &Connection) -> Result<i64> {
     for (table, sql) in [
         (
             "file_uploads",
-            "SELECT coalesce(sum(255 + length(CAST(name AS BLOB))),0) FROM file_uploads",
+            "SELECT coalesce(sum(271 + length(CAST(name AS BLOB))),0) FROM file_uploads",
         ),
         (
             "file_chunks",

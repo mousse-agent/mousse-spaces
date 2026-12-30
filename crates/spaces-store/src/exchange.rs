@@ -23,8 +23,8 @@ use spaces_core::{
 pub(crate) struct Extra<'a> {
     /// `mousse-spaces-message-mentions-v1`.
     pub extension: Option<&'a [u8]>,
-    /// Reserved for `mousse-spaces-message-files-v1`: refused until it exists.
-    /// The files and reactions work fills it in; the identity already has its slot.
+    /// Always refused: a `mousse-spaces-message-files-v1` record comes with its
+    /// uploads through `Session::send_files`, which fills the identity's slot.
     pub files: Option<&'a [u8]>,
 }
 
@@ -772,6 +772,8 @@ pub struct Entry {
     pub meta: Option<Vec<u8>>,
     /// The signed mentions extension (`wire::mentions`), if the author sent one.
     pub extension: Option<Vec<u8>>,
+    /// The signed file record (`files-v1`), if the message has files.
+    pub files: Option<Vec<u8>>,
 }
 pub struct Page {
     /// Sequences up to this one are purged or hidden by retention.
@@ -785,6 +787,60 @@ pub struct Page {
 pub struct RemoteSession<'a>(pub(crate) Session<'a>);
 
 impl RemoteSession<'_> {
+    /// Files (`files-v1`): see [`Session::file_begin`].
+    pub fn file_begin(
+        &self,
+        channel: Id,
+        name: &str,
+        r#type: &str,
+        size: u64,
+        sha256: spaces_core::wire::Hash,
+        now: u64,
+    ) -> Result<crate::Upload> {
+        self.0.file_begin(channel, name, r#type, size, sha256, now)
+    }
+    pub fn file_part(
+        &self,
+        upload: Id,
+        offset: u64,
+        data: &[u8],
+        now: u64,
+    ) -> Result<crate::Upload> {
+        self.0.file_part(upload, offset, data, now)
+    }
+    pub fn file_read(
+        &self,
+        channel: Id,
+        message: Id,
+        index: u64,
+        offset: u64,
+        now: u64,
+    ) -> Result<crate::FileBytes> {
+        self.0.file_read(channel, message, index, offset, now)
+    }
+    pub fn send_files(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        self.0.send_files(signed, meta, record, uploads, now)
+    }
+    pub fn send_files_with(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        self.0
+            .send_files_with(signed, meta, extension, record, uploads, now)
+    }
+
     /// See [`Session::private_marks`].
     pub fn private_marks(&self) -> Result<Vec<crate::PrivateMark>> {
         self.0.private_marks()
@@ -1391,8 +1447,25 @@ impl Session<'_> {
         uploads: &[Id],
         now: u64,
     ) -> Result<Ack> {
+        self.send_files_with(signed, meta, None, record, uploads, now)
+    }
+
+    /// [`Self::send_files`] with the mentions extension (Stage W) too.
+    pub fn send_files_with(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        let extra = Extra {
+            extension,
+            files: None,
+        };
         let files = Some((record, uploads));
-        self.send_full(signed, meta, Extra::default(), files, None, None, None, now)
+        self.send_full(signed, meta, extra, files, None, None, None, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1407,11 +1480,13 @@ impl Session<'_> {
         authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
-        // The files slot is reserved until `files-v1` exists.
+        // A files record comes only with its uploads, through `send_files`.
         if extra.files.is_some() {
             return Err(Denied.into());
         }
-        let records = Records::of(meta, extra.extension, None, extra.files).map_err(|_| Denied)?;
+        // The files record fills the identity's files slot (`files-v1`).
+        let record = files.map(|(record, _)| record);
+        let records = Records::of(meta, extra.extension, None, record).map_err(|_| Denied)?;
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
         if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
@@ -1587,10 +1662,11 @@ impl Session<'_> {
             // them. The floor is a prefix, shared with live delivery.
             let floor = crate::retention::floor(db, channel, now)?;
             let mut q = db.prepare(&format!(
-                "SELECT seq,committed,signed,{},{} FROM messages
+                "SELECT seq,committed,signed,{},{},{} FROM messages
                 WHERE channel=? AND seq<? AND seq>? ORDER BY seq DESC LIMIT ?",
                 crate::bots::meta_column(db)?,
-                crate::bots::extension_column(db)?
+                crate::bots::extension_column(db)?,
+                crate::message_files::record_column_for(db, "messages", &actor)?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1606,6 +1682,7 @@ impl Session<'_> {
                     signed: r.get(2)?,
                     meta: r.get(3)?,
                     extension: r.get(4)?,
+                    files: r.get(5)?,
                 });
             }
             Ok(Page {
@@ -1627,10 +1704,11 @@ impl Session<'_> {
             // Never deliver a message that retention purged or hides.
             let floor = crate::retention::floor(db, channel, now)?;
             let mut q = db.prepare(&format!(
-                "SELECT seq,committed,signed,{},{} FROM messages
+                "SELECT seq,committed,signed,{},{},{} FROM messages
                 WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
                 crate::bots::meta_column(db)?,
-                crate::bots::extension_column(db)?
+                crate::bots::extension_column(db)?,
+                crate::message_files::record_column_for(db, "messages", &actor)?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1645,6 +1723,7 @@ impl Session<'_> {
                     signed: r.get(2)?,
                     meta: r.get(3)?,
                     extension: r.get(4)?,
+                    files: r.get(5)?,
                 });
             }
             Ok(Page {

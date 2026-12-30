@@ -24,6 +24,9 @@ pub struct Mention {
     /// Whether the v1 annotation names this bot. When only the extension
     /// does, a reader from before Stage W can't see why it was mentioned.
     pub in_annotation: bool,
+    /// The signed file record (`files-v1`), if the message has files. The
+    /// bot reads them with [`BotSession::file_read`].
+    pub files: Option<Vec<u8>>,
     /// Whether its author may ask this bot now. A reply to it is refused
     /// otherwise; with no right saved, always true.
     pub allowed: bool,
@@ -95,6 +98,18 @@ impl BotSession<'_> {
 
     pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
         self.0.history(channel, before, limit)
+    }
+
+    /// Files of a message that mentions this bot, and no others.
+    pub fn file_read(
+        &self,
+        channel: Id,
+        message: Id,
+        index: u64,
+        offset: u64,
+        now: u64,
+    ) -> Result<crate::FileBytes> {
+        self.0.file_read(channel, message, index, offset, now)
     }
 
     /// A bot's reply must carry an annotation naming the bot, and names the
@@ -297,9 +312,10 @@ impl BotSession<'_> {
                 .map(|c| Ok((c.id, crate::retention::floor(db, c.id, now)?)))
                 .collect::<Result<Vec<(Id, u64)>>>()?;
             let mut q = db.prepare(&format!(
-                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{} FROM mentions x
+                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{},{} FROM mentions x
                  JOIN messages m ON m.id=x.message JOIN message_meta a ON a.message=m.id WHERE x.bot=? AND x.seq>? ORDER BY x.seq",
-                extension_column(db)?.replace("messages.id", "m.id")
+                extension_column(db)?.replace("messages.id", "m.id"),
+                crate::message_files::record_column(db, "m")?
             ))?;
             let mut rows = q.query(params![bot, after])?;
             let mut out = Vec::new();
@@ -322,6 +338,7 @@ impl BotSession<'_> {
                     meta,
                     extension,
                     in_annotation,
+                    files: r.get(8)?,
                     allowed: crate::rights::may_ask(db, bot, r.get(6)?)?,
                 });
                 if out.len() as u64 == limit {

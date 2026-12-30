@@ -352,7 +352,10 @@ mod tests {
             body,
         }
         .encode();
-        assert!(super::super::Frame::decode(&frame).is_ok());
+        // A files-v1 session reads it; every other session keeps `SEND`.
+        let files = super::super::send_bound(true);
+        assert!(super::super::Frame::decode_with(&frame, files).is_ok());
+        assert!(super::super::Frame::decode_with(&frame, super::super::SEND).is_err());
         (lo, frame.len())
     }
 

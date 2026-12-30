@@ -24,6 +24,10 @@ struct SendText {
     created_at: Option<u64>,
     text: String,
     mentions: Vec<String>,
+    /// Upload IDs begun here (`groups.files.begin`), in order (`files-v1`).
+    /// With files the text may be blank: the fallback line is signed then.
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 /// Any number of distinct bots. Past the annotation's 32 the draft needs a
@@ -127,16 +131,94 @@ pub(super) fn sent<'t>(
     Ok(found)
 }
 
+/// The saved receipt of an acknowledged file send this request retries, or
+/// `None` when it is not one. Another message under its `clientMessageId`
+/// is `id_conflict`.
+///
+/// Only this profile's own draft for this Group and device key answers
+/// (`scope` is that handle), and only after the server confirms this
+/// device still reads the draft's channel now: a member taken out of the
+/// channel or the Group gets the server's refusal, never the receipt. No
+/// message is sent, so a replay after a lost reply stays one message.
+async fn acknowledged_files(
+    profile: &mut Profile,
+    req: &SendText,
+    channel: Id,
+) -> Result<Option<Value>> {
+    if req.files.is_empty() {
+        return Ok(None);
+    }
+    let token = &req.client_message_id;
+    let saved = profile
+        .db
+        .query_row(
+            "SELECT channel,record,seq FROM drafts WHERE scope=? AND client_id=? AND seq IS NOT NULL",
+            params![req.group_id, token],
+            |row| {
+                Ok((
+                    row.get::<_, Id>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((original, record, seq)) = saved else {
+        return Ok(None);
+    };
+    // Current access first, through the server grant, as every other retry.
+    let mut client = connect(&profile.groups, &req.group_id).await?;
+    client.channel_state(original).await?;
+    drop(client);
+    let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
+    let mentions = parse_mentions(&req.mentions)?;
+    let other_time = req.created_at.is_some_and(|created| {
+        fixed(token).is_ok_and(|t| outline.id == recoverable_id(&req.group_id, t))
+            && outline.created != created
+    });
+    if original != channel
+        || outline.mentions != mentions
+        || other_time
+        || !super::files::same_acknowledged(
+            &profile.db,
+            &req.group_id,
+            token,
+            channel,
+            &req.files,
+            &req.text,
+        )?
+    {
+        return Err(Failure("id_conflict"));
+    }
+    // Fresh uploads a restart began for this retry: their names go too.
+    super::files::drop_names(&profile.db, &req.group_id, &req.files)?;
+    Ok(Some(json!({
+        "groupId":req.group_id, "channelId":req.channel_id, "clientMessageId":token,
+        "messageId":hex::encode(outline.id), "sequence":u64::try_from(seq).map_err(|_| STORAGE)?.to_string()
+    })))
+}
+
 pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: SendText = object(input)?;
     let channel: Id = fixed(&req.channel_id)?;
     let token = &req.client_message_id;
-    if !is_token(token) || req.text.trim().is_empty() {
+    if !is_token(token) || (req.text.trim().is_empty() && req.files.is_empty()) {
         return Err(INVALID);
     }
     if req.text.len() > MESSAGE {
         return Err(FULL);
     }
+    // A file send whose receipt is saved: answered from it once the server
+    // confirms access, with nothing sent, since its uploads' names were
+    // dropped with the receipt.
+    if let Some(receipt) = acknowledged_files(profile, &req, channel).await? {
+        return Ok(receipt);
+    }
+    let files =
+        super::files::SendFiles::of(&profile.db, &req.group_id, channel, &req.files, &req.text)?;
+    let text = files
+        .as_ref()
+        .map_or_else(|| req.text.clone(), |f| f.text(&req.text));
     let mentions = parse_mentions(&req.mentions)?;
     let recoverable = match req.created_at {
         None => None,
@@ -148,6 +230,9 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     };
 
     let mut client = connect(&profile.groups, &req.group_id).await?;
+    if files.is_some() && !client.supports_files() {
+        return Err(Failure("update_required"));
+    }
     client.channel_state(channel).await?;
     // The profile holds the exclusive DB lock. Never span a network await
     // with a transaction, and never transmit before the insert has committed.
@@ -169,38 +254,61 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         // A send first tried without a time has an ID of its own and keeps it.
         let other_time =
             recoverable.is_some_and(|(id, created)| outline.id == id && outline.created != created);
-        if outline.mentions != mentions || other_time {
+        // A retry names the same files (name, type, size, hash, order), not
+        // the same uploads: after a restart they are uploaded again.
+        if outline.mentions != mentions
+            || other_time
+            || !super::files::same(&profile.db, &req.group_id, token, files.as_ref())?
+        {
             return Err(Failure("id_conflict"));
         }
-        client.rebuild_draft(outline, channel, &req.text)?
+        client.rebuild_draft(outline, channel, &text)?
     } else {
         let draft = match recoverable {
-            Some((id, created)) => client.prepare_as(id, created, channel, &req.text, mentions)?,
-            None => client.prepare_mentioning(channel, &req.text, mentions)?,
+            Some((id, created)) => client.prepare_as(id, created, channel, &text, mentions)?,
+            None => client.prepare_mentioning(channel, &text, mentions)?,
         };
-        profile.db.execute(
+        let tx = profile.db.transaction()?;
+        tx.execute(
             "INSERT INTO drafts(scope,client_id,channel,record)
              VALUES(?,?,?,?)",
             params![req.group_id, token, channel, draft.outline().encode()],
         )?;
+        super::files::save(&tx, &req.group_id, token, files.as_ref(), &text)?;
+        tx.commit()?;
         draft
     };
 
     // Even acknowledged records go back through the current server grant.
-    let ack = match client.transmit(&draft).await?.acknowledge().await {
+    // The file record is signed again on each try; the server compares its
+    // content, so a retry with new uploads answers the first receipt.
+    let in_flight = match &files {
+        None => client.transmit(&draft).await?,
+        Some(f) => {
+            let record = client.sign_files(&draft, f.files.clone(), f.fallback)?;
+            client.transmit_files(&draft, &record, &f.uploads).await?
+        }
+    };
+    let ack = match in_flight.acknowledge().await {
         Err(refused @ (Error::Conflict | Error::Denied)) if unsaved && recoverable.is_some() => {
             // The server may have the original of this send, which this one is
             // not. Left here, its outline would stand in the original's way.
-            profile.db.execute(
+            if profile.db.execute(
                 "DELETE FROM drafts WHERE scope=? AND client_id=? AND seq IS NULL",
                 params![req.group_id, token],
-            )?;
+            )? == 1
+            {
+                super::files::forget_draft(&profile.db, &req.group_id, token)?;
+            }
             return Err(refused.into());
         }
         ack => ack?,
     };
     let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
-    if profile.db.execute(
+    // The receipt, and for a file send the end of its uploads' names, in one
+    // transaction: until it commits, a retry still sends the same record.
+    let tx = profile.db.transaction()?;
+    if tx.execute(
         "UPDATE drafts SET seq=?1 WHERE scope=?2 AND client_id=?3
          AND (seq IS NULL OR seq=?1)",
         params![seq, req.group_id, token],
@@ -208,6 +316,10 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     {
         return Err(STORAGE);
     }
+    if let Some(f) = &files {
+        super::files::acknowledged(&tx, &req.group_id, token, f)?;
+    }
+    tx.commit()?;
     Ok(json!({
         "groupId":req.group_id, "channelId":req.channel_id, "clientMessageId":token,
         "messageId":hex::encode(ack.id), "sequence":ack.seq.to_string()
