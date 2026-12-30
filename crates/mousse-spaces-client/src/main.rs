@@ -4,7 +4,9 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use mousse_spaces_client::{Operation, Profile, CAPABILITIES, CAPABILITIES_V1, FRAME, LIMIT};
+use mousse_spaces_client::{
+    declare_abilities, Operation, Profile, CAPABILITIES, CAPABILITIES_V1, FRAME, LIMIT,
+};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
@@ -83,6 +85,11 @@ struct Unwatch {
 #[serde(deny_unknown_fields)]
 struct Hello {
     version: u32,
+    /// What the desktop's readers take past old caps (version 2): announced
+    /// to the member's other devices. A desktop sends it only once its
+    /// readers take larger values.
+    #[serde(default)]
+    abilities: Vec<String>,
 }
 
 fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T> {
@@ -95,12 +102,19 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T> {
 fn hello(input: &str) -> Result<(Value, u32)> {
     // Version 1 keeps its original list. Version 2 adds the Group edit ops
     // and `groups.watch`.
-    match object::<Hello>(input)?.version {
-        1 => Ok((json!({"version":1, "capabilities":CAPABILITIES_V1}), 1)),
-        2 => Ok((
-            json!({"version":2, "capabilities":CAPABILITIES.as_slice()}),
-            2,
-        )),
+    let h = object::<Hello>(input)?;
+    match h.version {
+        1 if h.abilities.is_empty() => {
+            Ok((json!({"version":1, "capabilities":CAPABILITIES_V1}), 1))
+        }
+        2 => {
+            let mut response = json!({"version":2, "capabilities":CAPABILITIES.as_slice()});
+            // Only when declared: the reply stays as it was for others.
+            if !h.abilities.is_empty() {
+                response["abilities"] = json!(declare_abilities(&h.abilities));
+            }
+            Ok((response, 2))
+        }
         _ => Err("unsupported"),
     }
 }
