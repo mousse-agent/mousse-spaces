@@ -1288,7 +1288,7 @@ fn a_declaration_rises_is_withdrawn_and_comes_back_only_newer() {
     let unbounded = names(&["sealed-unbounded-v1"]);
     let both = names(&["sealed-long-v1", "sealed-unbounded-v1"]);
     let declare = |counter: u64, abilities: &[String]| {
-        jo.private_declare(&[2; 65], &[counter as u8; 8], counter, abilities)
+        jo.private_declare(&[2; 65], a.jo, &[counter as u8; 8], counter, abilities)
     };
     let listed = || {
         a.person(MINA)
@@ -1314,10 +1314,15 @@ fn a_declaration_rises_is_withdrawn_and_comes_back_only_newer() {
     // Not enrolled yet, or for another seal key: refused.
     assert!(denied(declare(1, &unbounded)));
     jo.private_enroll(&[2; 65], &[2; 8]).unwrap();
-    assert!(denied(jo.private_declare(&[3; 65], &[1; 8], 1, &unbounded)));
+    let other_seal = jo.private_declare(&[3; 65], a.jo, &[1; 8], 1, &unbounded);
+    assert!(denied(other_seal));
+    // A declaration naming another member, for this device's seal key.
+    let other_member = jo.private_declare(&[2; 65], a.kim, &[1; 8], 1, &unbounded);
+    assert!(denied(other_member));
     assert_eq!(version(), before);
     declare(1, &both).unwrap();
-    assert_eq!(version() / 16, 4, "the first declaration raises the floor");
+    // The first declaration raises the floor to 4.
+    assert_eq!(version() / 16, 4);
     assert_eq!(
         listed(),
         Some(DeviceAbilities {
@@ -1353,7 +1358,8 @@ fn a_declaration_rises_is_withdrawn_and_comes_back_only_newer() {
     jo.private_enroll(&[4; 65], &[4; 8]).unwrap();
     assert_eq!(listed(), None);
     assert!(denied(declare(4, &both)));
-    jo.private_declare(&[4; 65], &[4; 8], 1, &both).unwrap();
+    let fresh = jo.private_declare(&[4; 65], a.jo, &[4; 8], 1, &both);
+    assert!(fresh.is_ok());
     assert_eq!(listed().unwrap().effective, both);
 }
 

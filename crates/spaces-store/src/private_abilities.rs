@@ -101,13 +101,15 @@ pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
 
 impl Session<'_> {
     /// Keep the caller device's checked abilities declaration: `abilities`
-    /// (sorted names) at `counter`, for `seal_key`, which must be the seal
-    /// key this device enrolled (`access_denied` otherwise). A counter at or
+    /// (sorted names) at `counter`, naming `member` and `seal_key`, which
+    /// must be the caller and the seal key this device enrolled
+    /// (`access_denied` otherwise). A counter at or
     /// below the last one kept is `stale_revision`, and nothing changes. The
     /// effective set becomes the declaration's names. People only.
     pub fn private_declare(
         &self,
         seal_key: &[u8],
+        member: Id,
         declaration: &[u8],
         counter: u64,
         abilities: &[String],
@@ -116,7 +118,7 @@ impl Session<'_> {
             let Principal::Person { id, device, .. } = &actor else {
                 return Err(Denied.into());
             };
-            if crate::private::pending(db, *id)? || declaration.is_empty() {
+            if *id != member || crate::private::pending(db, *id)? || declaration.is_empty() {
                 return Err(Denied.into());
             }
             if declaration.len() > MAX_DECLARATION {

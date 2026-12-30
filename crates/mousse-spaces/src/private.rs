@@ -15,8 +15,9 @@ use spaces_core::{
     wire::{
         self,
         private::{
-            Add, Changed, Conversation, DeviceKey, DeviceKeys, Devices, Enroll, Enrolled, Entry,
-            List, Listing, Open, Opened, Rekey, Remove, Replier, Send as Reply, Sent, Start,
+            Add, Changed, Conversation, Declare, DeviceAbilities, DeviceKey, DeviceKeys, Devices,
+            Enroll, Enrolled, Entry, List, Listing, Open, Opened, Rekey, Remove, Replier,
+            Send as Reply, Sent, Start,
         },
     },
     Id, PublicKey,
@@ -302,7 +303,14 @@ pub(crate) fn rekey(
 
 /// Device keys of the members named who may read `place` (a channel, or a
 /// conversation the caller reads); a bot resolves to its owner's devices.
-pub(crate) fn devices(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) -> Result<Vec<u8>> {
+/// Each device's abilities go only to a connection that declared
+/// `sealed-unbounded-v1`: older decoders refuse the extra fields.
+pub(crate) fn devices(
+    session: &RemoteSession<'_>,
+    mode: Mode<'_>,
+    features: crate::dispatch::Features,
+    body: &[u8],
+) -> Result<Vec<u8>> {
     open_gate(mode)?;
     let r = Devices::decode(body)?;
     // The place is a conversation the caller reads, or else a channel.
@@ -324,7 +332,12 @@ pub(crate) fn devices(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) 
                 device: d.device,
                 seal,
                 proof: d.proof,
-                abilities: None,
+                abilities: d.abilities.filter(|_| features.sealed_unbounded).map(|a| {
+                    DeviceAbilities {
+                        declaration: a.declaration,
+                        effective: a.effective,
+                    }
+                }),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -349,6 +362,31 @@ pub(crate) fn enroll(
     // caller's own device row.
     let _ = member;
     session.private_enroll(r.key.as_bytes(), &r.proof)?;
+    Ok(Enrolled.encode())
+}
+
+/// `private.abilities`: keep the caller device's abilities declaration once
+/// it checks: signed by this device, for this Group, with sorted names. The
+/// store checks it names the caller and the seal key this device enrolled,
+/// and that its counter is above the last one kept (`stale_revision`).
+pub(crate) fn declare(
+    session: &RemoteSession<'_>,
+    mode: Mode<'_>,
+    group: Id,
+    device: PublicKey,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    open_gate(mode)?;
+    let r = Declare::decode(body)?;
+    let d = wire::private::declared(&r.declaration, group, device)
+        .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;
+    session.private_declare(
+        d.seal.as_bytes(),
+        d.member,
+        &r.declaration,
+        d.counter,
+        &d.abilities,
+    )?;
     Ok(Enrolled.encode())
 }
 
