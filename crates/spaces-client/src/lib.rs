@@ -142,6 +142,14 @@ pub fn hello_names() -> &'static [&'static str] {
     transport::names::ORDER
 }
 
+/// From now on, every connection this process opens declares
+/// `long-names-v1`: its host reads names of any length and short directory
+/// pages. Call it only for such a host; it cannot be undone. Connections
+/// already open keep what they declared.
+pub fn declare_long_names() {
+    transport::names::declare_long_names();
+}
+
 pub fn now() -> Result<u64> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
