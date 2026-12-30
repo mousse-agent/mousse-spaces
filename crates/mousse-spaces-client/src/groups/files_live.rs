@@ -138,10 +138,17 @@ async fn files_through_the_bridge_send_retry_and_read() {
 
     // Jo reads it back in two pieces and checks the hash.
     let mut jo = open(roots[1].path(), 8, 4);
+    // Each profile names the Group by a handle of its own.
+    let jo_listed = call(&mut jo, Operation::List, json!({})).await.unwrap();
+    let jo_handle = jo_listed["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(jo_handle, handle);
     let opened = call(
         &mut jo,
         Operation::Open,
-        json!({"groupId": handle, "channelId": general}),
+        json!({"groupId": jo_handle, "channelId": general}),
     )
     .await
     .unwrap();
@@ -161,7 +168,7 @@ async fn files_through_the_bridge_send_retry_and_read() {
         let piece = call(
             &mut jo,
             Operation::FilesRead,
-            json!({"groupId": handle, "channelId": general, "messageId": message,
+            json!({"groupId": jo_handle, "channelId": general, "messageId": message,
                 "index": 0, "offset": got.len().to_string()}),
         )
         .await
@@ -216,7 +223,7 @@ async fn files_through_the_bridge_send_retry_and_read() {
     let opened = call(
         &mut jo,
         Operation::Open,
-        json!({"groupId": handle, "channelId": general}),
+        json!({"groupId": jo_handle, "channelId": general}),
     )
     .await
     .unwrap();
@@ -240,7 +247,7 @@ async fn files_through_the_bridge_send_retry_and_read() {
         let piece = call(
             &mut jo,
             Operation::FilesRead,
-            json!({"groupId": handle, "channelId": general,
+            json!({"groupId": jo_handle, "channelId": general,
                 "messageId": receipt["messageId"], "index": 1, "offset": "0"}),
         )
         .await
@@ -668,6 +675,104 @@ async fn a_replayed_receipt_needs_current_access_and_the_same_account_and_payloa
     )
     .await;
     assert!(replay.is_err() && replay != Ok(in_general), "{replay:?}");
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// A pending file send the server committed, its receipt never saved here,
+/// is refused once the sender is taken out of the channel: no receipt is
+/// given or saved, and the channel still holds the one message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_resend_after_access_is_revoked_stays_denied() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let mina_session = store.session(g.group, &key(3)).unwrap();
+    let jo = mina_session
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let design = mina_session
+        .apply(
+            [3; 16],
+            2,
+            Command::Create(Selection {
+                name: "Design".into(),
+                members: vec![g.owner, jo],
+                bots: vec![],
+            }),
+        )
+        .unwrap()
+        .id;
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut jo_p = Profile::open(
+        root.path(),
+        [8; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(4)),
+        }],
+    )
+    .unwrap();
+    let design_hex = hex::encode(design);
+    let listed = call(&mut jo_p, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let send = |uploads: Vec<&str>| {
+        json!({"groupId": handle, "channelId": design_hex, "clientMessageId": "p-1",
+            "text": "", "mentions": [], "files": uploads})
+    };
+    let a = upload(&mut jo_p, &handle, &design_hex, "a.png", b"a").await;
+    jo_p.db
+        .execute_batch(
+            "CREATE TRIGGER interrupt_ack BEFORE UPDATE OF seq ON drafts
+             BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        call(&mut jo_p, Operation::Send, send(vec![&a])).await,
+        Err("storage_unavailable")
+    );
+    jo_p.db.execute_batch("DROP TRIGGER interrupt_ack").unwrap();
+
+    let owner_key = key(3);
+    let mut mina = endpoint.open(&owner_key, g.group).await.unwrap();
+    let narrowed = Action::UpdateChannel(
+        design,
+        Selection {
+            name: "Design".into(),
+            members: vec![g.owner],
+            bots: vec![],
+        },
+    );
+    mina.command([9; 16], narrowed).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            call(&mut jo_p, Operation::Send, send(vec![&a])).await,
+            Err("access_denied")
+        );
+    }
+    let saved: Option<i64> = jo_p
+        .db
+        .query_row("SELECT seq FROM drafts WHERE client_id='p-1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(saved, None, "no receipt saved");
+    let mut reader = endpoint.open(&owner_key, g.group).await.unwrap();
+    assert_eq!(reader.history(design, None).await.unwrap().rows.len(), 1);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
@@ -1178,6 +1283,293 @@ async fn a_message_larger_than_a_frame_comes_back_alone_and_paging_moves_past_it
     .await
     .unwrap();
     assert_eq!(ids(&next), [newest["messageId"].clone()]);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// The desktop's page rules hold when files-v1 trims the server's pages:
+/// an `open` with `after` answers every new message up to `head` or
+/// `limit`, never part; `open` and `history` are contiguous up to `head` or
+/// `before - 1` and never empty while older messages remain; at most 12.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn page_rules_hold_when_large_file_records_trim_the_server_pages() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut mina = Profile::open(
+        root.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let general = hex::encode(g.general);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    // 1-5 and 8-9 plain; 6 and 7 each with about 150 KiB of signed record
+    // (long names, so its JSON still fits one bridge frame): no server page
+    // holds both.
+    const COPIES: usize = 480;
+    let long = "n".repeat(255);
+    for seq in 1..=9u64 {
+        let token = format!("p-{seq}");
+        let body = if seq == 6 || seq == 7 {
+            let up = upload(&mut mina, &handle, &general, &long, b"x").await;
+            json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+                "text": "", "mentions": [], "files": vec![up.as_str(); COPIES]})
+        } else {
+            json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+                "text": format!("m{seq}"), "mentions": []})
+        };
+        let sent = call(&mut mina, Operation::Send, body).await.unwrap();
+        assert_eq!(sent["sequence"], json!(seq.to_string()));
+    }
+    let seqs = |page: &Value| -> Vec<u64> {
+        let rows = page["messages"].as_array().unwrap();
+        assert!(rows.len() <= 12, "{} rows", rows.len());
+        rows.iter()
+            .map(|m| m["sequence"].as_str().unwrap().parse().unwrap())
+            .collect()
+    };
+    let open = |after: Option<&str>| {
+        let mut req = json!({"groupId": handle, "channelId": general});
+        if let Some(after) = after {
+            req["after"] = json!(after);
+        }
+        req
+    };
+
+    // Without `after`: short (the server page stops before 6) but contiguous
+    // up to head and not empty.
+    let first = call(&mut mina, Operation::Open, open(None)).await.unwrap();
+    assert_eq!(first["head"], json!("9"));
+    let shown = seqs(&first);
+    assert!(!shown.is_empty() && shown.len() < 9, "{shown:?}");
+    assert_eq!(*shown.last().unwrap(), 9);
+    assert!(shown.windows(2).all(|w| w[1] == w[0] + 1), "{shown:?}");
+
+    // With `after`: every new message up to head, or limit; never part.
+    for after in 0..=9u64 {
+        let answer = call(&mut mina, Operation::Open, open(Some(&after.to_string()))).await;
+        match answer {
+            Ok(page) => assert_eq!(seqs(&page), (after + 1..=9).collect::<Vec<_>>(), "{after}"),
+            Err(code) => {
+                assert_eq!(code, "limit", "{after}");
+                // Refused only when the new messages outrun one server page.
+                assert!(after < *shown.first().unwrap() - 1, "{after}");
+            }
+        }
+    }
+
+    // `history`: contiguous down from `before - 1`, never empty while older
+    // messages remain, and every message once when followed to the start.
+    let mut seen = shown.clone();
+    let mut before = *shown.first().unwrap();
+    while before > 1 {
+        let page = call(
+            &mut mina,
+            Operation::History,
+            json!({"groupId": handle, "channelId": general, "before": before.to_string()}),
+        )
+        .await
+        .unwrap();
+        let got = seqs(&page);
+        assert!(!got.is_empty(), "empty before {before}");
+        assert_eq!(*got.last().unwrap(), before - 1, "{got:?}");
+        assert!(got.windows(2).all(|w| w[1] == w[0] + 1), "{got:?}");
+        before = got[0];
+        seen.splice(0..0, got);
+    }
+    assert_eq!(seen, (1..=9).collect::<Vec<_>>());
+    // Before the first message: nothing older, an empty page.
+    let none = call(
+        &mut mina,
+        Operation::History,
+        json!({"groupId": handle, "channelId": general, "before": "1"}),
+    )
+    .await
+    .unwrap();
+    assert!(seqs(&none).is_empty());
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// Two replay checks of an acknowledged file send: blank text sent with a
+/// file and the fallback sentence typed out are different messages, even
+/// with the same upload IDs; and a replay with uploads begun anew leaves
+/// none of their names behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_keeps_the_fallback_flag_and_leaves_no_fresh_names() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut mina = Profile::open(
+        root.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let general = hex::encode(g.general);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    const MARK: &str = "FRESH-9c1e";
+    let name = format!("{MARK}.png");
+    let send = |text: &str, uploads: Vec<&str>| {
+        json!({"groupId": handle, "channelId": general, "clientMessageId": "fb-1",
+            "text": text, "mentions": [], "files": uploads})
+    };
+    let first_upload = upload(&mut mina, &handle, &general, &name, b"f").await;
+    let first = call(&mut mina, Operation::Send, send("", vec![&first_upload]))
+        .await
+        .unwrap();
+    // The fallback sentence typed out, with the very same upload IDs.
+    assert_eq!(
+        call(
+            &mut mina,
+            Operation::Send,
+            send(
+                &spaces_core::wire::files::fallback_text(1),
+                vec![&first_upload]
+            )
+        )
+        .await,
+        Err("id_conflict")
+    );
+    // A restart begins the file anew: the replay answers, and the fresh
+    // upload's name does not stay.
+    let fresh = upload(&mut mina, &handle, &general, &name, b"f").await;
+    assert_ne!(fresh, first_upload);
+    assert_eq!(names(&mina, MARK), 1);
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("", vec![&fresh]))
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(names(&mina, MARK), 0);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// A stored chunk changed under the server, same length: the bridge hashes
+/// what it reads and refuses the last piece, whether it read in order or
+/// starts at the end with nothing remembered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_corrupted_chunk_of_the_same_length_is_refused_at_the_end() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let open = |endpoint: &spaces_client::Endpoint, root: &std::path::Path, id: u8| {
+        Profile::open(
+            root,
+            [id; 16],
+            endpoint.clone(),
+            vec![Enrollment {
+                group: g.group,
+                signer: Box::new(key(3)),
+            }],
+        )
+        .unwrap()
+    };
+    let general = hex::encode(g.general);
+    let bytes: Vec<u8> = (0..CHUNK + 500).map(|i| (i % 239) as u8).collect();
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let mut mina = open(&endpoint, root.path(), 9);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let up = upload(&mut mina, &handle, &general, "plan.bin", &bytes).await;
+    let sent = call(
+        &mut mina,
+        Operation::Send,
+        json!({"groupId": handle, "channelId": general, "clientMessageId": "c-1",
+            "text": "", "mentions": [], "files": [up]}),
+    )
+    .await
+    .unwrap();
+    drop(mina);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+
+    // One byte of the stored last chunk flipped, its length unchanged.
+    let file = data
+        .path()
+        .join("spaces")
+        .join(hex::encode(g.group))
+        .join("space.sqlite");
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let mut tail: Vec<u8> = db
+        .query_row(
+            "SELECT bytes FROM file_chunks WHERE start=?",
+            [CHUNK as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    tail[0] ^= 1;
+    db.execute(
+        "UPDATE file_chunks SET bytes=? WHERE start=?",
+        rusqlite::params![tail, CHUNK as i64],
+    )
+    .unwrap();
+    drop(db);
+
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let read = |offset: usize| {
+        json!({"groupId": handle, "channelId": general, "messageId": sent["messageId"],
+            "index": 0, "offset": offset.to_string()})
+    };
+    // In order, after the page that carried the signed record.
+    let mut mina = open(&endpoint, root.path(), 9);
+    call(
+        &mut mina,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    let first = call(&mut mina, Operation::FilesRead, read(0))
+        .await
+        .unwrap();
+    assert_eq!(first["more"], json!(true));
+    assert_eq!(
+        call(&mut mina, Operation::FilesRead, read(CHUNK)).await,
+        Err("invalid_request")
+    );
+    drop(mina);
+    // Straight to the last piece on a fresh profile: what came before is
+    // read again for the hash, and the piece is still refused.
+    let other = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(other.path(), 0o700);
+    let mut fresh = open(&endpoint, other.path(), 7);
+    let fresh_handle =
+        call(&mut fresh, Operation::List, json!({})).await.unwrap()["groups"][0]["groupId"].clone();
+    let mut last = read(CHUNK);
+    last["groupId"] = fresh_handle;
+    assert_eq!(
+        call(&mut fresh, Operation::FilesRead, last).await,
+        Err("invalid_request")
+    );
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }

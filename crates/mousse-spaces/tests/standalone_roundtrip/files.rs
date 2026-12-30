@@ -199,7 +199,9 @@ async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record(
 /// Over the socket, the frame bound by peer and kind: a legacy peer's frame
 /// over `MESSAGE + 2048` ends its session as before, whatever its kind; with
 /// `files-v1` a whole chunk is read, and any other kind over that bound still
-/// ends the session. Just under the bound, a frame is read and answered.
+/// ends the session. Just under the bound, a send is read and answered.
+/// (Other request kinds were already limited to `CONTROL` by
+/// `Frame::decode`, below this bound.)
 #[tokio::test]
 async fn only_a_files_session_sends_a_chunk_past_the_old_frame_bound() {
     use spaces_core::wire::{pack, Value::*, MESSAGE};
@@ -217,7 +219,7 @@ async fn only_a_files_session_sends_a_chunk_past_the_old_frame_bound() {
     let mut old = e.clone();
     old.declare_features = false;
     for (kind, body) in [
-        ("history", padded(MESSAGE)),
+        ("send", padded(MESSAGE)),
         ("history", padded(over)),
         ("send", padded(over)),
         ("file.part", padded(CHUNK)),
@@ -294,6 +296,60 @@ async fn only_a_files_session_sends_a_chunk_past_the_old_frame_bound() {
         (done.id, done.offset, done.complete),
         (up.id, CHUNK as u64, true)
     );
+    server.shutdown().await;
+}
+
+/// An oversized frame ends only its own connection: a fresh one from the
+/// same device then begins, sends parts, sends with files and reads history.
+#[tokio::test]
+async fn after_an_oversized_frame_a_fresh_connection_works() {
+    use spaces_core::wire::{pack, Value::*, MESSAGE};
+    let root = tempfile::tempdir().unwrap();
+    let mina = key(3);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let mut closed = e.open(&mina, g.group).await.unwrap();
+    let over = pack(vec![(1, Bytes(vec![0; MESSAGE + 4096]))]);
+    assert_eq!(
+        closed.raw_exchange_for_tests("history", over).await.err(),
+        Some(Error::Transport)
+    );
+
+    let mut client = e.open(&mina, g.group).await.unwrap();
+    let bytes = b"after the close".to_vec();
+    let up = client
+        .file_begin(
+            g.general,
+            "a.txt",
+            "text/plain",
+            bytes.len() as u64,
+            sha(&bytes),
+        )
+        .await
+        .unwrap();
+    assert!(client.file_part(up.id, 0, &bytes).await.unwrap().complete);
+    let draft = client.prepare(g.general, "with a file").unwrap();
+    let entry = File {
+        name: "a.txt".into(),
+        r#type: "text/plain".into(),
+        size: bytes.len() as u64,
+        sha256: sha(&bytes),
+    };
+    let record = client.sign_files(&draft, vec![entry], false).unwrap();
+    let ack = client
+        .transmit_files(&draft, &record, &[up.id])
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let page = client.history(g.general, None).await.unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].message.id, ack.id);
+    assert_eq!(page.rows[0].files.as_ref().unwrap().files[0].name, "a.txt");
     server.shutdown().await;
 }
 

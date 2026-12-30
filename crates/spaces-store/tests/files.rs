@@ -742,3 +742,174 @@ fn the_same_bytes_twice_in_one_message_under_one_name_or_two() {
         ack
     );
 }
+
+#[test]
+fn a_purged_file_message_still_answers_its_exact_retry_and_refuses_a_changed_one() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let jo = store.session(g.group, &key(2)).unwrap();
+    let t = now();
+    let old = t - 3 * 86_400_000;
+    let a = photo();
+    let ua = upload(&jo, g.general, "p.jpg", &a, old);
+    let signed = message(&g, g.general, 3, "old", old);
+    let files = record(&signed, &[("p.jpg", &a)], false);
+    let first = jo.send_files(&signed, None, &files, &[ua], old).unwrap();
+    let revision = owner.view().unwrap().revision;
+    owner
+        .apply([7; 16], revision, Command::SetRetention { days: 1, now: t })
+        .unwrap();
+    assert!(matches!(
+        owner.file_read(g.general, [3; 16], 0, 0, t),
+        Err(Error::Gone)
+    ));
+    // The same message and file list, signed again, with an upload the
+    // server never saw: the first receipt, though the message is purged.
+    let resigned = record(&signed, &[("p.jpg", &a)], false);
+    assert_eq!(
+        jo.send_files(&signed, None, &resigned, &[[0xee; 16]], t)
+            .unwrap(),
+        first
+    );
+    // Without its files, or with another list: id_conflict, never a match.
+    assert!(matches!(jo.send(&signed, t), Err(Policy(Conflict))));
+    let other = record(&signed, &[("q.jpg", &a)], false);
+    assert!(matches!(
+        jo.send_files(&signed, None, &other, &[[0xee; 16]], t),
+        Err(Policy(Conflict))
+    ));
+    // A plain message purged the same way never matches a retry with files.
+    let plain = message(&g, g.general, 4, "plain", old);
+    let plain_ack = jo.send(&plain, old);
+    assert!(plain_ack.is_ok());
+    owner
+        .apply(
+            [8; 16],
+            owner.view().unwrap().revision,
+            Command::SetRetention { days: 2, now: t },
+        )
+        .unwrap();
+    let late = record(&plain, &[("p.jpg", &a)], false);
+    assert!(matches!(
+        jo.send_files(&plain, None, &late, &[[0xee; 16]], t),
+        Err(Policy(Conflict))
+    ));
+}
+
+#[test]
+fn a_file_message_is_never_refused_on_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    let jo = store.session(g.group, &key(2)).unwrap();
+    let t = now();
+    let a = photo();
+    let ua = upload(&jo, g.general, "p.jpg", &a, t);
+    // A policy far below what the Group holds, and read-only.
+    let policy = spaces_store::GroupLimits {
+        version: 1,
+        max_people: 10,
+        max_bytes: 1,
+        read_only: true,
+    };
+    store.set_limits(g.group, policy).unwrap();
+    let signed = message(&g, g.general, 3, &fallback_text(1), t);
+    let files = record(&signed, &[("p.jpg", &a)], true);
+    let before = store.usage(g.group).unwrap().logical_bytes;
+    let ack = jo.send_files(&signed, None, &files, &[ua], t).unwrap();
+    assert_eq!(ack.seq, 1);
+    assert!(store.usage(g.group).unwrap().logical_bytes > before);
+    assert_eq!(read_all(&jo, g.general, [3; 16], 0, t), a);
+}
+
+#[test]
+fn an_upload_belongs_to_one_device_of_a_member() {
+    use spaces_core::wire::{Challenge, Frame, Login, Proof};
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    let jo = store.session(g.group, &key(2)).unwrap();
+    // Jo's laptop (key 5), approved from Jo's first device.
+    let challenge = Challenge {
+        client: [1; 32],
+        nonce: [2; 32],
+        expires: 60_000,
+    };
+    let login = Login::AddDevice { member: g.jo };
+    let frame = Frame {
+        kind: login.request_kind().into(),
+        id: [5; 16],
+        group: Some(g.group),
+        body: login.body(&challenge, Some(g.group), [5; 16], &key(5)),
+    };
+    let proof = Proof::verify(&frame, challenge, 10).unwrap();
+    let request = store.request_device(&proof, 10).unwrap();
+    jo.apply(
+        [9; 16],
+        jo.view().unwrap().revision,
+        Command::ApproveDevice {
+            id: request.id,
+            applicant: key(5).public_key(),
+            now: 10,
+        },
+    )
+    .unwrap();
+    let laptop = store.session(g.group, &key(5)).unwrap();
+    let t = now();
+    let a = photo();
+    let begin = |s: &Session| {
+        s.file_begin(g.general, "p.jpg", "image/jpeg", a.len() as u64, sha(&a), t)
+            .unwrap()
+    };
+    let phone_upload = begin(&jo);
+    jo.file_part(phone_upload.id, 0, &a[..CHUNK], t).unwrap();
+    // The laptop never resumes the phone's upload, nor writes to it.
+    let laptop_upload = begin(&laptop);
+    assert!(laptop_upload.id != phone_upload.id && laptop_upload.offset == 0);
+    assert!(matches!(
+        laptop.file_part(phone_upload.id, CHUNK as u64, &a[CHUNK..2 * CHUNK], t),
+        Err(Policy(Denied))
+    ));
+    // Nor sends it: the phone finishes it, the laptop's send naming it is
+    // refused, and the phone's own send of it commits.
+    let finished = upload(&jo, g.general, "p.jpg", &a, t);
+    assert_eq!(finished, phone_upload.id);
+    let from_laptop = Message {
+        group: g.group,
+        channel: g.general,
+        id: [7; 16],
+        member: g.jo,
+        author: key(5).public_key(),
+        created: t,
+        text: "from the laptop".into(),
+    }
+    .signed(&key(5))
+    .unwrap();
+    let files = MessageFiles::for_message(
+        &from_laptop,
+        vec![File {
+            name: "p.jpg".into(),
+            r#type: "image/jpeg".into(),
+            size: a.len() as u64,
+            sha256: sha(&a),
+        }],
+        false,
+    )
+    .unwrap()
+    .signed_with(&key(5))
+    .unwrap();
+    assert!(matches!(
+        laptop.send_files(&from_laptop, None, &files, &[phone_upload.id], t),
+        Err(Error::Request)
+    ));
+    let signed = message(&g, g.general, 3, "from the phone", t);
+    let mine = record(&signed, &[("p.jpg", &a)], false);
+    assert_eq!(
+        jo.send_files(&signed, None, &mine, &[phone_upload.id], t)
+            .unwrap()
+            .seq,
+        1
+    );
+}

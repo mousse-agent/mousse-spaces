@@ -1004,6 +1004,10 @@ impl Engine {
                         private: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
+                        files: crate::files::offered()
+                            && names
+                                .iter()
+                                .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
                         reactions: names.iter().any(
                             |n| matches!(n, Text(t) if t == wire::reactions::FEATURE_REACTIONS),
                         ),
@@ -1014,9 +1018,6 @@ impl Engine {
                             && names
                                 .iter()
                                 .any(|n| matches!(n, Text(t) if t == wire::FEATURE_UNBOUNDED)),
-                        files: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -1067,8 +1068,10 @@ impl Engine {
                 if self.unbounded {
                     echoed.push(Text(wire::FEATURE_UNBOUNDED.into()));
                 }
-                // Files: every server that keeps them echoes them.
-                echoed.push(Text(wire::FEATURE_FILES.into()));
+                // Files, only where the store can raise its format floor.
+                if crate::files::offered() {
+                    echoed.push(Text(wire::FEATURE_FILES.into()));
+                }
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
