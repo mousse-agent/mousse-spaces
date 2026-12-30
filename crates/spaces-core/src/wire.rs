@@ -403,6 +403,26 @@ pub enum Login {
     /// may be any key: the statement is the authority. Never opens a session.
     RevokeStatement(account::Revocation),
 }
+impl Action {
+    /// Refuse a name past the writer limits ([`crate::MAX_LABEL_CHARS`],
+    /// [`crate::rights::MAX_ROLE_NAME`] for a role): what a client checks
+    /// before writing to a server that did not echo `long-names-v1`.
+    pub fn within_name_limits(&self) -> Result<()> {
+        let over = |n: &String, limit| n.chars().count() > limit;
+        let label = crate::MAX_LABEL_CHARS;
+        ensure(!match self {
+            Self::Create(o) => over(&o.name, label) || over(&o.display, label),
+            Self::Private(name)
+            | Self::Rename(name)
+            | Self::RegisterBot { name, .. }
+            | Self::RegisterPersonalBot { name, .. } => over(name, label),
+            Self::CreateChannel(s) | Self::UpdateChannel(_, s) => over(&s.name, label),
+            Self::SaveRole { name, .. } => over(name, crate::rights::MAX_ROLE_NAME),
+            _ => false,
+        })
+    }
+}
+
 impl Login {
     /// Refuse a Group or display name past [`crate::MAX_LABEL_CHARS`]: what
     /// a server asks of a client without `long-names-v1`.
@@ -1862,6 +1882,38 @@ mod tests {
             (4, Uint(1))
         ])
         .is_err());
+    }
+
+    #[test]
+    fn an_action_within_the_old_limits_is_checked_only_on_its_names() {
+        let long = "a".repeat(crate::MAX_LABEL_CHARS + 1);
+        let ok = "a".repeat(crate::MAX_LABEL_CHARS);
+        let selection = |name: &str| Selection {
+            name: name.into(),
+            members: vec![],
+            bots: vec![],
+        };
+        let role = |name: &str| Action::SaveRole {
+            role: [1; 16],
+            name: name.into(),
+            members: vec![],
+        };
+        for (n, (fits, action)) in [
+            (true, Action::Rename(ok.clone())),
+            (false, Action::Rename(long.clone())),
+            (false, Action::Private(long.clone())),
+            (false, Action::CreateChannel(selection(&long))),
+            (false, Action::UpdateChannel([1; 16], selection(&long))),
+            (true, Action::UpdateChannel([1; 16], selection(&ok))),
+            (true, role(&"r".repeat(crate::rights::MAX_ROLE_NAME))),
+            (false, role(&"r".repeat(crate::rights::MAX_ROLE_NAME + 1))),
+            (true, Action::Invite(1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(action.within_name_limits().is_ok(), fits, "{n}");
+        }
     }
 
     #[test]

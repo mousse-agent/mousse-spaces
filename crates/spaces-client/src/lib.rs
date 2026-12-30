@@ -150,6 +150,15 @@ pub fn declare_long_names() {
     transport::names::declare_long_names();
 }
 
+/// Refuse, before sending, a name past the old limits to a server that did
+/// not echo `long-names-v1`: it would refuse it and close the socket.
+fn names_fit(transport: &Transport, action: &Action) -> Result<()> {
+    if transport.server_long_names {
+        return Ok(());
+    }
+    action.within_name_limits().map_err(|_| Error::InvalidName)
+}
+
 pub fn now() -> Result<u64> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -362,6 +371,7 @@ impl Endpoint {
             revision: None,
             action: Action::Create(owner),
         };
+        names_fit(&transport, &command.action)?;
         let signed = command.signed(creator, None, None, now()? + 60_000);
         let mut f = transport
             .exchange("command", pack(vec![(1, Bytes(signed))]), "ok")
@@ -393,6 +403,7 @@ impl Endpoint {
             revision: None,
             action: Action::Create(owner),
         };
+        names_fit(&transport, &command.action)?;
         let signed = command.signed(creator, None, None, now()? + 60_000);
         let mut f = transport
             .exchange("status", pack(vec![(1, Bytes(signed))]), "ok")
@@ -1307,6 +1318,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if expected != self.revision {
             return Err(Error::Stale);
         }
+        names_fit(&self.transport, &action)?;
         match &mut action {
             Action::Create(_) => return Err(Error::Invalid),
             // Never send a personal kind to a server that did not echo
@@ -1469,6 +1481,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// draft over the old caps may be sent on it.
     pub fn supports_unbounded(&self) -> bool {
         self.transport.server_unbounded
+    }
+
+    /// Whether this connection's server echoed `long-names-v1`: it takes
+    /// names past the old limits (120 characters, 64 for roles).
+    pub fn supports_long_names(&self) -> bool {
+        self.transport.server_long_names
     }
 
     /// Whether this Group's server keeps roles and answer rights.
