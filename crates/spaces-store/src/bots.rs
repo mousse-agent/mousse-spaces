@@ -126,6 +126,17 @@ impl BotSession<'_> {
         self.0.file_read(channel, message, index, offset, now)
     }
 
+    /// A long body of a message in a channel this bot reads (`parts-v1`).
+    pub fn body_read(
+        &self,
+        channel: Id,
+        message: Id,
+        offset: u64,
+        now: u64,
+    ) -> Result<crate::BodyBytes> {
+        self.0.body_read(channel, message, offset, now)
+    }
+
     /// A bot's reply must carry an annotation naming the bot, and names the
     /// mention it answers when the bot has an `answer` right saved.
     pub fn send(

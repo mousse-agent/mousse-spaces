@@ -862,6 +862,31 @@ impl RemoteSession<'_> {
         self.0
             .send_files_with(signed, meta, extension, record, uploads, now)
     }
+    /// See [`Session::send_body`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_body(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        files: Option<(&[u8], &[Id])>,
+        record: &[u8],
+        upload: Id,
+        now: u64,
+    ) -> Result<Ack> {
+        self.0
+            .send_body(signed, meta, extension, files, record, upload, now)
+    }
+    /// See [`Session::body_read`].
+    pub fn body_read(
+        &self,
+        channel: Id,
+        message: Id,
+        offset: u64,
+        now: u64,
+    ) -> Result<crate::BodyBytes> {
+        self.0.body_read(channel, message, offset, now)
+    }
 
     /// See [`Session::private_marks`].
     pub fn private_marks(&self) -> Result<Vec<crate::PrivateMark>> {
