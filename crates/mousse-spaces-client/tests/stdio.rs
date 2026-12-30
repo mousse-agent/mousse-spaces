@@ -8491,8 +8491,8 @@ async fn an_owners_rights_read_reads_the_bots_rights_once() {
     assert_eq!(rights["agreements"], first["agreements"], "{rights}");
     // The owner's sealed read on one connection (1), then its agreements:
     // the owner stream (1), the owner's term on both sides of the policy read
-    // (2), and the policy read itself (5).
-    assert_eq!(opened, 9, "connections opened by one groups.rights.read");
+    // (2), and the policy read on one connection (1).
+    assert_eq!(opened, 5, "connections opened by one groups.rights.read");
 
     // The sealed read's connection closes partway: an error, never part of
     // a read.
@@ -8502,6 +8502,21 @@ async fn an_owners_rights_read_reads_the_bots_rights_once() {
     assert!(cut["error"].is_string(), "{cut}");
     let again = ask(&mut p, "groups.rights.read", &at)["result"].clone();
     assert_eq!(again, rights);
+
+    // The policy read alone, as groups.owner.current makes it: one connection
+    // for the genesis, the local read and the owner's sealed records.
+    let current_at = json!({"groupId":handle});
+    let before = relay.connections();
+    let current = ask(&mut p, "groups.owner.current", &current_at);
+    assert_eq!(relay.connections() - before, 1, "{current}");
+    assert!(current["result"].is_object(), "{current}");
+    // Its connection closes partway: an error, and the next read is whole.
+    relay.cut(Relay::REPLY + 3);
+    let cut = ask(&mut p, "groups.owner.current", &current_at);
+    assert!(cut["result"].is_null(), "{cut}");
+    assert!(cut["error"].is_string(), "{cut}");
+    let again = ask(&mut p, "groups.owner.current", &current_at);
+    assert!(again["result"].is_object(), "{again}");
 
     close(p);
     stop.send(()).unwrap();
