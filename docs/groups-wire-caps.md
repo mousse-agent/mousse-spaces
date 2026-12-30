@@ -912,13 +912,10 @@ Each of L, S1 and S2 needs its own approval.
     name is ever added for L.
   - The desktop reads the array from the stdio hello. Android has no stdio hello and reads the array directly, so
     the name must be in the array itself.
-- **Capability-name budget (a desktop limit).** Every desktop (mousse `origin/master`) refuses a bundled client
-  whose `CAPABILITIES` has more than 128 names, and then runs no Groups work at all. Main has 120, files and
-  reactions (#166) bring it to 125, and this plan adds one (126). That cap is a desktop limit, owned by the desktop
-  team; this plan does not change it. Future Groups abilities should extend `groups.limits` (new fields in
-  `limits`) rather than add names until the desktop raises or removes its cap.
-  Desktop PR mousse#4370 removes the cap (the stdio frame and parts bound the list instead); the client stays at
-  128 names or fewer until a desktop build with it is the oldest in use.
+- **No capability-name count limit.** Desktops before mousse 8203424e refused a bundled client whose
+  `CAPABILITIES` had more than 128 names; current desktops have no cap (the stdio frame and parts bound the list),
+  and Android checks only that a name is in the list. Older desktops bundle their own client, so they never see a
+  newer, longer list. The client therefore checks only each name's format and uniqueness, not the count.
 - **Capability-name format.** Every desktop, old or new, refuses the whole hello unless each client capability
   matches `^groups(\.[a-z][a-z0-9_]*)+$`, is at most 64 characters and is unique. So client capabilities never
   contain hyphens (`groups.limits`, never `groups.long-body`). Server `hello` feature names (`unbounded-v1`,
@@ -978,8 +975,7 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
   - an interrupted upload is gone after reconnect, idle expiry or restart;
   - a full disk returns `storage_unavailable` and commits nothing.
 - **App capability**: the `CAPABILITIES` array gains exactly one name, `groups.limits`, and holds no
-  `groups.unbounded` or `groups.long-body`; its length stays ≤ 128 with #166's names included (a unit test asserts
-  the count). Every `groups.watch` reply has `limits` with both flags. Against a W-only server, `unbounded` is true
+  `groups.unbounded` or `groups.long-body`; every name is unique and well formed (a unit test asserts it). Every `groups.watch` reply has `limits` with both flags. Against a W-only server, `unbounded` is true
   and `longBody` false. Against an old server, both are false, and an over-cap send is refused locally.
 - **Hello budget**: with all 18 names compiled in, the client sends exactly 16 (today's 10 plus the first 6 in
   priority order) to an old-server fixture on every connection, and the fixture accepts it. A server that echoes
