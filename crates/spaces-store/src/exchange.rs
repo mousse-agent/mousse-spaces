@@ -1003,6 +1003,21 @@ impl RemoteSession<'_> {
         self.0.visible_channel_ids(most)
     }
 
+    /// See [`Session::visibility_floor`].
+    pub fn visibility_floor(&self) -> Result<u64> {
+        self.0.visibility_floor()
+    }
+
+    /// See [`Session::visibility_changes`].
+    pub fn visibility_changes(
+        &self,
+        since: u64,
+        upto: Option<u64>,
+        after: Option<Id>,
+    ) -> Result<Option<crate::VisibilityChanges>> {
+        self.0.visibility_changes(since, upto, after)
+    }
+
     /// Send with a signed annotation carrying bot mentions.
     pub fn send_with(&self, signed: &[u8], meta: Option<&[u8]>, now: u64) -> Result<Ack> {
         self.0.send_with(signed, meta, now)

@@ -41,6 +41,7 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, RosterPart,
     Settlement, StageReceipt, StageRequest,
 };
+pub use visibility::Changes as VisibilityChanges;
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
 mod private;
@@ -60,6 +61,7 @@ pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
 mod usage;
 mod version;
 mod view;
+mod visibility;
 
 pub use apply::{PendingBot, Receipt};
 pub use view::{Bot, Channel, Info, Person, Roster, View};

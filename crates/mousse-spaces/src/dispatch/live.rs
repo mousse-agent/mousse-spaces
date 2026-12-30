@@ -29,6 +29,14 @@ pub(crate) enum Mark {
         added: Vec<Id>,
         removed: Vec<Id>,
     },
+    /// One page of the changes up to `revision`, before the last: the
+    /// acknowledged revision stays, and the next page starts after `after`.
+    ChangedPage {
+        revision: u64,
+        after: Id,
+        added: Vec<Id>,
+        removed: Vec<Id>,
+    },
     Read(Id, u64),
     /// A private conversation as this reader was told of it.
     Private(Id, (u64, u64)),
@@ -57,7 +65,13 @@ pub(crate) struct Subscription {
     /// for a `watch-resume` subscription to tell what was added or removed.
     /// `None` when there are more than [`TRACKED`]: such a watch is reset on
     /// the next change instead, and the client lists its channels again.
+    /// Also `None` for a `watch-changes` watch, which needs no set.
     visible_channels: Option<BTreeSet<Id>>,
+    /// For a `watch-changes` subscription: the Group's visibility log tells
+    /// what changed, and no channel set is kept. While the changes up to a
+    /// revision take more than one page: that revision and the last channel
+    /// sent.
+    log: Option<Option<(u64, Id)>>,
     /// For a client that reads `private` events: each private conversation
     /// this reader was told of, at (epoch, head). `None` for older clients.
     private: Option<BTreeMap<Id, (u64, u64)>>,
@@ -80,6 +94,24 @@ impl Subscription {
     pub fn member_id(&self) -> Option<Id> {
         self.read_sync.then_some(self.member_id).flatten()
     }
+    /// Channels the client was told it gained or lost sight of.
+    fn seen(&mut self, added: Vec<Id>, removed: Vec<Id>) {
+        if let Some(visible) = self.visible_channels.as_mut() {
+            visible.extend(added);
+            for id in &removed {
+                visible.remove(id);
+            }
+        }
+        for id in &removed {
+            if let Some(pos) = self.channels.iter().position(|(c, _)| c == id) {
+                self.channels.remove(pos);
+                if pos < self.last_reads.len() {
+                    self.last_reads.remove(pos);
+                }
+            }
+        }
+    }
+
     /// Record an event as sent. Unsent events are read again on the next poll.
     pub fn delivered(&mut self, mark: Mark) {
         match mark {
@@ -88,26 +120,25 @@ impl Subscription {
                     *cur = seq;
                 }
             }
+            Mark::ChangedPage {
+                revision,
+                after,
+                added,
+                removed,
+            } => {
+                self.log = Some(Some((revision, after)));
+                self.seen(added, removed);
+            }
             Mark::Changed {
                 revision,
                 added,
                 removed,
             } => {
                 self.revision = revision;
-                if let Some(visible) = self.visible_channels.as_mut() {
-                    visible.extend(added);
-                    for id in &removed {
-                        visible.remove(id);
-                    }
+                if self.log.is_some() {
+                    self.log = Some(None);
                 }
-                for id in &removed {
-                    if let Some(pos) = self.channels.iter().position(|(c, _)| c == id) {
-                        self.channels.remove(pos);
-                        if pos < self.last_reads.len() {
-                            self.last_reads.remove(pos);
-                        }
-                    }
-                }
+                self.seen(added, removed);
             }
             Mark::Read(channel, seq) => {
                 if let Some(pos) = self.channels.iter().position(|(id, _)| *id == channel) {
@@ -184,12 +215,15 @@ impl Engine {
     fn try_subscribe(&self, state: &State, r: &Frame) -> Result<(Vec<u8>, Subscription)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let group = r.group.ok_or(wire::Invalid)?;
-        let (read_sync, watch_resume, private) = match state {
+        let (read_sync, watch_resume, private, watch_changes) = match state {
             State::Active {
                 proof, features, ..
-            } if proof.group() == Some(group) => {
-                (features.read_sync, features.watch_resume, features.private)
-            }
+            } if proof.group() == Some(group) => (
+                features.read_sync,
+                features.watch_resume,
+                features.private,
+                features.watch_resume && features.watch_changes,
+            ),
             _ => return Err(wire::Invalid.into()),
         };
         let mut f = Fields::decode(&r.body)?;
@@ -277,12 +311,29 @@ impl Engine {
             }
             heads.push(Map(item));
         }
-        let visible_channels = if watch_resume {
+        // With the log, changes are read from it, from the client's
+        // revision when the log still has it, so changes it was not yet told
+        // of (also a change cut off between pages) are told again. Older
+        // than the log: start over. No channel set is kept.
+        let (log, since) = if watch_changes {
+            let floor = session.visibility_floor()?;
+            let since = match last_revision {
+                Some(r) if r < floor => return Err(super::ResetRequired.into()),
+                Some(r) => r,
+                None => revision,
+            };
+            (Some(None), since)
+        } else {
+            (None, revision)
+        };
+        let visible_channels = if log.is_some() {
+            None
+        } else if !watch_resume {
+            Some(BTreeSet::new())
+        } else {
             session
                 .visible_channel_ids(TRACKED)?
                 .map(|ids| ids.into_iter().collect())
-        } else {
-            Some(BTreeSet::new())
         };
         // What this reader already knows of: conversations read through
         // their head. Any with an unread reply, also one sent while this
@@ -307,13 +358,14 @@ impl Engine {
                 request: r.id,
                 group,
                 channels,
-                revision,
+                revision: since,
                 member_id,
                 last_reads,
                 read_sync,
                 watch_resume,
                 next_channel: 0,
                 visible_channels,
+                log,
                 private,
             },
         ))
@@ -341,7 +393,48 @@ impl Engine {
             return Err(super::ResetRequired.into());
         }
         let mut removed_now: BTreeSet<Id> = BTreeSet::new();
-        if revision != sub.revision {
+        if let Some(paging) = sub
+            .log
+            .filter(|_| revision != sub.revision || sub.log.flatten().is_some())
+        {
+            // From the visibility log, a page at a time: every page but the
+            // last says more follow (field 9) and keeps the revision.
+            let (upto, after) = match paging {
+                Some((upto, after)) => (Some(upto), Some(after)),
+                None => (None, None),
+            };
+            let Some(page) = session.visibility_changes(sub.revision, upto, after)? else {
+                return Err(super::ResetRequired.into());
+            };
+            let added: Vec<Id> = page.channels.iter().filter(|c| c.1).map(|c| c.0).collect();
+            let removed: Vec<Id> = page.channels.iter().filter(|c| !c.1).map(|c| c.0).collect();
+            removed_now.extend(removed.iter().copied());
+            let mut fields = vec![(1, text("changed")), (6, Uint(page.revision))];
+            if !added.is_empty() {
+                fields.push((7, Array(added.iter().map(|id| bytes(id)).collect())));
+            }
+            if !removed.is_empty() {
+                fields.push((8, Array(removed.iter().map(|id| bytes(id)).collect())));
+            }
+            let mark = match page.next {
+                Some(after) => {
+                    fields.push((9, Uint(1)));
+                    more = true;
+                    Mark::ChangedPage {
+                        revision: page.revision,
+                        after,
+                        added,
+                        removed,
+                    }
+                }
+                None => Mark::Changed {
+                    revision: page.revision,
+                    added,
+                    removed,
+                },
+            };
+            out.push((frame(pack(fields)), mark));
+        } else if revision != sub.revision {
             let (added, removed) = if sub.watch_resume {
                 // More channels than one event can name: start over.
                 let (Some(before), Some(now)) = (
