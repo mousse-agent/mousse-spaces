@@ -68,11 +68,86 @@ pub struct Skipped {
     pub device: PublicKey,
 }
 
+/// The abilities a private reply past the old count caps needs (S1): more
+/// than 32 mentions.
+pub const UNBOUNDED: &[&str] = &[wp::SEALED_UNBOUNDED];
+
 /// A new conversation key, its record, and the devices left out of it.
 pub struct NewKey {
     pub key: ConversationKey,
     pub record: KeyRecord,
     pub skipped: Vec<Skipped>,
+    /// The epoch abilities record, signed by the record's author, when the
+    /// key was made for content that needs abilities
+    /// ([`Client::private_key_needing`]).
+    pub abilities: Option<Vec<u8>>,
+}
+
+/// Whether every verified device in `devices` reads everything `required`
+/// names: its declaration and its effective abilities both list each.
+fn read_by_all(devices: &[wp::DeviceKey], group: Id, required: &[&str]) -> bool {
+    devices.iter().all(|d| d.reads(group, required))
+}
+
+/// The epoch abilities record for `record`, signed by `seal` (the record's
+/// author), naming `required` and the seal keys it is sealed to.
+fn epoch_record(seal: &SoftwareKey, record: &KeyRecord, required: &[&str]) -> Result<Vec<u8>> {
+    let mut names: Vec<String> = required.iter().map(|r| (*r).to_owned()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let devices: Vec<Vec<u8>> = record
+        .sealed
+        .iter()
+        .map(|(d, _)| d.as_bytes().to_vec())
+        .collect();
+    wp::sign_epoch(
+        seal,
+        record.group,
+        record.conversation,
+        record.epoch,
+        &record.encode(),
+        &names,
+        &devices,
+    )
+    .map_err(Error::from)
+}
+
+/// The abilities `epoch`'s content may need, from the key records and epoch
+/// abilities records a reader got: those of a record signed by the key
+/// record's author for exactly that record and its devices. Empty for a
+/// legacy epoch; a record that does not match counts for nothing.
+fn epoch_needs(
+    group: Id,
+    id: Id,
+    epoch: u64,
+    records: &[Vec<u8>],
+    abilities: &[Vec<u8>],
+) -> Result<Vec<String>> {
+    for raw in records {
+        let record = KeyRecord::decode(raw).map_err(sealing)?;
+        record.verify().map_err(sealing)?;
+        if record.group != group || record.conversation != id {
+            return Err(Error::Invalid);
+        }
+        if record.epoch != epoch {
+            continue;
+        }
+        let devices: Vec<Vec<u8>> = record
+            .sealed
+            .iter()
+            .map(|(d, _)| d.as_bytes().to_vec())
+            .collect();
+        for signed in abilities {
+            let Ok(e) = wp::epoch_abilities(signed, group, record.author) else {
+                continue;
+            };
+            if e.matches(id, epoch, raw, &devices) {
+                return Ok(e.abilities);
+            }
+        }
+        return Ok(Vec::new());
+    }
+    Ok(Vec::new())
 }
 
 /// Replies after a position, opened, and the conversation's head.
@@ -116,14 +191,20 @@ fn sealing(_: spaces_seal::Error) -> Error {
 
 /// What is sealed: the words and the bots they mention.
 pub(crate) fn payload(text: &str, mentions: Vec<Id>) -> Result<Vec<u8>> {
-    payload_with(text, mentions, None)
+    payload_with(text, mentions, None, MENTIONS)
 }
 
-/// The same with optional structured data (field 3), sealed with the words.
-fn payload_with(text: &str, mut mentions: Vec<Id>, data: Option<&[u8]>) -> Result<Vec<u8>> {
+/// The same with optional structured data (field 3), sealed with the words,
+/// and at most `most` mentions.
+fn payload_with(
+    text: &str,
+    mut mentions: Vec<Id>,
+    data: Option<&[u8]>,
+    most: usize,
+) -> Result<Vec<u8>> {
     mentions.sort_unstable();
     mentions.dedup();
-    if text.trim().is_empty() || mentions.len() > MENTIONS {
+    if text.trim().is_empty() || mentions.len() > most {
         return Err(Error::Invalid);
     }
     let ids = mentions.iter().map(|id| Bytes(id.to_vec())).collect();
@@ -209,6 +290,39 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(())
     }
 
+    /// Whether this Group's server takes device abilities declarations and
+    /// epoch abilities records (`sealed-unbounded-v1`).
+    pub fn supports_sealed(&self) -> bool {
+        self.transport.server_sealed
+    }
+
+    /// `private.abilities`: declare the sealed content this device reads
+    /// (sorted names), for its enrolled seal key `seal`, at `counter`. The
+    /// counter must rise with every declaration this device signs in this
+    /// Group: the same or a lower one is [`Error::Stale`] and changes
+    /// nothing. An empty list withdraws every ability.
+    pub async fn private_declare(
+        &mut self,
+        seal: &SoftwareKey,
+        abilities: &[String],
+        counter: u64,
+    ) -> Result<()> {
+        if !self.transport.server_sealed {
+            return Err(Error::UpdateRequired);
+        }
+        let declaration = wp::sign_abilities(
+            self.device,
+            self.group,
+            self.member,
+            seal.public_key(),
+            abilities,
+            counter,
+        )?;
+        let body = wp::Declare { declaration }.encode();
+        self.private_exchange("private.abilities", body).await?;
+        Ok(())
+    }
+
     /// The conversations in `channel` this member reads, each as they see it.
     pub async fn private_list(&mut self, channel: Id) -> Result<Vec<Conversation>> {
         let f = self
@@ -247,6 +361,17 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         members: &[Id],
         place: Id,
     ) -> Result<(Vec<PublicKey>, Vec<Skipped>, Vec<Id>)> {
+        let (seals, skipped, ready, _) = self.private_device_keys(members, place).await?;
+        Ok((seals, skipped, ready))
+    }
+
+    /// [`Client::private_devices`], with every device whose proof holds.
+    #[allow(clippy::type_complexity)]
+    async fn private_device_keys(
+        &mut self,
+        members: &[Id],
+        place: Id,
+    ) -> Result<(Vec<PublicKey>, Vec<Skipped>, Vec<Id>, Vec<wp::DeviceKey>)> {
         let body = wp::Devices {
             members: members.to_vec(),
             place,
@@ -255,6 +380,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         let f = self.private_exchange("private.devices", body).await?;
         let mut seals = Vec::new();
         let mut skipped = Vec::new();
+        let mut verified = Vec::new();
         // The members with at least one device whose proof holds.
         let mut ready: Vec<Id> = Vec::new();
         for d in wp::DeviceKeys::decode(f)?.devices {
@@ -269,6 +395,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 if !ready.contains(&d.member) {
                     ready.push(d.member);
                 }
+                verified.push(d);
             } else {
                 skipped.push(Skipped {
                     member: d.member,
@@ -276,7 +403,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 });
             }
         }
-        Ok((seals, skipped, ready))
+        Ok((seals, skipped, ready, verified))
     }
 
     /// A new key for `epoch` and its record, sealed to every device of every
@@ -291,10 +418,37 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         bots: &[Id],
         seal: &SoftwareKey,
     ) -> Result<NewKey> {
+        self.private_key_needing(place, conversation, epoch, readers, bots, seal, &[])
+            .await
+    }
+
+    /// [`Client::private_key`] for content that needs `required` abilities
+    /// (such as [`UNBOUNDED`]): every device sealed to must have declared each
+    /// one and still have it in effect, and the server must take epoch
+    /// records (`sealed-unbounded-v1`). Otherwise [`Error::UpdateRequired`]
+    /// (a reader's device must update) and nothing is made. The signed epoch
+    /// abilities record goes in [`NewKey::abilities`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn private_key_needing(
+        &mut self,
+        place: Id,
+        conversation: Id,
+        epoch: u64,
+        readers: &[Id],
+        bots: &[Id],
+        seal: &SoftwareKey,
+        required: &[&str],
+    ) -> Result<NewKey> {
         if readers.binary_search(&self.member).is_err() {
             return Err(Error::Denied);
         }
-        let (devices, skipped, ready) = self.private_devices(readers, place).await?;
+        if !required.is_empty() && !self.transport.server_sealed {
+            return Err(Error::UpdateRequired);
+        }
+        let (devices, skipped, ready, verified) = self.private_device_keys(readers, place).await?;
+        if !read_by_all(&verified, self.group, required) {
+            return Err(Error::UpdateRequired);
+        }
         // Never seal for a reader who has no device that could open it: they
         // would be named a reader and left unable to read.
         if readers.iter().any(|r| !ready.contains(r)) {
@@ -321,10 +475,16 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if !exact_recipients(&record, readers, bots, &devices) {
             return Err(Error::Invalid);
         }
+        let abilities = if required.is_empty() {
+            None
+        } else {
+            Some(epoch_record(seal, &record, required)?)
+        };
         Ok(NewKey {
             key,
             record,
             skipped,
+            abilities,
         })
     }
 
@@ -386,6 +546,19 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(None)
     }
 
+    /// The abilities `epoch`'s content may need: those its epoch abilities
+    /// record names, when the key record's author signed it for exactly that
+    /// record and its devices. Empty for a legacy epoch, or on a server
+    /// without `sealed-unbounded-v1`. Content past the old caps goes only
+    /// into an epoch whose abilities cover it.
+    pub async fn private_epoch_abilities(&mut self, id: Id, epoch: u64) -> Result<Vec<String>> {
+        if !self.transport.server_sealed {
+            return Ok(Vec::new());
+        }
+        let opened = self.private_read(id, wire::MAX - 1).await?;
+        epoch_needs(self.group, id, epoch, &opened.records, &opened.abilities)
+    }
+
     /// Seal and sign one reply. Equal input is not equal output: keep the
     /// signed bytes of a send whose outcome is unknown and send those again.
     #[allow(clippy::too_many_arguments)]
@@ -415,7 +588,62 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         mentions: Vec<Id>,
         data: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        let body = payload_with(text, mentions, data)?;
+        self.private_seal(
+            key,
+            conversation,
+            epoch,
+            id,
+            created,
+            text,
+            mentions,
+            data,
+            MENTIONS,
+        )
+    }
+
+    /// [`Client::private_prepare_with`] with any number of mentions. Only for
+    /// an epoch whose content may need [`UNBOUNDED`]
+    /// ([`Client::private_epoch_abilities`]): every device sealed to it reads
+    /// more than 32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn private_prepare_unbounded(
+        &self,
+        key: &ConversationKey,
+        conversation: Id,
+        epoch: u64,
+        id: Id,
+        created: u64,
+        text: &str,
+        mentions: Vec<Id>,
+        data: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        self.private_seal(
+            key,
+            conversation,
+            epoch,
+            id,
+            created,
+            text,
+            mentions,
+            data,
+            usize::MAX,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn private_seal(
+        &self,
+        key: &ConversationKey,
+        conversation: Id,
+        epoch: u64,
+        id: Id,
+        created: u64,
+        text: &str,
+        mentions: Vec<Id>,
+        data: Option<&[u8]>,
+        most: usize,
+    ) -> Result<Vec<u8>> {
+        let body = payload_with(text, mentions, data, most)?;
         let sealed = spaces_seal::encrypt(key, self.group, conversation, id, epoch, &body)
             .map_err(sealing)?;
         let message = Message {
@@ -443,8 +671,29 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         first: &[u8],
         record: &KeyRecord,
     ) -> Result<u64> {
+        self.private_start_with(id, channel, under, with, bots, first, record, None)
+            .await
+    }
+
+    /// [`Client::private_start`] with epoch 1's abilities record
+    /// ([`NewKey::abilities`]), for a first reply past the old caps.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn private_start_with(
+        &mut self,
+        id: Id,
+        channel: Id,
+        under: Option<Id>,
+        with: &[Id],
+        bots: &[Id],
+        first: &[u8],
+        record: &KeyRecord,
+        abilities: Option<&[u8]>,
+    ) -> Result<u64> {
         if record.epoch != 1 || record.conversation != id || record.group != self.group {
             return Err(Error::Invalid);
+        }
+        if abilities.is_some() && !self.transport.server_sealed {
+            return Err(Error::UpdateRequired);
         }
         let body = wp::Start {
             id,
@@ -455,7 +704,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             first: first.to_vec(),
             epoch: record.epoch,
             record: record.encode(),
-            abilities: None,
+            abilities: abilities.map(<[u8]>::to_vec),
         }
         .encode();
         let f = self.private_exchange("private.start", body).await?;
@@ -495,14 +744,29 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Store the key record of the current epoch. `Conflict` when another
     /// reader stored one first: use theirs.
     pub async fn private_rekey(&mut self, id: Id, record: &KeyRecord) -> Result<()> {
+        self.private_rekey_with(id, record, None).await
+    }
+
+    /// [`Client::private_rekey`] with the epoch's abilities record
+    /// ([`NewKey::abilities`]). The server keeps it only when every device
+    /// sealed to has its abilities in effect; otherwise `ReadersChanged`.
+    pub async fn private_rekey_with(
+        &mut self,
+        id: Id,
+        record: &KeyRecord,
+        abilities: Option<&[u8]>,
+    ) -> Result<()> {
         if record.conversation != id || record.group != self.group {
             return Err(Error::Invalid);
+        }
+        if abilities.is_some() && !self.transport.server_sealed {
+            return Err(Error::UpdateRequired);
         }
         let body = wp::Rekey {
             id,
             epoch: record.epoch,
             record: record.encode(),
-            abilities: None,
+            abilities: abilities.map(<[u8]>::to_vec),
         }
         .encode();
         // The server answers with the epoch it stored the record under.
@@ -669,6 +933,93 @@ mod tests {
         assert!(!exact_recipients(&record, &readers, &[[9u8; 16]], &both));
     }
 
+    /// A listed device of member 7 with seal key `seal`, declaring
+    /// `declared` with `effective` still in effect.
+    fn listed(n: u8, seal: u8, declared: &[&str], effective: &[&str]) -> wp::DeviceKey {
+        let (group, member) = ([1; 16], [7; 16]);
+        let names = |l: &[&str]| l.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let seal = device(seal).public_key();
+        let declaration =
+            wp::sign_abilities(&device(n), group, member, seal, &names(declared), 1).unwrap();
+        wp::DeviceKey {
+            member,
+            device: device(n).public_key(),
+            seal,
+            proof: wp::sign_enrollment(&device(n), group, member, seal).unwrap(),
+            abilities: Some(wp::DeviceAbilities {
+                declaration,
+                effective: names(effective),
+            }),
+        }
+    }
+
+    #[test]
+    fn content_past_the_caps_is_sealed_only_when_every_device_reads_it() {
+        let group = [1; 16];
+        let both = [
+            listed(1, 11, UNBOUNDED, UNBOUNDED),
+            listed(2, 12, UNBOUNDED, UNBOUNDED),
+        ];
+        assert!(read_by_all(&both, group, UNBOUNDED));
+        // Ordinary content needs nothing, from any device.
+        let mut old = listed(3, 13, &[], &[]);
+        old.abilities = None;
+        assert!(read_by_all(std::slice::from_ref(&old), group, &[]));
+        // A device that never declared, or withdrew it, or claims it without
+        // having declared it: not every device reads it.
+        let withdrawn = listed(2, 12, UNBOUNDED, &[]);
+        let claimed = listed(2, 12, &[], UNBOUNDED);
+        for third in [old, withdrawn, claimed] {
+            let devices = [both[0].clone(), third];
+            assert!(!read_by_all(&devices, group, UNBOUNDED));
+        }
+    }
+
+    #[test]
+    fn an_epoch_record_is_read_back_only_for_its_own_key_record() {
+        let (group, conv) = ([1; 16], [2; 16]);
+        let (author, other) = (device(3), device(4));
+        let seals = [device(11).public_key(), device(12).public_key()];
+        let seal_epoch = |epoch: u64| {
+            let key = ConversationKey::generate().unwrap();
+            spaces_seal::seal(&key, group, conv, epoch, &[[7; 16]], &[], &seals, &author).unwrap()
+        };
+        let (one, two) = (seal_epoch(1), seal_epoch(2));
+        let records = [one.encode(), two.encode()];
+        let mark = epoch_record(&author, &two, UNBOUNDED).unwrap();
+        let wanted = vec![wp::SEALED_UNBOUNDED.to_owned()];
+        assert_eq!(
+            epoch_needs(group, conv, 2, &records, std::slice::from_ref(&mark)).unwrap(),
+            wanted
+        );
+        // A legacy epoch, or a record for another epoch's key record.
+        assert!(
+            epoch_needs(group, conv, 1, &records, std::slice::from_ref(&mark))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(epoch_needs(group, conv, 2, &records, &[])
+            .unwrap()
+            .is_empty());
+        // Signed by someone other than the key record's author: ignored.
+        let forged = epoch_record(&other, &two, UNBOUNDED).unwrap();
+        assert!(epoch_needs(group, conv, 2, &records, &[forged])
+            .unwrap()
+            .is_empty());
+        // A key record of another conversation is refused outright.
+        assert!(epoch_needs(group, [9; 16], 2, &records, &[mark]).is_err());
+    }
+
+    #[test]
+    fn an_unbounded_payload_carries_any_number_of_mentions() {
+        let many: Vec<Id> = (0..33u8).map(|i| [i; 16]).collect();
+        assert_eq!(
+            payload_with("hi", many.clone(), None, MENTIONS),
+            Err(Error::Invalid)
+        );
+        assert!(payload_with("hi", many, None, usize::MAX).is_ok());
+    }
+
     #[test]
     fn payload_reads_back_with_sorted_unique_mentions() {
         let body = payload("hello", vec![[3; 16], [1; 16], [3; 16]]).unwrap();
@@ -710,7 +1061,7 @@ mod tests {
 
     #[test]
     fn structured_data_is_sealed_with_the_words() {
-        let body = payload_with("done", vec![], Some(b"{}")).unwrap();
+        let body = payload_with("done", vec![], Some(b"{}"), MENTIONS).unwrap();
         assert_eq!(
             unpayload(&body).unwrap(),
             ("done".into(), vec![], Some(b"{}".to_vec()))

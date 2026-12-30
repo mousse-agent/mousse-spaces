@@ -1159,6 +1159,7 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
         key,
         record,
         skipped,
+        ..
     } = client
         .private_key(channel, conversation, 1, &readers, &bots, &seal)
         .await?;
