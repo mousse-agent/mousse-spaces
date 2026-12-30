@@ -290,10 +290,57 @@ async fn an_old_server_never_gets_more_than_sixteen_names() {
 #[tokio::test]
 async fn a_new_server_gets_every_name_after_its_echo() {
     let (names, read_sync) =
-        open_with_eighteen(false, &[FEATURE_HELLO_NAMES, FEATURE_READ_SYNC], 2).await;
-    // Per connection: 16, then all 18 once; nothing carried over.
-    assert_eq!(names, [16, 18, 16, 18]);
-    assert_eq!(read_sync, [true, true]);
+        open_with_eighteen(false, &[FEATURE_HELLO_NAMES, FEATURE_READ_SYNC], 3).await;
+    // The first session: 16, then all 18. The server is remembered, so each
+    // later session opens one connection with all 18.
+    assert_eq!(names, [16, 18, 18, 18]);
+    assert_eq!(read_sync, [true, true, true]);
+}
+
+/// A server that took all 18, rolled back to one that takes 16 and no
+/// longer echoes `hello-names-v1`: the whole list is refused once, the
+/// session falls back and opens, and the next one asks with 16 again.
+#[tokio::test]
+async fn a_remembered_server_rolled_back_is_forgotten_after_one_refusal() {
+    spaces_client::set_hello_names_on_this_thread(Some(&EIGHTEEN));
+    let keys = Keys::generate();
+    let (endpoint, server) = old_server(&keys).await;
+    server.modern.store(true, SeqCst);
+    *server.echo.lock().unwrap() = vec![FEATURE_HELLO_NAMES, FEATURE_READ_SYNC];
+    let device = key(3);
+    endpoint.open(&device, [5; 16]).await.unwrap();
+    server.modern.store(false, SeqCst);
+    server.capped.store(true, SeqCst);
+    *server.echo.lock().unwrap() = vec![FEATURE_READ_SYNC];
+    let session = endpoint.open(&device, [5; 16]).await.unwrap();
+    // `read-sync` is the 17th name: not sent once the list is cut to 16.
+    assert!(!session.supports_read_sync());
+    drop(session);
+    endpoint.open(&device, [5; 16]).await.unwrap();
+    spaces_client::set_hello_names_on_this_thread(None);
+    // 16, 18; then 18 refused and 16; then 16 alone.
+    assert_eq!(*server.names.lock().unwrap(), [16, 18, 18, 16, 16]);
+}
+
+/// What is remembered is kept per address and signing key: another key at
+/// the same address gets the first 16 names, never the remembered list.
+#[tokio::test]
+async fn another_key_at_the_same_address_does_not_get_the_remembered_list() {
+    spaces_client::set_hello_names_on_this_thread(Some(&EIGHTEEN));
+    let keys = Keys::generate();
+    let (endpoint, server) = old_server(&keys).await;
+    server.modern.store(true, SeqCst);
+    *server.echo.lock().unwrap() = vec![FEATURE_HELLO_NAMES, FEATURE_READ_SYNC];
+    let device = key(3);
+    endpoint.open(&device, [5; 16]).await.unwrap();
+    endpoint.open(&device, [5; 16]).await.unwrap();
+    // The fixture signs as key 1: this endpoint's check fails after one
+    // `hello`, which carried 16 names.
+    let mut other = endpoint.clone();
+    other.server = key(2).public_key();
+    assert!(other.open(&device, [5; 16]).await.is_err());
+    spaces_client::set_hello_names_on_this_thread(None);
+    assert_eq!(*server.names.lock().unwrap(), [16, 18, 18, 16]);
 }
 
 #[tokio::test]
