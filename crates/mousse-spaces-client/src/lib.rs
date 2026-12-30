@@ -336,7 +336,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 120] = [
+pub const CAPABILITIES: [&str; 121] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -447,6 +447,10 @@ pub const CAPABILITIES: [&str; 120] = [
     "groups.hosted.sync",
     "groups.hosted.clear",
     "groups.reply.parts",
+    // Every `groups.watch` reply carries `limits: {unbounded, longBody}`, and a
+    // send past the old caps goes where that connection's server allows it
+    // (docs/groups-wire-caps.md 9.3). One name for Stages W and L.
+    "groups.limits",
     "groups.request.parts",
     "groups.owner.publication.lookup",
     "groups.owner.publication.commit",
@@ -558,5 +562,43 @@ mod runner_tests {
             r#"{"groupId":"g","botId":"b","includeRunner":false}"#
         ));
         assert!(!super::runner_asked(r#"{"groupId":"g","botId":"b"}"#));
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::CAPABILITIES;
+
+    /// docs/groups-wire-caps.md 9.3-9.4: one name for both stages, in the
+    /// format every desktop accepts, and within the 128 names older desktops
+    /// take, with the five files and reactions names still to come.
+    #[test]
+    fn groups_limits_is_one_name_within_the_desktop_budget() {
+        let limits = CAPABILITIES.iter().filter(|c| **c == "groups.limits");
+        assert_eq!(limits.count(), 1);
+        assert!(!CAPABILITIES
+            .iter()
+            .any(|c| c.contains("unbounded") || c.contains("long") || c.contains('-')));
+        assert!(CAPABILITIES.len() + 5 <= 128, "{}", CAPABILITIES.len());
+        let mut unique = CAPABILITIES.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), CAPABILITIES.len());
+        for c in CAPABILITIES {
+            let mut parts = c.split('.');
+            assert_eq!(parts.next(), Some("groups"), "{c}");
+            assert!(c.len() <= 64, "{c}");
+            for part in parts {
+                let mut chars = part.chars();
+                assert!(
+                    chars.next().is_some_and(|ch| ch.is_ascii_lowercase()),
+                    "{c}"
+                );
+                assert!(
+                    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'),
+                    "{c}"
+                );
+            }
+        }
     }
 }

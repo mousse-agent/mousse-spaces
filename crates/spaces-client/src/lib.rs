@@ -1418,6 +1418,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         self.transport.server_personal
     }
 
+    /// Whether this connection's server echoed `unbounded-v1` (Stage W): a
+    /// draft over the old caps may be sent on it.
+    pub fn supports_unbounded(&self) -> bool {
+        self.transport.server_unbounded
+    }
+
     /// Whether this Group's server keeps roles and answer rights.
     pub fn supports_roles(&self) -> bool {
         self.transport.server_roles

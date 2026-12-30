@@ -2,7 +2,10 @@ mod common;
 
 #[cfg(unix)]
 use common::protect;
-use common::{key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, Loopback, Relay};
+use common::{
+    key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, serve_unbounded, Loopback,
+    Relay,
+};
 use serde_json::{json, Value};
 use spaces_client::Trust;
 use spaces_core::{wire::Action, Command, Selection};
@@ -1609,7 +1612,8 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     );
     assert_eq!(
         jo_watch["result"],
-        json!({"groupId":jo_handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1"})
+        json!({"groupId":jo_handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1",
+            "limits":{"unbounded":false,"longBody":false}})
     );
     jo.0.stdin.take();
     jo.finish();
@@ -1631,7 +1635,7 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     assert_eq!(
         started["result"],
         json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}],
-            "private":true,"watchId":"1"})
+            "private":true,"watchId":"1","limits":{"unbounded":false,"longBody":false}})
     );
     // A message from another session arrives unsolicited.
     let owner = key(3);
@@ -4650,12 +4654,7 @@ async fn send_mentions_delivers_to_bots_across_members() {
     );
 
     // Invalid mention lists are rejected before hitting the server.
-    let too_many: Vec<String> = (0..33).map(|n| format!("{n:032x}")).collect();
-    for bad in [
-        json!(["not-hex"]),
-        json!([mina_bot, mina_bot]),
-        json!(too_many),
-    ] {
+    for bad in [json!(["not-hex"]), json!([mina_bot, mina_bot])] {
         assert_eq!(
             mina.call(
                 "groups.send",
@@ -4670,6 +4669,17 @@ async fn send_mentions_delivers_to_bots_across_members() {
             "invalid_request"
         );
     }
+    // More than 32 need a server that echoed `unbounded-v1`; this one did
+    // not, so the send is refused before anything is sent.
+    let too_many: Vec<String> = (0..33).map(|n| format!("{n:032x}")).collect();
+    assert_eq!(
+        mina.call(
+            "groups.send",
+            &json!({"groupId":mina_handle,"channelId":general,
+                "clientMessageId":"too-many","text":"@all","mentions":too_many}),
+        )["error"],
+        "update_required"
+    );
 
     // Mina mentions both her own bot and Ada's bot (unsorted input order).
     let send = json!({
@@ -9148,6 +9158,166 @@ async fn observing_a_personal_bots_calendar_compares_with_its_sealed_pin_only() 
     assert_eq!(last["version"], gone["version"]);
     assert_eq!(last["abilities"], gone["abilities"]);
     close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// One Group of key 3 on a server that echoes `unbounded-v1` or not.
+async fn mentions_group(
+    dir: &Path,
+    unbounded: bool,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    String,
+) {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = if unbounded {
+        serve_unbounded(store).await
+    } else {
+        serve(store).await
+    };
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    (stop, task, hex::encode(g.general))
+}
+
+/// This member registers `n` bots of its own: their IDs, sorted.
+fn register_bots(p: &mut Pipe, handle: &Value, n: usize) -> Vec<String> {
+    let mut bots: Vec<String> = (0..n)
+        .map(|i| {
+            let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+            let register = json!({"groupId":handle,"opId":format!("bot-{i}"),
+                "expectedRevision":info["revision"],"name":format!("Bot {i}")});
+            let reply = p.call("groups.bots.register", &register);
+            reply["result"]["botId"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    bots.sort();
+    bots
+}
+
+/// Write a request and read frames until its reply, keeping the events.
+fn call_watching(p: &mut Pipe, op: &str, input: &Value) -> (Value, Vec<Value>) {
+    p.write(op, input);
+    let mut events = Vec::new();
+    loop {
+        let frame = p.next_frame();
+        if frame.get("re").is_some() {
+            return (frame, events);
+        }
+        events.push(frame);
+    }
+}
+
+/// docs/groups-wire-caps.md 9.3, the test the apps rely on: 40 mentions of
+/// distinct bots, sent again after a lost reply, commit once; each bot is
+/// notified exactly once; and every reader gets one merged list of all 40,
+/// over history and live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forty_mentions_send_once_and_every_reader_gets_one_merged_list() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (stop, task, general) = mentions_group(dir, true).await;
+    tokio::task::block_in_place(|| {
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+        let bots = register_bots(&mut p, &handle, 40);
+        // Each bot runs first: only later mentions invoke it.
+        for bot in &bots {
+            let feed = json!({"groupId":handle,"botId":bot});
+            let first = p.call("groups.bots.mentions", &feed)["result"].clone();
+            assert_eq!(first["mentions"], json!([]), "{first}");
+        }
+        let watch = json!({"groupId":handle,"channelIds":[general],"mentions":true});
+        let ack = p.call("groups.watch", &watch);
+        assert_eq!(
+            ack["result"]["limits"],
+            json!({"unbounded":true,"longBody":false}),
+            "{ack}"
+        );
+
+        let send = json!({"groupId":handle,"channelId":general,"clientMessageId":"all-hands",
+            "text":"All hands","mentions":bots});
+        let (first, mut events) = call_watching(&mut p, "groups.send", &send);
+        assert!(first["result"]["messageId"].is_string(), "{first}");
+        // The reply was lost: the parent sends the same message again.
+        let (again, more) = call_watching(&mut p, "groups.send", &send);
+        events.extend(more);
+        assert_eq!(again["result"], first["result"]);
+        assert_eq!(first["result"]["sequence"], "1");
+
+        // Live: one merged list.
+        let live = loop {
+            if let Some(event) = events
+                .iter()
+                .find(|e| e["reason"] == "message" && e["mentions"].is_array())
+            {
+                break event.clone();
+            }
+            events.push(p.next_frame());
+        };
+        assert_eq!(live["mentions"], json!(bots));
+        assert_eq!(live["messageId"], first["result"]["messageId"]);
+
+        // History: the same list.
+        let open = json!({"groupId":handle,"channelId":general,"includeMeta":true});
+        let (page, _) = call_watching(&mut p, "groups.open", &open);
+        let messages = page["result"]["messages"].as_array().unwrap().clone();
+        assert_eq!(messages.len(), 1, "{page}");
+        assert_eq!(messages[0]["mentions"], json!(bots));
+
+        // Each bot was notified exactly once.
+        for bot in &bots {
+            let feed = json!({"groupId":handle,"botId":bot});
+            let (rows, _) = call_watching(&mut p, "groups.bots.mentions", &feed);
+            let rows = rows["result"]["mentions"].as_array().unwrap().clone();
+            assert_eq!(rows.len(), 1, "bot {bot}: {rows:?}");
+            assert_eq!(rows[0]["messageId"], first["result"]["messageId"]);
+        }
+        p.0.stdin.take();
+        let _ = p.0.wait();
+    });
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Against a server without the echo the watch says so, and a send over
+/// the old 32 is refused before anything is sent; 32 still go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_server_gets_no_send_over_32_mentions() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (stop, task, general) = mentions_group(dir, false).await;
+    tokio::task::block_in_place(|| {
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+        let bots = register_bots(&mut p, &handle, 33);
+        let watch = json!({"groupId":handle,"channelIds":[general]});
+        let ack = p.call("groups.watch", &watch);
+        assert_eq!(
+            ack["result"]["limits"],
+            json!({"unbounded":false,"longBody":false}),
+            "{ack}"
+        );
+        let send = json!({"groupId":handle,"channelId":general,"clientMessageId":"too-many",
+            "text":"Too many","mentions":bots});
+        let (refused, _) = call_watching(&mut p, "groups.send", &send);
+        assert_eq!(refused["error"], "update_required", "{refused}");
+        let send = json!({"groupId":handle,"channelId":general,"clientMessageId":"fine",
+            "text":"Fine","mentions":bots[..32]});
+        let (sent, _) = call_watching(&mut p, "groups.send", &send);
+        assert_eq!(sent["result"]["sequence"], "1", "{sent}");
+        p.0.stdin.take();
+        let _ = p.0.wait();
+    });
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

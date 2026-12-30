@@ -471,6 +471,33 @@ same signed annotation record carried in `history` row field 4). Clients that
 do not declare `live-annotations` receive the five-field `message` event
 unchanged.
 
+### Mentions past 32 (`unbounded-v1`, Stage W)
+
+The v1 annotation keeps at most 32 mentions, so every older reader still
+verifies it and shows authorship. A message that mentions more bots carries
+the rest in a separate signed record, `mousse-spaces-message-mentions-v1`
+{1 domain, 2 version 1, 3 group, 4 channel, 5 message ID, 6 SHA-256 of the
+message record, 7 SHA-256 of the annotation record, 8 author key, 9 mentions},
+signed by the message's author. Its mentions are strictly increasing, not
+empty and disjoint from the annotation's; a server records and invokes each bot
+once per message. Digests are of the signed records, not of their envelopes.
+
+- A client declares `unbounded-v1` in `hello` field 3 (after today's names, in
+  the `hello-names-v1` order). A server echoes it only once all of Stage W is
+  in (`docs/groups-wire-caps.md`, section 3); until then only integration tests
+  turn it on (`Server::with_unbounded_echo`, feature `unbounded-preview`).
+- `send` field 5 (person or bot) carries the extension, accepted only on a
+  connection that declared the feature to a server that echoed it. Clients
+  refuse such a draft locally (`update_required`) on any other connection.
+- Declared connections receive it in `history` row field 5, live `message`
+  event field 7 and bot `mentions` row field 8. Others get the annotation only;
+  an undeclared bot named only in the extension gets `update_required`.
+- From the first message with an extension, the server keeps a message
+  identity over all of its records (`message_identity`) and raises the Group
+  file's reader floor (`user_version` + 16), so older builds refuse the file.
+  Messages without one keep today's retry rules and leave the file readable by
+  older builds.
+
 ### Invitation retirement across versions
 
 A database trigger closes every invitation issued by a person whose role
