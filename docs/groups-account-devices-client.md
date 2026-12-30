@@ -31,6 +31,15 @@ the server stack (#189–#192). Every operation needs the server to echo
 - `freshUntil` is Unix ms, or `null` where the device has no access now.
   Desktop never extends access locally: it shows what the server says.
 
+## Whether a Group's server serves account devices
+
+`groups.features` reports it on request: `{"groupId": ..., "accountDevices":
+true}` adds `"accountDevices": bool` to the reply, true exactly when this
+Group's server echoed `account-devices` on this session. Without the opt-in
+(or with `false`) the reply is unchanged. A value that is not a boolean is
+`invalid_request`. A client from before this field refuses the unknown
+request field, so desktop sends it only with a pinned client that has it.
+
 ## Errors
 
 Every failure of an operation is a stdio reply `{"re": id, "error": code}`,
