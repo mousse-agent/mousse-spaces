@@ -159,6 +159,15 @@ pub fn declare_long_names() {
     transport::names::declare_long_names();
 }
 
+/// From now on, every connection this process opens declares
+/// `sealed-unbounded-v1`: its host reads private replies past the old count
+/// caps (more than 32 mentions). Call it only for such a host; it cannot be
+/// undone. A connection that leaves it out withdraws this device's ability
+/// on the server until it declares again.
+pub fn declare_sealed_unbounded() {
+    transport::names::declare_sealed_unbounded();
+}
+
 /// Refuse, before sending, a name past the old limits to a server that did
 /// not echo `long-names-v1`: it would refuse it and close the socket.
 fn names_fit(transport: &Transport, action: &Action) -> Result<()> {
