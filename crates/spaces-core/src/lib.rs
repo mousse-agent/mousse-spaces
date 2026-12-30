@@ -519,7 +519,14 @@ mod tests {
             cut.chars().count() <= 120 && label(&cut) == Ok(cut.clone()),
             "{cut:?}"
         );
-        assert!(rights::role_name(&shortened(&"r".repeat(65), rights::MAX_ROLE_NAME)).is_ok());
+        let save = |name: String| Command::SaveRole {
+            role: [1; 16],
+            name,
+            members: vec![],
+        };
+        let role = shortened(&"r".repeat(65), rights::MAX_ROLE_NAME);
+        assert_eq!(label(&role), Ok(role.clone()));
+        assert!(save(role).within_name_limits().is_ok());
         assert!(
             !shortened(&format!("general{}", "x".repeat(200)), 120).eq_ignore_ascii_case("general")
         );

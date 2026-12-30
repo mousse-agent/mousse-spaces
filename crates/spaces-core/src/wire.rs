@@ -2425,9 +2425,25 @@ pub mod roles {
         }
 
         #[test]
-        fn a_role_name_past_the_old_writer_limit_reads() {
+        fn a_long_role_name_is_written_only_with_long_names_and_read_by_all() {
             let long = "r".repeat(crate::rights::MAX_ROLE_NAME + 1);
-            assert!(crate::rights::role_name(&long).is_err());
+            // Without `long-names-v1` a writer stays within 64 characters:
+            // the client before sending, the server for that connection.
+            let action = super::super::Action::SaveRole {
+                role: [1; 16],
+                name: long.clone(),
+                members: vec![],
+            };
+            assert!(action.within_name_limits().is_err());
+            let command = crate::Command::SaveRole {
+                role: [1; 16],
+                name: long.clone(),
+                members: vec![],
+            };
+            assert!(command.within_name_limits().is_err());
+            // With it there is no character limit: the name is any label.
+            let widest = "\u{1f980}".repeat(crate::MAX_LABEL_BYTES / 4);
+            assert_eq!(crate::read_label(&widest), Ok(widest.clone()));
             let list = |name: String| RoleList {
                 revision: 1,
                 roles: vec![Role {

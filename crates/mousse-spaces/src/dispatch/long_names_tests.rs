@@ -240,7 +240,7 @@ fn an_old_reader_gets_names_within_its_limits_and_a_new_one_whole() {
         // Exactly what today's writer rule, and so an old reader, accepts.
         assert_eq!(spaces_core::label(shown).as_ref(), Ok(shown));
     }
-    assert!(spaces_core::rights::role_name(&old[4]).is_ok());
+    assert!(old[4].chars().count() <= MAX_ROLE_NAME);
 }
 
 #[test]
