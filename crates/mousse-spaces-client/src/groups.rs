@@ -712,20 +712,31 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
     Ok(result)
 }
 
+/// Make an operation's future inside this call and return it boxed. In a
+/// debug build every match arm's temporary gets a stack slot of its own, so
+/// `Box::pin(op(..)).await` in [`dispatch`] made its frame the sum of every
+/// operation's future (about 775 KiB; mousse-spaces#224). Made here, the
+/// future is moved to the heap before this frame returns, and `dispatch`
+/// holds only the box.
+#[inline(never)]
+fn boxed<Fut: std::future::Future, F: FnOnce() -> Fut>(make: F) -> std::pin::Pin<Box<Fut>> {
+    Box::pin(make())
+}
+
 /// Device and private-server creation operations.
 async fn owned(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
     match op {
-        Operation::Create => Box::pin(create(profile, input)).await,
-        Operation::Devices => Box::pin(devices::devices(profile, input)).await,
-        Operation::Account => Box::pin(account::account(profile, input)).await,
+        Operation::Create => boxed(move || create(profile, input)).await,
+        Operation::Devices => boxed(move || devices::devices(profile, input)).await,
+        Operation::Account => boxed(move || account::account(profile, input)).await,
         Operation::ServersList => servers::list(profile, input),
         Operation::ServersRemove => servers::remove(profile, input),
-        Operation::ServerReview => Box::pin(servers::review(profile, input)).await,
+        Operation::ServerReview => boxed(move || servers::review(profile, input)).await,
         Operation::ServerTrust => servers::trust(profile, input),
         Operation::Protect => creation::protect(profile, input),
         Operation::Connect => creation::connect(profile, input),
-        Operation::Confirm => Box::pin(creation::confirm(profile, input)).await,
-        Operation::Status => Box::pin(creation::status(profile, input)).await,
+        Operation::Confirm => boxed(move || creation::confirm(profile, input)).await,
+        Operation::Status => boxed(move || creation::status(profile, input)).await,
         _ => Err(INVALID),
     }
 }
@@ -737,9 +748,9 @@ async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
         .get("target")
         .is_some_and(Value::is_string);
     if hosted {
-        Box::pin(hosted::create(profile, input)).await
+        boxed(move || hosted::create(profile, input)).await
     } else {
-        Box::pin(creation::create(profile, input)).await
+        boxed(move || creation::create(profile, input)).await
     }
 }
 
@@ -851,18 +862,18 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             result["muted"] = json!(info.muted);
             Ok(result)
         }
-        Operation::Audience => Box::pin(audience::audience(profile, input)).await,
-        Operation::Features => Box::pin(roles::features(profile, input)).await,
-        Operation::RolesList => Box::pin(roles::list(profile, input)).await,
-        Operation::RolesSave => Box::pin(roles::save(profile, input)).await,
-        Operation::RolesRemove => Box::pin(roles::remove(profile, input)).await,
+        Operation::Audience => boxed(move || audience::audience(profile, input)).await,
+        Operation::Features => boxed(move || roles::features(profile, input)).await,
+        Operation::RolesList => boxed(move || roles::list(profile, input)).await,
+        Operation::RolesSave => boxed(move || roles::save(profile, input)).await,
+        Operation::RolesRemove => boxed(move || roles::remove(profile, input)).await,
         // A personal bot's owner gets their tool approvals merged in; anyone
         // else, and every other bot, is exactly `roles::*` (tools.rs).
-        Operation::RightsRead => Box::pin(agree::read(profile, input)).await,
-        Operation::RightsSave => Box::pin(tools::save(profile, input)).await,
-        Operation::RightsAgree => Box::pin(agree::run(profile, input)).await,
-        Operation::ReceiptsList => Box::pin(receipt_log::run_list(profile, input)).await,
-        Operation::OwnerReceipt => Box::pin(receipt_log::run_record(profile, input)).await,
+        Operation::RightsRead => boxed(move || agree::read(profile, input)).await,
+        Operation::RightsSave => boxed(move || tools::save(profile, input)).await,
+        Operation::RightsAgree => boxed(move || agree::run(profile, input)).await,
+        Operation::ReceiptsList => boxed(move || receipt_log::run_list(profile, input)).await,
+        Operation::OwnerReceipt => boxed(move || receipt_log::run_record(profile, input)).await,
         Operation::OwnerAccess => {
             let now = spaces_client::now()?;
             let mut source = policy_local::GroupSource {
@@ -870,38 +881,49 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 now,
                 found: None,
             };
-            Box::pin(receipts::owner_access(&mut source, input)).await
+            {
+                let source = &mut source;
+                boxed(move || receipts::owner_access(source, input)).await
+            }
         }
-        Operation::OwnerToolsObserve => Box::pin(tools::observe(profile, input)).await,
-        Operation::OwnerSession => Box::pin(owner_ops::session(profile, input)).await,
-        Operation::PrivateChannels => Box::pin(private::channels(profile, input)).await,
-        Operation::PrivateList => Box::pin(private::list(profile, input)).await,
-        Operation::PrivateStart => Box::pin(private::start(profile, input)).await,
-        Operation::PrivateOpen => Box::pin(private::open(profile, input)).await,
-        Operation::PrivateHistory => Box::pin(private::history(profile, input)).await,
-        Operation::PrivateSend => Box::pin(private::send(profile, input)).await,
-        Operation::PrivatePeople => Box::pin(private::people(profile, input)).await,
-        Operation::PrivatePreview => Box::pin(private::preview(profile, input)).await,
-        Operation::PrivateStatus => Box::pin(private::status(profile, input)).await,
+        Operation::OwnerToolsObserve => boxed(move || tools::observe(profile, input)).await,
+        Operation::OwnerSession => boxed(move || owner_ops::session(profile, input)).await,
+        Operation::PrivateChannels => boxed(move || private::channels(profile, input)).await,
+        Operation::PrivateList => boxed(move || private::list(profile, input)).await,
+        Operation::PrivateStart => boxed(move || private::start(profile, input)).await,
+        Operation::PrivateOpen => boxed(move || private::open(profile, input)).await,
+        Operation::PrivateHistory => boxed(move || private::history(profile, input)).await,
+        Operation::PrivateSend => boxed(move || private::send(profile, input)).await,
+        Operation::PrivatePeople => boxed(move || private::people(profile, input)).await,
+        Operation::PrivatePreview => boxed(move || private::preview(profile, input)).await,
+        Operation::PrivateStatus => boxed(move || private::status(profile, input)).await,
         Operation::RequestsList
         | Operation::RequestsCancel
         | Operation::RequestsConfirm
-        | Operation::RequestsMine => Box::pin(owner_ops::requests(profile, op, input)).await,
+        | Operation::RequestsMine => boxed(move || owner_ops::requests(profile, op, input)).await,
         Operation::ApprovalsList
         | Operation::ApprovalsDecide
         | Operation::ApprovalsRevise
         | Operation::ApprovalsEnd
         | Operation::ApprovalsDraftContext
         | Operation::ApprovalsDraftSupply
-        | Operation::ApprovalsDraftFail => Box::pin(owner_ops::approvals(profile, op, input)).await,
+        | Operation::ApprovalsDraftFail => {
+            boxed(move || owner_ops::approvals(profile, op, input)).await
+        }
         Operation::OwnerRequests
         | Operation::OwnerCommit
         | Operation::OwnerJournalRead
         | Operation::OwnerJournalAppend
-        | Operation::OwnerReceipts => Box::pin(owner_ops::requests(profile, op, input)).await,
-        Operation::OwnerReceiptsRecord => Box::pin(owner_ops::record_receipt(profile, input)).await,
-        Operation::OwnerPublicationLookup => Box::pin(publication::lookup(profile, input)).await,
-        Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
+        | Operation::OwnerReceipts => boxed(move || owner_ops::requests(profile, op, input)).await,
+        Operation::OwnerReceiptsRecord => {
+            boxed(move || owner_ops::record_receipt(profile, input)).await
+        }
+        Operation::OwnerPublicationLookup => {
+            boxed(move || publication::lookup(profile, input)).await
+        }
+        Operation::OwnerPublicationCommit => {
+            boxed(move || publication::commit(profile, input)).await
+        }
         Operation::OwnerCurrent | Operation::OwnerVerified => {
             let handle = owner_ops::policy_group(input)?;
             owner_ops::reachable(profile, &handle)?;
@@ -916,74 +938,90 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 found: None,
             };
             if op == Operation::OwnerCurrent {
-                Box::pin(policy::current(&mut source, input)).await
+                {
+                    let source = &mut source;
+                    boxed(move || policy::current(source, input)).await
+                }
             } else {
-                Box::pin(policy::verified(&mut source, input)).await
+                {
+                    let source = &mut source;
+                    boxed(move || policy::verified(source, input)).await
+                }
             }
         }
-        Operation::WakeTake => Box::pin(wake::take(profile, input)).await,
-        Operation::WakeVerified => Box::pin(wake::verified(profile, input)).await,
-        Operation::WakeOpen => Box::pin(wake::open(profile, input)).await,
-        Operation::PersonalList => Box::pin(personal_io::list(profile, input)).await,
-        Operation::PersonalAdd => Box::pin(personal_io::add(profile, input)).await,
-        Operation::PersonalStatus => Box::pin(personal_io::status(profile, input)).await,
+        Operation::WakeTake => boxed(move || wake::take(profile, input)).await,
+        Operation::WakeVerified => boxed(move || wake::verified(profile, input)).await,
+        Operation::WakeOpen => boxed(move || wake::open(profile, input)).await,
+        Operation::PersonalList => boxed(move || personal_io::list(profile, input)).await,
+        Operation::PersonalAdd => boxed(move || personal_io::add(profile, input)).await,
+        Operation::PersonalStatus => boxed(move || personal_io::status(profile, input)).await,
         Operation::PhonePersonalReserve => {
-            Box::pin(personal_io::phone(profile, "reserve", input)).await
+            boxed(move || personal_io::phone(profile, "reserve", input)).await
         }
         Operation::PhonePersonalConfirm => {
-            Box::pin(personal_io::phone(profile, "confirm", input)).await
+            boxed(move || personal_io::phone(profile, "confirm", input)).await
         }
-        Operation::PhonePersonalEnd => Box::pin(personal_io::phone(profile, "end", input)).await,
+        Operation::PhonePersonalEnd => {
+            boxed(move || personal_io::phone(profile, "end", input)).await
+        }
         Operation::PhonePersonalExpire => {
-            Box::pin(personal_io::phone(profile, "expire", input)).await
+            boxed(move || personal_io::phone(profile, "expire", input)).await
         }
         Operation::PhonePersonalStatus => {
-            Box::pin(personal_io::phone(profile, "status", input)).await
+            boxed(move || personal_io::phone(profile, "status", input)).await
         }
         Operation::PhonePersonalPending => {
-            Box::pin(personal_io::phone_pending(profile, input)).await
+            boxed(move || personal_io::phone_pending(profile, input)).await
         }
-        Operation::PhonePersonalRevoke => Box::pin(personal_io::phone_revoke(profile, input)).await,
-        Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
-        Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
-        Operation::Open => Box::pin(open(profile, object(input)?)).await,
-        Operation::Send => Box::pin(outbox::send(profile, input)).await,
-        Operation::FilesBegin => Box::pin(files::begin(profile, input)).await,
-        Operation::FilesPart => Box::pin(files::part(profile, input)).await,
-        Operation::FilesRead => Box::pin(files::read(profile, input)).await,
-        Operation::Invite => Box::pin(commands::invite(profile, input)).await,
-        Operation::PendingList => Box::pin(commands::pending_list(profile, input)).await,
-        Operation::PendingDecide => Box::pin(commands::pending_decide(profile, input)).await,
-        Operation::CommandStatus => Box::pin(commands::status(profile, input)).await,
-        Operation::ChannelCreate => Box::pin(commands::channel(profile, input, false)).await,
-        Operation::ChannelUpdate => Box::pin(commands::channel(profile, input, true)).await,
-        Operation::History => Box::pin(history(profile, object(input)?)).await,
-        Operation::Reactions => Box::pin(reactions::read(profile, input)).await,
-        Operation::React => Box::pin(reactions::react(profile, input)).await,
-        Operation::Permissions => Box::pin(commands::permissions(profile, input)).await,
-        Operation::Retention => Box::pin(commands::retention(profile, input)).await,
-        Operation::ChannelPosting => Box::pin(commands::posting(profile, input)).await,
-        Operation::ChannelMute => Box::pin(commands::mute(profile, input)).await,
-        Operation::Leave => Box::pin(commands::depart(profile, input, false)).await,
-        Operation::Delete => Box::pin(commands::depart(profile, input, true)).await,
-        Operation::TransferOffer => Box::pin(transfer::offer(profile, input)).await,
-        Operation::TransferPending => Box::pin(transfer::pending(profile, input)).await,
-        Operation::TransferAccept => Box::pin(transfer::accept(profile, input)).await,
-        Operation::TransferStatus => Box::pin(transfer::status(profile, input)).await,
-        Operation::JoinPreview => Box::pin(join::preview(profile, input)).await,
-        Operation::Join => Box::pin(join::join(profile, input)).await,
-        Operation::JoinStatus => Box::pin(join::status(profile, input)).await,
-        Operation::JoinCancel => Box::pin(join::cancel(profile, input)).await,
+        Operation::PhonePersonalRevoke => {
+            boxed(move || personal_io::phone_revoke(profile, input)).await
+        }
+        Operation::PrivateDraftsList => boxed(move || drafts::list(profile, input)).await,
+        Operation::PrivateDraftsSave => boxed(move || drafts::save(profile, input)).await,
+        Operation::Open => {
+            let req = object(input)?;
+            boxed(move || open(profile, req)).await
+        }
+        Operation::Send => boxed(move || outbox::send(profile, input)).await,
+        Operation::FilesBegin => boxed(move || files::begin(profile, input)).await,
+        Operation::FilesPart => boxed(move || files::part(profile, input)).await,
+        Operation::FilesRead => boxed(move || files::read(profile, input)).await,
+        Operation::Invite => boxed(move || commands::invite(profile, input)).await,
+        Operation::PendingList => boxed(move || commands::pending_list(profile, input)).await,
+        Operation::PendingDecide => boxed(move || commands::pending_decide(profile, input)).await,
+        Operation::CommandStatus => boxed(move || commands::status(profile, input)).await,
+        Operation::ChannelCreate => boxed(move || commands::channel(profile, input, false)).await,
+        Operation::ChannelUpdate => boxed(move || commands::channel(profile, input, true)).await,
+        Operation::History => {
+            let req = object(input)?;
+            boxed(move || history(profile, req)).await
+        }
+        Operation::Reactions => boxed(move || reactions::read(profile, input)).await,
+        Operation::React => boxed(move || reactions::react(profile, input)).await,
+        Operation::Permissions => boxed(move || commands::permissions(profile, input)).await,
+        Operation::Retention => boxed(move || commands::retention(profile, input)).await,
+        Operation::ChannelPosting => boxed(move || commands::posting(profile, input)).await,
+        Operation::ChannelMute => boxed(move || commands::mute(profile, input)).await,
+        Operation::Leave => boxed(move || commands::depart(profile, input, false)).await,
+        Operation::Delete => boxed(move || commands::depart(profile, input, true)).await,
+        Operation::TransferOffer => boxed(move || transfer::offer(profile, input)).await,
+        Operation::TransferPending => boxed(move || transfer::pending(profile, input)).await,
+        Operation::TransferAccept => boxed(move || transfer::accept(profile, input)).await,
+        Operation::TransferStatus => boxed(move || transfer::status(profile, input)).await,
+        Operation::JoinPreview => boxed(move || join::preview(profile, input)).await,
+        Operation::Join => boxed(move || join::join(profile, input)).await,
+        Operation::JoinStatus => boxed(move || join::status(profile, input)).await,
+        Operation::JoinCancel => boxed(move || join::cancel(profile, input)).await,
         Operation::BotsPrepare => bots::prepare(profile, input),
-        Operation::BotsRegister => Box::pin(bots::register(profile, input)).await,
-        Operation::BotsApprove => Box::pin(bots::approve(profile, input)).await,
-        Operation::BotsRemove => Box::pin(bots::remove(profile, input)).await,
-        Operation::BotsLook => Box::pin(bots::set_look(profile, input)).await,
+        Operation::BotsRegister => boxed(move || bots::register(profile, input)).await,
+        Operation::BotsApprove => boxed(move || bots::approve(profile, input)).await,
+        Operation::BotsRemove => boxed(move || bots::remove(profile, input)).await,
+        Operation::BotsLook => boxed(move || bots::set_look(profile, input)).await,
         Operation::BotsList => bots::list(profile, input),
-        Operation::BotsPending => Box::pin(bots::pending(profile, input)).await,
-        Operation::BotsMentions => Box::pin(bots::mentions(profile, input)).await,
-        Operation::BotsReply => Box::pin(bots::reply(profile, input)).await,
-        Operation::BotsReplyStatus => Box::pin(bots::reply_status(profile, input)).await,
+        Operation::BotsPending => boxed(move || bots::pending(profile, input)).await,
+        Operation::BotsMentions => boxed(move || bots::mentions(profile, input)).await,
+        Operation::BotsReply => boxed(move || bots::reply(profile, input)).await,
+        Operation::BotsReplyStatus => boxed(move || bots::reply_status(profile, input)).await,
         // Kept out of this frame: the main thread's stack is small in debug builds.
         Operation::Create
         | Operation::Devices
@@ -995,7 +1033,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         | Operation::Protect
         | Operation::Connect
         | Operation::Confirm
-        | Operation::Status => Box::pin(owned(profile, op, input)).await,
+        | Operation::Status => boxed(move || owned(profile, op, input)).await,
         Operation::CreateStatus => hosted::status(profile, input),
         Operation::PassSupply => {
             let supplied = hosted::supply(profile, input)?;
