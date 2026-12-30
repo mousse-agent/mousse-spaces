@@ -43,6 +43,8 @@ struct World {
     expired: bool,
     departed: bool,
     next: u8,
+    /// Every device of the member announced `bot-text-uncapped`.
+    bot_text_uncapped: bool,
 }
 
 impl World {
@@ -223,6 +225,9 @@ impl Ports for Fake<'_> {
     }
     async fn mine(&mut self, bot: Id) -> Result<bool> {
         Ok(self.enabled.contains(&bot))
+    }
+    async fn bot_text_uncapped(&mut self) -> bool {
+        self.bot_text_uncapped
     }
 }
 

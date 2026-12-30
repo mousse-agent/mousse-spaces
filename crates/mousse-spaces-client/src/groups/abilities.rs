@@ -291,7 +291,6 @@ async fn publish_with(
 
 /// Whether every device of `profile`'s member in `handle` announces
 /// `ability`. Any failure: no.
-#[allow(dead_code)] // the writer gates (approvals, personal bots) use it
 pub(super) async fn uncapped_in(profile: &mut Profile, handle: &str, ability: &str) -> bool {
     let Ok(seal) = super::private::seal_key(&profile.db, handle) else {
         return false;

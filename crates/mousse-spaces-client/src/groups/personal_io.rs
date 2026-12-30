@@ -454,6 +454,15 @@ impl Ports for Live<'_> {
         }
     }
 
+    async fn bot_text_uncapped(&mut self) -> bool {
+        super::abilities::uncapped_in(
+            self.profile,
+            &self.scope,
+            super::abilities::BOT_TEXT_UNCAPPED,
+        )
+        .await
+    }
+
     async fn mine(&mut self, bot: Id) -> Result<bool> {
         let mut client = connect(&self.profile.groups, &self.scope).await?;
         let d = client.group_directory().await?;
@@ -872,9 +881,10 @@ pub(super) async fn authorize(
     .map_err(|_| CANNOT_CHECK)
 }
 
-/// `about` at most, in UTF-16 code units (the desktop's own count).
+/// `about` at most, in UTF-16 code units (the desktop's own count), and
+/// skills chosen at most, unless every device of this member announced
+/// `bot-text-uncapped`: older desktops refuse a longer about.
 const MAX_ABOUT: usize = 2000;
-/// Skills chosen at most.
 const MAX_SKILLS: usize = 256;
 
 /// The contract's `BotRightsChange & Change` for a personal bot.
@@ -902,11 +912,18 @@ struct OwnerSave {
 /// written.
 pub(super) async fn owner_save(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: OwnerSave = object(input)?;
-    // The desktop's limits: `about` in UTF-16 code units, as its text field
-    // counts them, and the number of skills.
-    if !commands::token(&req.op_id)
-        || req.about.encode_utf16().count() > MAX_ABOUT
-        || req.skills.len() > MAX_SKILLS
+    if !commands::token(&req.op_id) {
+        return Err(INVALID);
+    }
+    // The old limits hold unless every device announced it reads more.
+    let over = req.about.encode_utf16().count() > MAX_ABOUT || req.skills.len() > MAX_SKILLS;
+    if over
+        && !super::abilities::uncapped_in(
+            profile,
+            &req.group_id,
+            super::abilities::BOT_TEXT_UNCAPPED,
+        )
+        .await
     {
         return Err(INVALID);
     }
