@@ -44,6 +44,8 @@ mod no_caps;
 mod public;
 #[path = "standalone_roundtrip/side_by_side.rs"]
 mod side_by_side;
+#[path = "standalone_roundtrip/unbounded.rs"]
+mod unbounded;
 
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
@@ -92,11 +94,32 @@ impl Keys {
         self.serve(addr, root, Default::default()).await
     }
 
+    /// A server that echoes `unbounded-v1` (Stage W, tests only).
+    async fn start_unbounded(&self, root: &Path) -> Running {
+        self.serve_with(
+            "127.0.0.1:0".parse().unwrap(),
+            root,
+            Default::default(),
+            true,
+        )
+        .await
+    }
+
     async fn serve(
         &self,
         addr: SocketAddr,
         root: &Path,
         live: mousse_spaces::LiveLimits,
+    ) -> Running {
+        self.serve_with(addr, root, live, false).await
+    }
+
+    async fn serve_with(
+        &self,
+        addr: SocketAddr,
+        root: &Path,
+        live: mousse_spaces::LiveLimits,
+        unbounded: bool,
     ) -> Running {
         let signing = key(1);
         let server = Server::bind(
@@ -110,6 +133,11 @@ impl Keys {
         .await
         .unwrap()
         .with_live_limits(live);
+        let server = if unbounded {
+            server.with_unbounded_echo()
+        } else {
+            server
+        };
         let endpoint = Endpoint::pinned(
             server.address().unwrap(),
             self.ca.clone(),
