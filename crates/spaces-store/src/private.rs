@@ -148,13 +148,18 @@ pub struct EpochKey {
     /// from the signed record.
     pub devices: Vec<Vec<u8>>,
     pub record: Vec<u8>,
+    /// The epoch's abilities record, for content past the old sealed caps:
+    /// every device sealed to must have all its abilities.
+    pub abilities: Option<crate::EpochMark>,
 }
 
-/// The key record of one epoch, as a reader fetches it.
+/// The key record of one epoch, as a reader fetches it, with its abilities
+/// record if it has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateKey {
     pub epoch: u64,
     pub record: Vec<u8>,
+    pub abilities: Option<Vec<u8>>,
 }
 
 /// What a reader opens: the epoch to send under, the replies it may read
@@ -426,7 +431,7 @@ fn purge_conversation(db: &Connection, id: Id, cut: i64) -> Result<()> {
          AND epoch NOT IN (SELECT epoch FROM private_messages WHERE conversation=?1)",
         [id],
     )?;
-    Ok(())
+    crate::private_abilities::forget_epochs(db, id)
 }
 
 /// Purge every private conversation's expired replies. Reads hide them
@@ -561,6 +566,12 @@ fn store_key(db: &Connection, id: Id, epoch: u64, key: &EpochKey) -> Result<()> 
     if devices.windows(2).any(|w| w[0] == w[1]) || devices != recipients(db, &readers)? {
         return Err(crate::Error::ReadersChanged);
     }
+    // A capable epoch only when every device sealed to reads what it needs.
+    if let Some(mark) = &key.abilities {
+        if !crate::private_abilities::covered(db, &devices, &mark.required)? {
+            return Err(crate::Error::ReadersChanged);
+        }
+    }
     if let Some(record) = db
         .query_row(
             "SELECT record FROM private_keys WHERE conversation=? AND epoch=?",
@@ -569,11 +580,15 @@ fn store_key(db: &Connection, id: Id, epoch: u64, key: &EpochKey) -> Result<()> 
         )
         .optional()?
     {
-        return if record == key.record {
+        let mark = crate::private_abilities::mark_of(db, id, integer(epoch)?)?;
+        return if record == key.record && mark == key.abilities {
             Ok(())
         } else {
             Err(Conflict.into())
         };
+    }
+    if let Some(mark) = &key.abilities {
+        crate::private_abilities::store_mark(db, id, integer(epoch)?, mark)?;
     }
     db.execute(
         "INSERT INTO private_keys VALUES(?,?,?,?,?)",
@@ -729,6 +744,14 @@ fn append(
     };
     if epoch != current || members(db, id)? != (readers.clone(), bots.clone()) {
         return Err(crate::Error::ReadersChanged);
+    }
+    // A capable epoch, once a device sealed to no longer reads what it
+    // needs: seal again.
+    if let Some(mark) = crate::private_abilities::mark_of(db, id, integer(current)?)? {
+        let devices = recipients(db, &readers)?;
+        if !crate::private_abilities::covered(db, &devices, &mark.required)? {
+            return Err(crate::Error::ReadersChanged);
+        }
     }
     // A bot's private answer needs an asker whose right is confirmed at the
     // gate's head (D5); a private send names none, so only an approval
@@ -1238,9 +1261,11 @@ impl Session<'_> {
                     Principal::Bot(bot) => ids(&bots)?.contains(bot),
                 };
                 if mine {
+                    let mark = crate::private_abilities::mark_of(db, id, at)?;
                     keys.push(PrivateKey {
                         epoch: counter(at)?,
                         record,
+                        abilities: mark.map(|m| m.signed),
                     });
                 }
             }
@@ -1696,6 +1721,7 @@ mod tests {
             bots: vec![],
             devices: Vec::new(),
             record: vec![1],
+            abilities: None,
         };
         mina()
             .private_start(
@@ -1795,6 +1821,7 @@ mod tests {
             bots: vec![],
             devices: Vec::new(),
             record: vec![1],
+            abilities: None,
         };
         let first = msg(conv, 2, "sealed");
         let start = |keeper: Option<&mut dyn Releaser>| {
@@ -1940,6 +1967,7 @@ mod tests {
             bots: vec![],
             devices: vec![],
             record: vec![1],
+            abilities: None,
         };
         mina()
             .private_start(
@@ -2067,6 +2095,7 @@ mod tests {
             bots: vec![bot],
             devices: vec![],
             record: vec![1],
+            abilities: None,
         };
         mina()
             .private_start(

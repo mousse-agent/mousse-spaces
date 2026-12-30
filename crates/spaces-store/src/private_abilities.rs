@@ -13,10 +13,16 @@
 //! - A new seal key, a revoked device or a departed member drops the row:
 //!   a declaration names one seal key.
 //!
-//! The first declaration raises the Group file's floor to
+//! An epoch whose content needs abilities carries an epoch abilities record
+//! ([`EpochMark`]), kept beside its key record: it is taken only when every
+//! device the key record is sealed to has all of them in its effective set,
+//! and a send into that epoch is refused (`readers_changed`) once any of
+//! them no longer has. Advancing such epochs when a device's abilities
+//! shrink comes next (8.3).
+//!
+//! The first declaration or epoch record raises the Group file's floor to
 //! [`crate::version::FLOOR_S`], so no older build serves the file without
-//! knowing the rows. Nothing is sealed by abilities yet: epoch records and
-//! the recheck at commit come next (8.1, 8.2).
+//! knowing the rows.
 use crate::{bots::has_table, Connection, Id, Principal, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior::*};
 use spaces_core::Error::*;
@@ -26,6 +32,14 @@ use spaces_core::Error::*;
 pub struct DeviceAbilities {
     pub declaration: Vec<u8>,
     pub effective: Vec<String>,
+}
+
+/// An epoch's abilities record, checked by the server layer against its key
+/// record: the signed bytes, and the abilities the epoch's content needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochMark {
+    pub signed: Vec<u8>,
+    pub required: Vec<String>,
 }
 
 /// Upper bound on one stored declaration, as on an enrollment proof.
@@ -75,6 +89,95 @@ pub(crate) fn of(db: &Connection, device: Id) -> Result<Option<DeviceAbilities>>
         declaration,
         effective: split(&effective),
     }))
+}
+
+fn epoch_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS private_epoch_abilities (
+            conversation BLOB NOT NULL CHECK(length(conversation)=16),
+            epoch INTEGER NOT NULL CHECK(epoch>0),
+            signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 4096),
+            required TEXT NOT NULL,
+            PRIMARY KEY(conversation, epoch)
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// Whether every device sealed to by seal key in `devices` has all of
+/// `required` in its effective abilities. A seal key with no device, or a
+/// device that never declared, is not covered.
+pub(crate) fn covered(db: &Connection, devices: &[Vec<u8>], required: &[String]) -> Result<bool> {
+    if !has_table(db, TABLE)? || !has_table(db, "private_seal_keys")? {
+        return Ok(false);
+    }
+    let mut q = db.prepare(
+        "SELECT a.effective FROM private_seal_keys s
+         LEFT JOIN private_device_abilities a ON a.device=s.device AND a.member=s.member
+         WHERE s.seal_key=?",
+    )?;
+    for seal_key in devices {
+        let rows = q
+            .query_map([seal_key], |r| r.get::<_, Option<String>>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let ok = !rows.is_empty()
+            && rows.iter().all(|effective| {
+                let effective = split(effective.as_deref().unwrap_or_default());
+                required.iter().all(|r| effective.contains(r))
+            });
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The abilities record of `epoch` of conversation `id`, if it has one.
+pub(crate) fn mark_of(db: &Connection, id: Id, epoch: i64) -> Result<Option<EpochMark>> {
+    if !has_table(db, "private_epoch_abilities")? {
+        return Ok(None);
+    }
+    let row: Option<(Vec<u8>, String)> = db
+        .query_row(
+            "SELECT signed, required FROM private_epoch_abilities
+             WHERE conversation=? AND epoch=?",
+            params![id, epoch],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(signed, required)| EpochMark {
+        signed,
+        required: split(&required),
+    }))
+}
+
+/// Keep `mark` beside the key record of `epoch`, in the transaction that
+/// stores that record.
+pub(crate) fn store_mark(db: &Connection, id: Id, epoch: i64, mark: &EpochMark) -> Result<()> {
+    if mark.signed.is_empty() || mark.required.is_empty() {
+        return Err(Denied.into());
+    }
+    if mark.signed.len() > MAX_DECLARATION {
+        return Err(Limit.into());
+    }
+    epoch_table(db)?;
+    db.execute(
+        "INSERT INTO private_epoch_abilities VALUES(?,?,?,?)",
+        params![id, epoch, mark.signed, join(&mark.required)],
+    )?;
+    crate::version::raise(db, crate::version::FLOOR_S)
+}
+
+/// Drop the abilities records whose key records were purged.
+pub(crate) fn forget_epochs(db: &Connection, id: Id) -> Result<()> {
+    if has_table(db, "private_epoch_abilities")? {
+        db.execute(
+            "DELETE FROM private_epoch_abilities WHERE conversation=?1
+             AND epoch NOT IN (SELECT epoch FROM private_keys WHERE conversation=?1)",
+            [id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Drop `device`'s declaration: its seal key changed or it was revoked.

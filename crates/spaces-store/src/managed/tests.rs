@@ -1570,6 +1570,7 @@ fn revoke_endpoint_starts_a_private_epoch_without_the_device() {
                 bots: vec![],
                 devices: vec![vec![1; 65], vec![2; 65]],
                 record: vec![1; 8],
+                abilities: None,
             },
             Some(&mut Keeper),
         )
@@ -1609,6 +1610,7 @@ fn revoke_endpoint_starts_a_private_epoch_without_the_device() {
                 bots: vec![],
                 devices: vec![vec![1; 65], vec![2; 65]],
                 record: vec![2; 8],
+                abilities: None,
             },
         ),
         Err(Error::ReadersChanged)

@@ -470,6 +470,7 @@ mod tests {
             bots: vec![bot],
             devices: Vec::new(),
             record: vec![1],
+            abilities: None,
         };
         mina.private_start(
             conv,

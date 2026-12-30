@@ -50,7 +50,7 @@ mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
 mod private;
 mod private_abilities;
-pub use private_abilities::DeviceAbilities;
+pub use private_abilities::{DeviceAbilities, EpochMark};
 mod reactions;
 pub use reactions::{
     group_rows as group_reaction_rows, Change as ReactionChange, Reactions, RowPage as ReactionRows,

@@ -146,6 +146,7 @@ fn sealed_for(group: Id, id: Id, epoch: u64, record: Vec<u8>) -> Result<EpochKey
             .map(|(device, _)| device.as_bytes().to_vec())
             .collect(),
         record,
+        abilities: None,
     })
 }
 
