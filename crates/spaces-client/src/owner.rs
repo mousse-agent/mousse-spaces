@@ -16,7 +16,7 @@ use spaces_core::wire::{
         verify_page, Append, Appended, Current, Entry, Found, Head, Load, Lookup, Page, GENESIS,
     },
     pack,
-    private::{enrolled_member, DeviceKey, DeviceKeys, Devices},
+    private::{enrolled_member, DeviceKey, Devices},
     Fields, Hash, SpaceSigner,
 };
 use spaces_core::Id;
@@ -183,17 +183,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// (a channel this member reads). Each proof must be that device's
     /// signature binding that seal key to this member in this Group.
     pub async fn own_seal_devices(&mut self, place: Id) -> Result<Vec<DeviceKey>> {
-        let body = Devices {
+        let request = Devices {
             members: vec![self.member],
             place,
-        }
-        .encode();
-        let f = self
-            .ready()
-            .await?
-            .exchange("private.devices", body, "ok")
-            .await?;
-        let listed = DeviceKeys::decode(f)?;
+        };
+        let listed = self.device_keys(request).await?;
         let mut out = Vec::with_capacity(listed.devices.len());
         for d in listed.devices {
             if d.member != self.member

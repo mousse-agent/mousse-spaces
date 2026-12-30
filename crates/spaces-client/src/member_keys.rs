@@ -11,6 +11,39 @@ use spaces_core::wire::SpaceSigner;
 use spaces_core::{Id, PublicKey};
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
+    /// Every device `private.devices` lists for `request`: page after page
+    /// past the last device read where the server echoed `private-pages`,
+    /// else in one reply as before.
+    pub(crate) async fn device_keys(&mut self, request: wp::Devices) -> Result<wp::DeviceKeys> {
+        if !self.transport.server_private_pages {
+            let f = self
+                .ready()
+                .await?
+                .exchange("private.devices", request.encode(), "ok")
+                .await?;
+            return Ok(wp::DeviceKeys::decode(f)?);
+        }
+        let mut devices: Vec<wp::DeviceKey> = Vec::new();
+        loop {
+            let after = devices.last().map(|d| (d.member, d.device));
+            let page = wp::DevicesPage {
+                request: request.clone(),
+                after,
+                limit: wp::DEVICE_PAGE,
+            };
+            let f = self
+                .ready()
+                .await?
+                .exchange("private.devices", page.encode(), "ok")
+                .await?;
+            let (listed, more) = wp::DeviceKeys::decode_page(f, after, wp::DEVICE_PAGE)?;
+            devices.extend(listed.devices);
+            if !more {
+                return Ok(wp::DeviceKeys { devices });
+            }
+        }
+    }
+
     /// The device keys of `members` (sorted, no repeats) who can read
     /// `place`, each with its member. A device of anyone not asked about
     /// fails the whole read.
@@ -25,18 +58,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if !self.transport.server_private {
             return Err(Error::UpdateRequired);
         }
-        let body = wp::Devices {
+        let request = wp::Devices {
             members: members.to_vec(),
             place,
-        }
-        .encode();
-        let f = self
-            .ready()
-            .await?
-            .exchange("private.devices", body, "ok")
-            .await?;
+        };
         let mut out = Vec::new();
-        for d in wp::DeviceKeys::decode(f)?.devices {
+        for d in self.device_keys(request).await?.devices {
             if members.binary_search(&d.member).is_err() {
                 return Err(Error::Invalid);
             }

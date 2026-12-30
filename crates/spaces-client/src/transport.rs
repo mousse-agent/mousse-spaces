@@ -81,6 +81,8 @@ pub(crate) struct Transport {
     /// The server echoed `sealed-unbounded-v1` (S1): it takes device
     /// abilities declarations and epoch abilities records on this connection.
     pub(crate) server_sealed: bool,
+    /// The server echoed `private-pages`: `private.devices` reads in pages.
+    pub(crate) server_private_pages: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -563,6 +565,7 @@ impl Transport {
             server_long_names: false,
             server_role_pages: false,
             server_sealed: false,
+            server_private_pages: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_device_request_pages: false,
@@ -611,6 +614,7 @@ impl Transport {
             server_long_names: false,
             server_role_pages: false,
             server_sealed: false,
+            server_private_pages: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_device_request_pages: false,
@@ -700,6 +704,7 @@ impl Transport {
         t.server_long_names = has_feature(spaces_core::wire::FEATURE_LONG_NAMES);
         t.server_role_pages = has_feature(spaces_core::wire::FEATURE_ROLE_PAGES);
         t.server_sealed = has_feature(spaces_core::wire::private::SEALED_UNBOUNDED);
+        t.server_private_pages = has_feature(spaces_core::wire::FEATURE_PRIVATE_PAGES);
         // A longer name only to a server that takes it: any other would
         // refuse the login and close the socket.
         if !t.server_long_names && login.within_name_limits().is_err() {
