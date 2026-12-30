@@ -745,6 +745,43 @@ pub fn declared(declaration: &[u8], group: Id, device: PublicKey) -> Result<Decl
     })
 }
 
+/// `private.advance`: 1 id, 2 the epoch the caller saw as current, 3 the
+/// abilities (sorted names, at least one) the next send needs. Moves a
+/// conversation whose sealed current epoch lacks them to a new epoch, once
+/// every reader's device has them in effect (8.1, on demand). Answered with
+/// [`Changed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Advance {
+    pub id: Id,
+    pub epoch: u64,
+    pub abilities: Vec<String>,
+}
+
+impl Advance {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![
+            (1, id(&self.id)),
+            (2, Uint(self.epoch)),
+            (
+                3,
+                Array(self.abilities.iter().map(|a| Text(a.clone())).collect()),
+            ),
+        ])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            id: f.fixed(1)?,
+            epoch: positive(&mut f, 2)?,
+            abilities: names(&mut f, 3)?,
+        };
+        ensure(!s.abilities.is_empty())?;
+        f.finish()?;
+        Ok(s)
+    }
+}
+
 /// `private.abilities`: 1 declaration (from [`sign_abilities`]) for the
 /// caller's own device and its enrolled seal key. Answered with [`Enrolled`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1430,6 +1467,41 @@ mod tests {
             devices: vec![unsorted],
         };
         assert!(DeviceKeys::decode(fields(&raw.encode())).is_err());
+    }
+
+    #[test]
+    fn an_advance_names_the_epoch_seen_and_the_abilities_needed() {
+        let advance = Advance {
+            id: [1; 16],
+            epoch: 3,
+            abilities: list(&[SEALED_UNBOUNDED]),
+        };
+        assert_eq!(Advance::decode(&advance.encode()).unwrap(), advance);
+        // No abilities, unsorted ones, epoch 0 or an unknown field: refused.
+        for bad in [
+            Advance {
+                abilities: vec![],
+                ..advance.clone()
+            },
+            Advance {
+                abilities: list(&[SEALED_UNBOUNDED, SEALED_LONG]),
+                ..advance.clone()
+            },
+            Advance {
+                epoch: 0,
+                ..advance.clone()
+            },
+        ] {
+            assert!(Advance::decode(&bad.encode()).is_err());
+        }
+        let mut extra = Fields::decode(&advance.encode()).unwrap();
+        let mut items = vec![
+            (1, extra.optional(1).unwrap()),
+            (2, extra.optional(2).unwrap()),
+            (3, extra.optional(3).unwrap()),
+        ];
+        items.push((9, Uint(0)));
+        assert!(Advance::decode(&pack(items)).is_err());
     }
 
     #[test]

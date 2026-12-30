@@ -999,6 +999,9 @@ impl RemoteSession<'_> {
         self.0
             .private_declare(seal_key, member, declaration, counter, abilities)
     }
+    pub fn private_advance(&self, id: Id, epoch: u64, required: &[String]) -> Result<u64> {
+        self.0.private_advance(id, epoch, required)
+    }
     pub fn private_withdraw(&self, declared: &[String]) -> Result<bool> {
         self.0.private_withdraw(declared)
     }

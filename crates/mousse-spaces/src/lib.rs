@@ -940,6 +940,7 @@ async fn session(
                 | "private.add"
                 | "private.remove"
                 | "private.rekey"
+                | "private.advance"
                 | "private.enroll"
         );
         let kind = frame.kind.clone();
@@ -1524,6 +1525,7 @@ fn served(kind: &str) -> bool {
             | "private.add"
             | "private.remove"
             | "private.rekey"
+            | "private.advance"
             | "private.devices"
             | "private.enroll"
             // Device abilities (S1, `sealed-unbounded-v1`).

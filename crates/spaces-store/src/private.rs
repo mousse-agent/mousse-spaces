@@ -291,7 +291,7 @@ pub(crate) fn pending(db: &Connection, member: Id) -> Result<bool> {
 /// Whether `actor` reads conversation `id`, and from which sequence. A bot
 /// reads only conversations it is in; a person only those they are a reader
 /// of. No one whose removal is pending reads anything, nor do their bots.
-fn reads_from(db: &Connection, actor: &Principal, id: Id) -> Result<Option<u64>> {
+pub(crate) fn reads_from(db: &Connection, actor: &Principal, id: Id) -> Result<Option<u64>> {
     if !exists(db)? {
         return Ok(None);
     }
