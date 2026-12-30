@@ -413,6 +413,18 @@ fn a_changed_group_owner_or_admission_is_refused() {
 }
 
 #[test]
+fn a_new_admission_keeps_its_name_within_64_characters() {
+    let (db, mut w) = (db(), World::new());
+    let mut long = consent(&mut w, "op1");
+    long.admission.name = "n".repeat(65);
+    assert_eq!(run(&db, &mut w, long), Err(INVALID));
+    assert!(w.registered.is_empty());
+    let mut at = consent(&mut w, "op2");
+    at.admission.name = "n".repeat(64);
+    assert!(run(&db, &mut w, at).is_ok());
+}
+
+#[test]
 fn changed_intent_under_the_same_op_conflicts_and_changes_nothing_across_a_restart() {
     let (db, mut w) = (db(), World::new());
     let input = consent(&mut w, "op1");
