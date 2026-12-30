@@ -1637,6 +1637,18 @@ impl Session<'_> {
             if let Some(x) = &extension {
                 crate::bots::check_mentions(db, m.channel, &x.mentions)?;
             }
+            // A bot that this reply starts must be able to read it: its feed
+            // row, with the root, fits one reply page.
+            if let (Principal::Bot(me), Some(root)) = (&actor, root) {
+                let targets = annotation
+                    .iter()
+                    .flat_map(|a| &a.mentions)
+                    .chain(extension.iter().flat_map(|x| &x.mentions));
+                let bytes = signed.len()
+                    + meta.map_or(0, <[u8]>::len)
+                    + extra.extension.map_or(0, <[u8]>::len);
+                crate::bots::check_row(db, root, *me, targets, bytes)?;
+            }
             // A backward clock adjustment cannot invalidate an authorized retry.
             if m.created > now.saturating_add(120_000) {
                 return Err(Denied.into());

@@ -700,6 +700,59 @@ fn invoke(db: &Connection, message: Id, targets: &[Id], caller: Id, root: Id) ->
     Ok(())
 }
 
+/// Refuse (`limit`) a bot's reply that would start at least one of
+/// `targets` under `root` when the feed row that bot reads would not fit one
+/// reply page: the reply's records (`bytes`: message, annotation and
+/// extension) plus the root's message and annotation it carries
+/// ([`spaces_core::wire::row_fits`], the rule the server's page cut uses).
+/// Such a row would block that bot's feed. A reply that starts nobody is not
+/// checked.
+pub(crate) fn check_row<'a>(
+    db: &Connection,
+    root: Id,
+    caller: Id,
+    targets: impl IntoIterator<Item = &'a Id>,
+    bytes: usize,
+) -> Result<()> {
+    let mut starts = false;
+    for target in targets {
+        if *target != caller && !invoked(db, root, *target)? {
+            starts = true;
+            break;
+        }
+    }
+    if !starts {
+        return Ok(());
+    }
+    let root_bytes: i64 = db.query_row(
+        "SELECT length(m.signed)+length(a.signed) FROM messages m
+         JOIN message_meta a ON a.message=m.id WHERE m.id=?",
+        [root],
+        |r| r.get(0),
+    )?;
+    let root_bytes = usize::try_from(root_bytes).map_err(|_| Error::Invalid)?;
+    if !row_fits(bytes.saturating_add(root_bytes)) {
+        return Err(Limit.into());
+    }
+    Ok(())
+}
+
+/// [`spaces_core::wire::row_fits`]; unit tests may lower the page budget.
+fn row_fits(bytes: usize) -> bool {
+    #[cfg(test)]
+    if let Some(rows) = ROWS_FOR_TESTS.with(std::cell::Cell::get) {
+        return bytes.saturating_add(spaces_core::wire::ROW_OVERHEAD) <= rows;
+    }
+    spaces_core::wire::row_fits(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A page budget in place of [`spaces_core::wire::ROWS`], on this thread.
+    pub(crate) static ROWS_FOR_TESTS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Bot-origin invocations: the mention of `bot` in a bot's reply `message`,
 /// its cursor `seq` (from the `mentions` sequence, so cursors stay unique
 /// and increasing), the person's message it descends from (`root`) and the
