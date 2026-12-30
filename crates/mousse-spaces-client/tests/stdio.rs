@@ -1612,8 +1612,7 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     );
     assert_eq!(
         jo_watch["result"],
-        json!({"groupId":jo_handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1",
-            "limits":{"unbounded":false,"longBody":false}})
+        json!({"groupId":jo_handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1"})
     );
     jo.0.stdin.take();
     jo.finish();
@@ -1635,7 +1634,7 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     assert_eq!(
         started["result"],
         json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}],
-            "private":true,"watchId":"1","limits":{"unbounded":false,"longBody":false}})
+            "private":true,"watchId":"1"})
     );
     // A message from another session arrives unsolicited.
     let owner = key(3);
@@ -9233,7 +9232,7 @@ async fn forty_mentions_send_once_and_every_reader_gets_one_merged_list() {
             let first = p.call("groups.bots.mentions", &feed)["result"].clone();
             assert_eq!(first["mentions"], json!([]), "{first}");
         }
-        let watch = json!({"groupId":handle,"channelIds":[general],"mentions":true});
+        let watch = json!({"groupId":handle,"channelIds":[general],"mentions":true,"limits":true});
         let ack = p.call("groups.watch", &watch);
         assert_eq!(
             ack["result"]["limits"],
@@ -9300,7 +9299,7 @@ async fn an_old_server_gets_no_send_over_32_mentions() {
         p.hello();
         let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
         let bots = register_bots(&mut p, &handle, 33);
-        let watch = json!({"groupId":handle,"channelIds":[general]});
+        let watch = json!({"groupId":handle,"channelIds":[general],"limits":true});
         let ack = p.call("groups.watch", &watch);
         assert_eq!(
             ack["result"]["limits"],
@@ -9318,6 +9317,120 @@ async fn an_old_server_gets_no_send_over_32_mentions() {
         p.0.stdin.take();
         let _ = p.0.wait();
     });
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// `groups.watch` reports `limits` and `groups.changed` reason `capabilities`
+/// only to a parent that asked with `limits: true`. Strict readers (desktop's
+/// exact watch shape) break on any key they don't know, so a watch without the
+/// flag keeps its earlier reply and never sees the event, also when the
+/// server's limits change across a reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
+    let plain_dir = tempfile::tempdir().unwrap();
+    let asking_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    for d in [plain_dir.path(), asking_dir.path()] {
+        protect(d, 0o700);
+    }
+    let data = tempfile::tempdir().unwrap();
+    let g = atlas_with_jo(data.path());
+    let server = Loopback::new();
+    let store = || Service::open(data.path()).unwrap();
+    // First a server from before `unbounded-v1`.
+    let (e, stop, task) = server
+        .serve("127.0.0.1:0".parse().unwrap(), store(), key(2).public_key())
+        .await;
+    let addr = e.address.loopback().unwrap();
+    provision(plain_dir.path(), &e, 9, &[(g.group, 3)]);
+    provision(asking_dir.path(), &e, 10, &[(g.group, 4)]);
+    let general = hex::encode(g.general);
+    let mut plain = Pipe::start(plain_dir.path());
+    plain.hello();
+    let mut asking = Pipe::start(asking_dir.path());
+    asking.hello();
+    let first = |p: &mut Pipe| {
+        answer(p, "groups.list", &json!({})).1["result"]["groups"][0]["groupId"].clone()
+    };
+    let (plain_handle, asking_handle) = (first(&mut plain), first(&mut asking));
+    let plain_watch = json!({"groupId":plain_handle,"channelIds":[general]});
+    let asking_watch = json!({"groupId":asking_handle,"channelIds":[general],"limits":true});
+    let capabilities = |events: &[Value]| events.iter().any(|e| e["reason"] == "capabilities");
+    let keys = |reply: &Value| {
+        let mut keys: Vec<String> = reply["result"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    let (events, reply) = answer(&mut plain, "groups.watch", &plain_watch);
+    assert_eq!(
+        keys(&reply),
+        ["channels", "groupId", "private", "watchId"],
+        "{reply}"
+    );
+    assert!(!capabilities(&events));
+    let (events, reply) = answer(&mut asking, "groups.watch", &asking_watch);
+    assert_eq!(
+        reply["result"]["limits"],
+        json!({"unbounded":false,"longBody":false})
+    );
+    assert!(!capabilities(&events), "nothing changed yet");
+
+    // The same server comes back echoing `unbounded-v1`.
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (_, stop, task) = server
+        .serve_unbounded(addr, store(), key(2).public_key())
+        .await;
+    let (events, reply) = answer(&mut plain, "groups.watch", &plain_watch);
+    assert!(reply["result"].is_object(), "{reply}");
+    assert_eq!(
+        keys(&reply),
+        ["channels", "groupId", "private", "watchId"],
+        "{reply}"
+    );
+    assert!(!capabilities(&events), "{events:?}");
+    let (events, reply) = answer(&mut asking, "groups.watch", &asking_watch);
+    assert_eq!(
+        reply["result"]["limits"],
+        json!({"unbounded":true,"longBody":false}),
+        "{reply}"
+    );
+    assert!(!capabilities(&events), "{events:?}");
+    // The change comes on that watch's own event stream, with the new values.
+    let watch_id = reply["result"]["watchId"].clone();
+    let changed = events_until(&mut asking, |e| e["reason"] == "capabilities");
+    let changed = changed.last().unwrap();
+    assert_eq!(
+        *changed,
+        json!({"ev":"groups.changed","reason":"capabilities","groupId":asking_handle,
+            "limits":{"unbounded":true,"longBody":false},"watchId":watch_id})
+    );
+    // The watch that did not ask never gets it.
+    let (events, _) = answer(&mut plain, "groups.list", &json!({}));
+    assert!(!capabilities(&events), "{events:?}");
+
+    // A flag that is not a boolean is refused, as the other opt-ins are.
+    let bad = json!({"groupId":asking_handle,"channelIds":[general],"limits":"yes"});
+    assert_eq!(
+        answer(&mut asking, "groups.watch", &bad).1["error"],
+        "invalid_request"
+    );
+    let bad = json!({"groupId":asking_handle,"channelIds":[general],"mentions":"yes"});
+    assert_eq!(
+        answer(&mut asking, "groups.watch", &bad).1["error"],
+        "invalid_request"
+    );
+
+    for p in [plain, asking] {
+        close(p);
+    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
