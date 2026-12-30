@@ -12,6 +12,9 @@ workspace = true
 # A stand-in for the Mousse Net account checks, for tests only
 # (TODO(mousse-net#231)). Never in a release build.
 test-verifier = []
+# Tests of dependents only: `starting_children`, so a test binary that
+# starts child processes takes no service lock while one may hold it.
+test-spawn-guard = []
 
 [dependencies]
 spaces-core.workspace = true

@@ -40,6 +40,8 @@ const LIMITS: GroupLimits = GroupLimits {
 struct Pipe(Child, u32);
 impl Pipe {
     fn start(dir: &Path) -> Self {
+        // No store of this binary is locked while the child may hold a copy.
+        let starting = spaces_store::starting_children();
         let child = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"))
             .arg("stdio")
             .current_dir(dir)
@@ -48,6 +50,7 @@ impl Pipe {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        drop(starting);
         Self(child, 0)
     }
     fn frame(&mut self) -> Value {
@@ -992,6 +995,7 @@ async fn hosted_only_profile_and_issuer_refresh() {
     // Before any profile is provisioned the same preview is available
     // through a single bounded stdin request. No invitation goes in argv.
     let empty_dir = tempfile::tempdir().unwrap();
+    let starting = spaces_store::starting_children();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"))
         .arg("preview-hosted-join")
         .current_dir(empty_dir.path())
@@ -999,6 +1003,7 @@ async fn hosted_only_profile_and_issuer_refresh() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    drop(starting);
     child
         .stdin
         .take()

@@ -171,7 +171,10 @@ impl Proc {
                 c
             }
         };
+        // No store of this binary is locked while the child may hold a copy.
+        let starting = spaces_store::starting_children();
         let mut child = command.spawn().unwrap();
+        drop(starting);
         let (marker, pipe): (&str, Box<dyn std::io::Read + Send>) = match self.role {
             "keeper" => (
                 "mousse-keeper listening on ",
@@ -569,11 +572,13 @@ impl Env {
         let mut keeper = make("keeper");
         let mut witness = make("witness");
         // A synthetic keeper key, made the way an operator would.
+        let starting = spaces_store::starting_children();
         let out = Command::new(env!("CARGO_BIN_EXE_mousse-keeper"))
             .arg("keygen")
             .arg(keeper.etc.join("keeper.key"))
             .output()
             .unwrap();
+        drop(starting);
         assert!(out.status.success());
         let hex_pub = String::from_utf8(out.stdout).unwrap();
         std::fs::write(witness.etc.join("keeper.pub"), hex_pub.trim()).unwrap();
@@ -862,6 +867,7 @@ fn s4_r3_joint_rollback_with_current_witness_stays_closed() {
     env.witness.snapshot(&copy);
     let witness_file = copy.join(format!("{}.witness", hex::encode(G)));
     let import = |file: &Path| {
+        let _starting = spaces_store::starting_children();
         Command::new(env!("CARGO_BIN_EXE_mousse-keeper"))
             .arg("import")
             .arg(&env.keeper.data)

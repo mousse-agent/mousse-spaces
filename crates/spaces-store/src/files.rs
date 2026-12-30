@@ -127,7 +127,7 @@ fn verify_catalog(db: &Connection) -> Result<()> {
 /// while they run. Until a child calls `exec`, it holds a copy of every open
 /// file, the service lock's too, so a lock taken in that window by another
 /// test of this binary would find it held. Taking a lock waits for it.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-spawn-guard"))]
 pub(crate) static SPAWNING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 pub(super) fn lock(root: &Path) -> Result<File> {
@@ -142,7 +142,7 @@ pub(super) fn lock(root: &Path) -> Result<File> {
         .read(true)
         .write(true)
         .open(path)?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-spawn-guard"))]
     let _spawning = SPAWNING.read().unwrap_or_else(|e| e.into_inner());
     lock.try_lock().map_err(|_| Error::Busy)?;
     Ok(lock)
