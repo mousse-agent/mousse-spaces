@@ -425,6 +425,19 @@ impl Features {
             *name = spaces_core::shortened(name, spaces_core::MAX_LABEL_CHARS);
         }
     }
+
+    /// For a `long-names-v1` client, fill `page` only as far as a reply
+    /// limited to `frame` holds. Any other client reads only full pages, and
+    /// its shortened names keep them within the old bound.
+    pub(crate) fn fit<T>(&self, page: &mut wire::directory::Page<T>, frame: usize)
+    where
+        T: wire::directory::Item + Clone,
+    {
+        if self.long_names {
+            // Room for the reply's framing, as `role.list` keeps.
+            page.fit(frame - 1024);
+        }
+    }
 }
 
 pub(crate) enum State {
@@ -1324,6 +1337,7 @@ impl Engine {
                                 for item in &mut page.items {
                                     features.shown(&mut item.name);
                                 }
+                                features.fit(&mut page, wire::CONTROL);
                                 *channel_cursor = page.next.map(|id| (id, page.revision));
                                 page.encode()
                             }
@@ -1332,6 +1346,7 @@ impl Engine {
                                 for member in &mut page.items {
                                     features.shown(&mut member.name);
                                 }
+                                features.fit(&mut page, wire::FRAME);
                                 page.encode()
                             }
                             List::Bots => {
@@ -1349,6 +1364,7 @@ impl Engine {
                                 for bot in &mut page.items {
                                     features.shown(&mut bot.name);
                                 }
+                                features.fit(&mut page, wire::FRAME);
                                 page.encode()
                             }
                         }

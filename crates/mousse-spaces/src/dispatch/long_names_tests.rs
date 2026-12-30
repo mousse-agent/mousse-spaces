@@ -24,6 +24,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(0)
+}
+
+/// [`fixture`] with `extra` more channels named with about 4 KiB each.
+fn fixture_with(extra: u8) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Service::open(dir.path()).unwrap();
     let created = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
@@ -46,6 +51,19 @@ fn fixture() -> Fixture {
         )
         .unwrap()
         .id;
+    let mut more = Vec::new();
+    for n in 0..extra {
+        let selection = Selection {
+            name: format!("Room {n}"),
+            members: vec![created.owner],
+            bots: vec![],
+        };
+        more.push(
+            mina.apply([100 + n; 16], rev(), Command::Create(selection))
+                .unwrap()
+                .id,
+        );
+    }
     let role = Command::SaveRole {
         role: ROLE,
         name: "Ops".into(),
@@ -78,6 +96,14 @@ fn fixture() -> Fixture {
         .unwrap();
     db.execute("UPDATE bots SET name=?", [&names[3]]).unwrap();
     db.execute("UPDATE roles SET name=?", [&names[4]]).unwrap();
+    for (n, id) in more.iter().enumerate() {
+        let name = format!("{n:02} {}", "\u{1f980}".repeat(1020));
+        db.execute(
+            "UPDATE channels SET name=? WHERE id=?",
+            rusqlite::params![name, id],
+        )
+        .unwrap();
+    }
     drop(db);
     let engine = Engine {
         backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
@@ -234,5 +260,49 @@ fn a_bot_reads_channel_names_the_same_way() {
             spaces_core::shortened(&f.names[1], MAX_LABEL_CHARS)
         };
         assert!(names.contains(&want), "{names:?}");
+    }
+}
+
+/// Every channel once, each reply within the control frame: short pages
+/// with a cursor for a `long-names-v1` reader, full ones for any other.
+#[test]
+fn pages_of_long_names_fit_their_frame_and_cover_every_channel() {
+    let f = fixture_with(30);
+    for long in [true, false] {
+        let mut s = f.connect(long);
+        let mut after = None;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let reply = f.engine.respond(
+                &mut s,
+                frame(
+                    3,
+                    Some(f.group),
+                    "channel.list",
+                    List::Channels.request(after, 24),
+                ),
+            );
+            assert_eq!(reply.kind, "ok");
+            assert!(reply.encode().len() <= wire::CONTROL);
+            let page =
+                Page::<ChannelSummary>::decode(Fields::decode(&reply.body).unwrap(), after, 24)
+                    .unwrap();
+            if !long && page.next.is_some() {
+                assert_eq!(page.items.len(), 24);
+            }
+            seen.extend(page.items.iter().map(|c| c.id));
+            pages += 1;
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        // general, Design and the 30 rooms, each once.
+        let mut unique = seen.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!((seen.len(), unique.len()), (32, 32), "long {long}");
+        assert!(if long { pages > 2 } else { pages == 2 }, "{pages}");
     }
 }

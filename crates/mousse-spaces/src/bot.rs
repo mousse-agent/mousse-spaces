@@ -37,6 +37,7 @@ pub(crate) fn respond(
             for item in &mut page.items {
                 features.shown(&mut item.name);
             }
+            features.fit(&mut page, wire::CONTROL);
             page.encode()
         }
         "history" => {
