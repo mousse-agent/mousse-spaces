@@ -1698,6 +1698,12 @@ async fn a_hosted_bot_opens_only_with_its_bot_pass() {
     r.shutdown().await;
 }
 
+/// The contract: a command the server has read commits whether or not its
+/// client stays to read the reply, and a later session recovers the outcome
+/// with `status`. The client therefore leaves only once the delete is seen
+/// committed: what it sent but the server had not yet read may be lost with
+/// the connection (a reset discards unread bytes), and nothing promises
+/// otherwise. The reply is never read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_delete_reply_is_recovered_by_status() {
     let dir = tempfile::tempdir().unwrap();
@@ -1712,9 +1718,7 @@ async fn managed_delete_reply_is_recovered_by_status() {
         .prepare_command([0x0d; 16], spaces_core::wire::Action::DeleteGroup)
         .unwrap();
     let mut client = client;
-    // The reply is never read.
-    drop(client.transmit_command(&delete).await.unwrap());
-    drop(client);
+    let pending = client.transmit_command(&delete).await.unwrap();
     let mut departed = None;
     for _ in 0..500 {
         let c =
@@ -1728,6 +1732,10 @@ async fn managed_delete_reply_is_recovered_by_status() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let mut departed = departed.expect("delete committed");
+    drop(pending);
+    drop(client);
+    // A session opened after the delete is told its outcome, also when it
+    // signed in just before the deletion was announced to open sockets.
     assert_eq!(departed.command_status(&delete).await, Ok(None));
     let mut departed =
         r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
