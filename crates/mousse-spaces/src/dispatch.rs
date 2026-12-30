@@ -1091,9 +1091,9 @@ impl Engine {
                 // verified genesis gets none of them.
                 echoed.push(Text(wire::FEATURE_PRIVATE.into()));
                 echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
-                // Account devices: only a standalone server whose account
-                // checks say they are ready (`NetVerifier::available`).
-                if self.backend.account().is_ok_and(|v| v.available()) {
+                // Account devices: only to a client that declared them, on a
+                // standalone server whose account checks are ready.
+                if features.account_devices && self.backend.account().is_ok_and(|v| v.available()) {
                     echoed.push(Text(wire::account::FEATURE_ACCOUNT_DEVICES.into()));
                 }
                 if self.unbounded {

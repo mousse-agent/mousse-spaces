@@ -32,13 +32,25 @@ pub(super) struct Harness {
 
 impl Harness {
     pub fn new(verifier: Box<dyn AccountVerifier>) -> Self {
+        Self::with(Some(verifier))
+    }
+
+    /// The server's default configuration: its own account checks.
+    pub fn default_server() -> Self {
+        Self::with(None)
+    }
+
+    fn with(verifier: Option<Box<dyn AccountVerifier>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Service::open(dir.path()).unwrap();
         let created = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
         drop(store);
+        let backend = Backend::standalone(Service::open(dir.path()).unwrap(), None);
         let engine = Engine {
-            backend: Backend::standalone(Service::open(dir.path()).unwrap(), None)
-                .with_account_verifier(verifier),
+            backend: match verifier {
+                Some(v) => backend.with_account_verifier(v),
+                None => backend,
+            },
             signing: key(100),
             closed: tokio::sync::broadcast::channel(4).0,
             hooks: Default::default(),
@@ -210,11 +222,13 @@ fn the_feature_is_echoed_only_with_the_net_checks_in_place() {
     let h = Harness::new(Box::new(Double));
     let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
     assert!(echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
-    // The server's own verifier: not ready until account lists of any size
-    // follow the login (#197).
+    // The server's own verifier, and its default configuration: echoed.
     let h = Harness::new(Box::new(spaces_store::NetVerifier));
     let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
-    assert!(!echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
+    assert!(echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
+    let h = Harness::default_server();
+    let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
+    assert!(echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
     let h = Harness::new(Box::new(spaces_store::Unavailable));
     let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
     assert!(!echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
@@ -1185,5 +1199,41 @@ fn account_answers_carry_fresh_until() {
     assert_eq!(
         Fields::decode(&reply.body).unwrap().uint(1).unwrap(),
         later + spaces_store::GRACE
+    );
+}
+
+/// With the server's default configuration, a client that does not declare
+/// `account-devices` sees no echo, cannot use the account frames, and a
+/// device without access still gets `access_denied` on existing requests,
+/// as before the feature was on.
+#[test]
+fn an_undeclaring_client_sees_nothing_new() {
+    let h = Harness::default_server();
+    let (_, echoed) = h.hello(&mut State::New, &[]);
+    assert!(!echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
+    let owner = key(1);
+    let device = owner_device(&h, &owner);
+    let (mut undeclared, reply) = h.open_with(&owner, &[]);
+    assert_eq!(reply.kind, "ok");
+    let reply = h.request(
+        &mut undeclared,
+        "account.register",
+        h.register_body(&owner, device, [10; 16]),
+    );
+    assert_eq!(code(&reply), "access_denied");
+    // Registered from a declaring client, the device has no access until a
+    // list verifies it; an undeclaring client is told only `access_denied`.
+    let (mut declared, _) = h.open(&owner);
+    let reply = h.request(
+        &mut declared,
+        "account.register",
+        h.register_body(&owner, device, [10; 16]),
+    );
+    assert_eq!(reply.kind, "ok", "{}", code(&reply));
+    let (mut undeclared, reply) = h.open_with(&owner, &[]);
+    assert_eq!(code(&reply), "access_denied");
+    assert_eq!(
+        code(&h.request(&mut undeclared, "device.list", pack(vec![]))),
+        "access_denied"
     );
 }

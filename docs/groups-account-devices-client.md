@@ -1,6 +1,8 @@
-# Account devices: client operations (draft)
+# Account devices: client operations
 
-Status: built in `mousse-spaces-client` (`groups.account`); inert until a server echoes `account-devices`. Implements the client side
+Status: built in `mousse-spaces-client` (`groups.account`). A server with its
+default account checks echoes `account-devices` to this client; a server that
+does not echo it leaves every action `unsupported`. Implements the client side
 of `docs/groups-account-devices.md` (#156) in `mousse-spaces-client`, on top of
 the server stack (#189–#192). Every operation needs the server to echo
 `account-devices`; otherwise it answers `unsupported` and changes nothing.

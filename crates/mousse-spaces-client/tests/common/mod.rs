@@ -100,10 +100,21 @@ impl Loopback {
     /// Serve at any port with account devices checked by the Net stand-in
     /// (TODO(mousse-net#231)): the server echoes `account-devices`.
     pub async fn serve_accounts(&self, store: Service, creator: PublicKey) -> Running {
+        self.serve_verifier(store, creator, Box::new(spaces_store::testing::Double))
+            .await
+    }
+
+    /// Serve at any port with these account checks.
+    pub async fn serve_verifier(
+        &self,
+        store: Service,
+        creator: PublicKey,
+        verifier: Box<dyn spaces_store::AccountVerifier>,
+    ) -> Running {
         let server = self
             .bind(ANY_PORT, store, Some(creator))
             .await
-            .with_account_verifier(Box::new(spaces_store::testing::Double));
+            .with_account_verifier(verifier);
         self.run(server)
     }
 
