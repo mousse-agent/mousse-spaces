@@ -4,9 +4,7 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use mousse_spaces_client::{
-    declare_abilities, Operation, Profile, CAPABILITIES, CAPABILITIES_V1, FRAME, LIMIT,
-};
+use mousse_spaces_client::{Operation, Profile, CAPABILITIES, CAPABILITIES_V1, FRAME, LIMIT};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
@@ -99,22 +97,23 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T> {
     serde_json::from_str(raw).map_err(|_| INVALID)
 }
 
-fn hello(input: &str) -> Result<(Value, u32)> {
+/// The reply, the version, and the abilities the desktop declared (set on
+/// the profile once it is loaded).
+fn hello(input: &str) -> Result<(Value, u32, Vec<String>)> {
     // Version 1 keeps its original list. Version 2 adds the Group edit ops
     // and `groups.watch`.
     let h = object::<Hello>(input)?;
     match h.version {
-        1 if h.abilities.is_empty() => {
-            Ok((json!({"version":1, "capabilities":CAPABILITIES_V1}), 1))
-        }
-        2 => {
-            let mut response = json!({"version":2, "capabilities":CAPABILITIES.as_slice()});
-            // Only when declared: the reply stays as it was for others.
-            if !h.abilities.is_empty() {
-                response["abilities"] = json!(declare_abilities(&h.abilities));
-            }
-            Ok((response, 2))
-        }
+        1 if h.abilities.is_empty() => Ok((
+            json!({"version":1, "capabilities":CAPABILITIES_V1}),
+            1,
+            Vec::new(),
+        )),
+        2 => Ok((
+            json!({"version":2, "capabilities":CAPABILITIES.as_slice()}),
+            2,
+            h.abilities,
+        )),
         _ => Err("unsupported"),
     }
 }
@@ -552,11 +551,15 @@ async fn serve(
                 result
             }
         } else if req.op == "hello" {
-            hello(input).and_then(|(mut response, v)| {
-                let loaded = desktop::load()?;
+            hello(input).and_then(|(mut response, v, declared)| {
+                let mut loaded = desktop::load()?;
                 version = v;
                 if version >= 2 {
                     response["capabilities"] = json!(loaded.capabilities());
+                }
+                // Only when declared: the reply stays as it was for others.
+                if !declared.is_empty() {
+                    response["abilities"] = json!(loaded.declare_abilities(&declared));
                 }
                 profile = Some(loaded);
                 if version < 2 {

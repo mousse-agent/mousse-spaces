@@ -706,6 +706,17 @@ values. So the gate is per owner, in the owner stream, ahead of the server-store
   take larger values; the helper announces the known ones and names them in its reply. A desktop that
   declares nothing writes nothing. A device writes on a Group's first verified watch in each process, and
   only when its latest record says something else or was sealed to other devices than the ones enrolled now.
+- **Host API.** A stdio host declares in `hello` (`abilities`, version 2); the reply names the known ones. A library
+  host (Android) calls `Profile::declare_abilities(&[String]) -> Vec<String>` with the same effect. The declaration
+  belongs to that profile, is kept in memory only, and applies at each Group's next watch. Declaring an empty list
+  withdraws at the next watch. A profile that never declared writes nothing.
+- **Host-visible gate.** A `groups.watch` that asks with `uncapped: true` gets
+  `uncapped: {approvals: bool, botText: bool}` on every reply: whether every device enrolled now announced
+  `approvals-uncapped` and `bot-text-uncapped`. When the values changed since the Group's last opted-in watch, it
+  also gets a `groups.changed` with reason `uncapped` carrying the new `uncapped` on that watch's own stream. The
+  value is read when the watch opens or reopens. While a flag is true, a host may drop its own copy of those caps;
+  the writer still decides. Without the opt-in the reply and events keep their shape, because `limits` readers check
+  key by key.
 - **Reading.** A device's latest entry is what it says now: a newer record with fewer abilities withdraws
   them, and a newer one this device cannot open hides the older one.
 - **The gate.** A writer passes an owner-side cap only when every device enrolled now (`private.devices`

@@ -534,6 +534,15 @@ pub struct Profile {
     /// Each Group's last watched `limits.unbounded`, to tell the parent when
     /// it flips (`groups.changed` reason `capabilities`). Memory only.
     pub(crate) unbounded: HashMap<String, bool>,
+    /// Each Group's last watched `uncapped` (approvals, bot text), to tell
+    /// the parent when it changes (`groups.changed` reason `uncapped`).
+    pub(crate) uncapped: HashMap<String, (bool, bool)>,
+    /// What the host declared its readers take past old caps
+    /// ([`Profile::declare_abilities`]); known names only. `None`: never
+    /// declared, so nothing is written. Memory only.
+    pub(crate) declared: Option<std::collections::BTreeSet<String>>,
+    /// Groups this profile announced `declared` in since it was declared.
+    pub(crate) announced_in: std::collections::BTreeSet<String>,
     /// Drawn when this runner loads the profile; memory only. A new login
     /// (hello) or a restart gives a new one (`groups.owner.session`).
     pub(crate) login_epoch: [u8; 32],
@@ -1301,6 +1310,9 @@ impl Profile {
             candidates: Held::default(),
             server_candidates: Held::default(),
             unbounded: HashMap::new(),
+            uncapped: HashMap::new(),
+            declared: Default::default(),
+            announced_in: Default::default(),
             silent: Vec::new(),
             permission_events: Vec::new(),
             login_epoch: spaces_client::random::<32>()?,
@@ -1426,6 +1438,22 @@ impl Profile {
     /// decides what it offers.
     pub fn capabilities(&self) -> Vec<&'static str> {
         crate::CAPABILITIES.to_vec()
+    }
+
+    /// What the host's readers take past old caps (`approvals-uncapped`,
+    /// `bot-text-uncapped`), for a library host (Android); `hello`
+    /// `abilities` does the same over stdio. This device announces the known
+    /// names in each Group's owner stream at that Group's next watch, and
+    /// returns them, sorted. Declare before watching, and only once the
+    /// host's readers take larger values; declaring again (fewer names
+    /// withdraws them) applies at each Group's next watch. Memory only:
+    /// declare again after opening the profile.
+    pub fn declare_abilities(&mut self, abilities: &[String]) -> Vec<String> {
+        let known = crate::groups::known_abilities(abilities);
+        self.announced_in.clear();
+        let out = known.iter().cloned().collect();
+        self.declared = Some(known);
+        out
     }
 
     /// Hide hosted Groups from every operation, as for a version 1 session.

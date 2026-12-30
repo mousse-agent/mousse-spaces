@@ -1,10 +1,8 @@
 mod abilities;
 
-/// What the desktop says its readers take (`hello` `abilities`): this
-/// device announces the known ones in its owner stream, so writers may pass
-/// old caps once every device of the member does. Returns what is announced.
-pub fn declare_abilities(declared: &[String]) -> Vec<String> {
-    abilities::declare(declared).into_iter().collect()
+/// The abilities in `declared` this build knows, sorted.
+pub(crate) fn known_abilities(declared: &[String]) -> std::collections::BTreeSet<String> {
+    abilities::known(declared)
 }
 mod agree;
 mod agreements;
@@ -1108,6 +1106,13 @@ struct WatchRequest {
     /// its earlier shape, which strict readers check key by key.
     #[serde(default)]
     limits: bool,
+    /// Opt in to `uncapped: {approvals, botText}` in the reply and to
+    /// `groups.changed` with reason `uncapped`: whether every device of this
+    /// member announced it reads approval cards, or personal bot text, past
+    /// the old caps (owner device abilities). A host may drop its own copy of
+    /// those caps while true. Without it the reply keeps its earlier shape.
+    #[serde(default)]
+    uncapped: bool,
     /// Opt in to the resumable watch reply shape (`revision`, per-channel
     /// `floor` / `maxRead`, and explicit `reason: "reset"` floor events).
     #[serde(default)]
@@ -1525,7 +1530,13 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     // This device can be sealed to from its first verified watch on.
     if has_private {
         private::enroll(&profile.db, &req.group_id, &mut client).await;
-        abilities::on_start(&profile.db, &profile.groups, &req.group_id).await;
+        // What the host declared, announced once per Group and session.
+        let due = !profile.announced_in.contains(&req.group_id);
+        if let Some(wanted) = profile.declared.clone().filter(|_| due) {
+            if abilities::on_start(&profile.db, &profile.groups, &req.group_id, wanted).await {
+                profile.announced_in.insert(req.group_id.clone());
+            }
+        }
     }
     let reactions = req.reactions && reactions::offered(&client);
     let opts_channels: Vec<(Id, Option<u64>)> = channels
@@ -1593,6 +1604,24 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     {
         pending.push_back(json!({"ev":"groups.changed","reason":"capabilities",
             "groupId":req.group_id,"limits":limits}));
+    }
+    // Read after this device's own record went in (`abilities::on_start`).
+    if req.uncapped {
+        let (approvals, bot_text) = if has_private {
+            abilities::state(&profile.db, &profile.groups, &req.group_id).await
+        } else {
+            (false, false)
+        };
+        let uncapped = json!({"approvals": approvals, "botText": bot_text});
+        reply["uncapped"] = uncapped.clone();
+        if profile
+            .uncapped
+            .insert(req.group_id.clone(), (approvals, bot_text))
+            .is_some_and(|before| before != (approvals, bot_text))
+        {
+            pending.push_back(json!({"ev":"groups.changed","reason":"uncapped",
+                "groupId":req.group_id,"uncapped":uncapped}));
+        }
     }
     if resumable {
         reply["revision"] = json!(ack.revision.to_string());
