@@ -84,6 +84,33 @@ pub trait Item: Sized {
     fn decode(fields: Fields) -> Result<Self>;
 }
 
+/// What a page's fields besides its rows take at most, encoded: the map,
+/// the array header, the revision and the cursor.
+const PAGE_FIELDS: usize = 64;
+
+impl<T: Item + Clone> Page<T> {
+    /// Keep only as many rows as fit `budget` bytes encoded (at least one).
+    /// When rows are left out the page ends at its last row, which a
+    /// reader with `long-names-v1` takes as a short page with a cursor.
+    pub fn fit(&mut self, budget: usize) {
+        let sizes: Vec<usize> = self
+            .items
+            .iter()
+            .map(|item| mousse_net_core::cbor::encode(&item.clone().encode()).len())
+            .collect();
+        let mut keep = sizes.len();
+        let mut total = PAGE_FIELDS + sizes.iter().sum::<usize>();
+        while keep > 1 && total > budget {
+            keep -= 1;
+            total -= sizes[keep];
+        }
+        if keep < self.items.len() {
+            self.items.truncate(keep);
+            self.next = self.items.last().map(T::id);
+        }
+    }
+}
+
 impl<T: Item> Page<T> {
     pub fn encode(self) -> Vec<u8> {
         let mut fields = vec![
@@ -125,7 +152,7 @@ impl<T: Item> Page<T> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelSummary {
     pub id: Id,
     pub name: String,
@@ -181,7 +208,7 @@ impl Item for ChannelSummary {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub id: Id,
     pub name: String,
@@ -210,7 +237,7 @@ impl Item for Member {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bot {
     pub id: Id,
     pub name: String,

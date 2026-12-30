@@ -17,7 +17,7 @@ mod signer;
 pub mod unread;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
-use crate::{label, read_label, Id, PublicKey, Selection};
+use crate::{read_label, Id, PublicKey, Selection};
 pub use mousse_net_core::cbor::{Fields, Value};
 use mousse_net_core::{
     cbor::{encode, FieldError},
@@ -178,13 +178,9 @@ pub fn flag(f: &mut Fields, n: u64) -> Result<bool> {
         _ => Err(Invalid),
     }
 }
-/// A name a client writes: the writer's [`label`] rule.
-fn name(f: &mut Fields, n: u64) -> Result<String> {
-    let s = f.text(n)?;
-    ensure(label(&s).map_err(|_| Invalid)? == s)?;
-    Ok(s)
-}
-/// A name a server sends: any [`read_label`], so a longer name still reads.
+/// A name on the wire: any [`read_label`], so a longer name still reads. A
+/// server checks the writer limits for a client without `long-names-v1`
+/// ([`Login::within_name_limits`], [`crate::Command::within_name_limits`]).
 fn shown(f: &mut Fields, n: u64) -> Result<String> {
     let s = f.text(n)?;
     ensure(read_label(&s).map_err(|_| Invalid)? == s)?;
@@ -408,6 +404,21 @@ pub enum Login {
     RevokeStatement(account::Revocation),
 }
 impl Login {
+    /// Refuse a Group or display name past [`crate::MAX_LABEL_CHARS`]: what
+    /// a server asks of a client without `long-names-v1`.
+    pub fn within_name_limits(&self) -> Result<()> {
+        let names: &[&String] = match self {
+            Self::Join { display, .. } | Self::ManagedJoin { display, .. } => &[display],
+            Self::Initialize { name, display, .. } => &[name, display],
+            _ => &[],
+        };
+        ensure(
+            names
+                .iter()
+                .all(|n| n.chars().count() <= crate::MAX_LABEL_CHARS),
+        )
+    }
+
     pub fn request_kind(&self) -> &'static str {
         match self {
             Self::PendingStatus(_)
@@ -606,8 +617,8 @@ impl Proof {
             ("initialize", Some(_)) => Login::Initialize {
                 pass: f.bytes(9)?,
                 op: f.fixed(10)?,
-                name: name(&mut f, 11)?,
-                display: name(&mut f, 12)?,
+                name: shown(&mut f, 11)?,
+                display: shown(&mut f, 12)?,
             },
             ("bot", Some(_)) => match f.optional(9) {
                 None => Login::Bot,
@@ -643,7 +654,7 @@ impl Proof {
             }
             ("join", Some(_)) => {
                 let invite = f.fixed(6)?;
-                let display = name(&mut f, 7)?;
+                let display = shown(&mut f, 7)?;
                 match f.optional(9) {
                     None => Login::Join { invite, display },
                     Some(Bytes(pass)) => Login::ManagedJoin {
@@ -1112,8 +1123,8 @@ impl Action {
         let action = match verb {
             "create" if member.is_none() => {
                 let o = Owner {
-                    name: name(&mut p, 1)?,
-                    display: name(&mut p, 2)?,
+                    name: shown(&mut p, 1)?,
+                    display: shown(&mut p, 2)?,
                     device: public(&mut p, 3)?,
                     proof: p.bytes(4)?,
                 };
@@ -1854,10 +1865,37 @@ mod tests {
     }
 
     #[test]
-    fn writers_keep_the_name_limit_while_readers_take_any_length() {
+    fn a_login_within_the_old_limits_is_checked_only_on_its_names() {
+        let long = "j".repeat(crate::MAX_LABEL_CHARS + 1);
+        let ok = "j".repeat(crate::MAX_LABEL_CHARS);
+        let join = |display: &str| Login::Join {
+            invite: [1; 16],
+            display: display.into(),
+        };
+        let init = |name: &str, display: &str| Login::Initialize {
+            pass: vec![],
+            op: [1; 16],
+            name: name.into(),
+            display: display.into(),
+        };
+        assert!(join(&ok).within_name_limits().is_ok());
+        assert!(join(&long).within_name_limits().is_err());
+        let managed = Login::ManagedJoin {
+            pass: vec![],
+            invite: [1; 16],
+            display: long.clone(),
+        };
+        assert!(managed.within_name_limits().is_err());
+        assert!(init(&ok, &ok).within_name_limits().is_ok());
+        assert!(init(&long, &ok).within_name_limits().is_err());
+        assert!(init(&ok, &long).within_name_limits().is_err());
+        assert!(Login::Open.within_name_limits().is_ok());
+    }
+
+    #[test]
+    fn names_on_the_wire_take_any_length_within_the_byte_bound() {
         let field = |s: &str| Fields::decode(&pack(vec![(1, text(s))])).unwrap();
         let long = "a".repeat(crate::MAX_LABEL_CHARS + 1);
-        assert!(name(&mut field(&long), 1).is_err());
         assert_eq!(shown(&mut field(&long), 1).unwrap(), long);
         let widest = "🦀".repeat(crate::MAX_LABEL_BYTES / 4);
         assert_eq!(shown(&mut field(&widest), 1).unwrap(), widest);

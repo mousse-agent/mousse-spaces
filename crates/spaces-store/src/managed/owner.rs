@@ -5,7 +5,7 @@ use crate::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use spaces_core::{
-    label,
+    read_label,
     Error::{Conflict, Denied, Stale},
     PublicKey,
 };
@@ -143,8 +143,8 @@ impl ManagedStore {
         sync_directory: impl FnOnce(&std::path::Path) -> Result<()>,
     ) -> Result<Created> {
         let group = grant.receipt.space_id;
-        let name = label(name)?;
-        let display = label(display)?;
+        let name = read_label(name)?;
+        let display = read_label(display)?;
         let actor = grant.device.as_bytes().as_slice();
         let hash = spaces_core::bootstrap_hash(&name, &display);
         self.opened.hold(group, |held| {

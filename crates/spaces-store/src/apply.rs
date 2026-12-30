@@ -14,9 +14,9 @@ use spaces_core::{
 /// The name rules a writer's commands get, by what names it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameRule {
-    /// The local operator, or a writer that reads names whole: names are
-    /// taken as sent, within the writer limits.
-    Limited,
+    /// The local operator, or a writer with `long-names-v1`: names are taken
+    /// as sent, of any length a name may have ([`spaces_core::read_label`]).
+    Whole,
     /// A writer the server sends names shortened (no `long-names-v1`):
     /// within the writer limits, and the shortened form of a longer Group,
     /// channel or role name sent back keeps the whole name.
@@ -32,7 +32,7 @@ pub struct Receipt {
 
 impl Session<'_> {
     pub fn apply(&self, op: Id, expected: u64, command: Command) -> Result<Receipt> {
-        self.apply_named(op, expected, command, NameRule::Limited)
+        self.apply_named(op, expected, command, NameRule::Whole)
     }
 
     /// [`Self::apply`] under the name rules of `names`.
@@ -157,8 +157,8 @@ impl Session<'_> {
                 return Err(Denied.into());
             }
 
-            command.within_name_limits()?;
             if names == NameRule::Shortened {
+                command.within_name_limits()?;
                 keep_long_names(db, &mut command)?;
             }
             let intent = command.intent(expected)?;

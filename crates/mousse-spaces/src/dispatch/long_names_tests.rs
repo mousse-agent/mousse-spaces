@@ -3,7 +3,7 @@
 //! ([`spaces_core::shortened`]), one that did gets names whole.
 use super::*;
 use spaces_core::wire::directory::{Bot, ChannelInfo, ChannelSummary, List, Member, Page};
-use spaces_core::wire::{bytes, pack, roles::RoleList, Challenge, Fields, Login};
+use spaces_core::wire::{bytes, pack, roles::RoleList, Action, Challenge, Fields, Login, Mutation};
 use spaces_core::{rights::MAX_ROLE_NAME, Command, Selection, MAX_LABEL_CHARS};
 use spaces_store::Service;
 
@@ -24,6 +24,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(0)
+}
+
+/// [`fixture`] with `extra` more channels named with about 4 KiB each.
+fn fixture_with(extra: u8) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Service::open(dir.path()).unwrap();
     let created = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
@@ -46,6 +51,19 @@ fn fixture() -> Fixture {
         )
         .unwrap()
         .id;
+    let mut more = Vec::new();
+    for n in 0..extra {
+        let selection = Selection {
+            name: format!("Room {n}"),
+            members: vec![created.owner],
+            bots: vec![],
+        };
+        more.push(
+            mina.apply([100 + n; 16], rev(), Command::Create(selection))
+                .unwrap()
+                .id,
+        );
+    }
     let role = Command::SaveRole {
         role: ROLE,
         name: "Ops".into(),
@@ -78,6 +96,14 @@ fn fixture() -> Fixture {
         .unwrap();
     db.execute("UPDATE bots SET name=?", [&names[3]]).unwrap();
     db.execute("UPDATE roles SET name=?", [&names[4]]).unwrap();
+    for (n, id) in more.iter().enumerate() {
+        let name = format!("{n:02} {}", "\u{1f980}".repeat(1020));
+        db.execute(
+            "UPDATE channels SET name=? WHERE id=?",
+            rusqlite::params![name, id],
+        )
+        .unwrap();
+    }
     drop(db);
     let engine = Engine {
         backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
@@ -234,5 +260,133 @@ fn a_bot_reads_channel_names_the_same_way() {
             spaces_core::shortened(&f.names[1], MAX_LABEL_CHARS)
         };
         assert!(names.contains(&want), "{names:?}");
+    }
+}
+
+/// Every channel once, each reply within the control frame: short pages
+/// with a cursor for a `long-names-v1` reader, full ones for any other.
+#[test]
+fn pages_of_long_names_fit_their_frame_and_cover_every_channel() {
+    let f = fixture_with(30);
+    for long in [true, false] {
+        let mut s = f.connect(long);
+        let mut after = None;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let reply = f.engine.respond(
+                &mut s,
+                frame(
+                    3,
+                    Some(f.group),
+                    "channel.list",
+                    List::Channels.request(after, 24),
+                ),
+            );
+            assert_eq!(reply.kind, "ok");
+            assert!(reply.encode().len() <= wire::CONTROL);
+            let page =
+                Page::<ChannelSummary>::decode(Fields::decode(&reply.body).unwrap(), after, 24)
+                    .unwrap();
+            if !long && page.next.is_some() {
+                assert_eq!(page.items.len(), 24);
+            }
+            seen.extend(page.items.iter().map(|c| c.id));
+            pages += 1;
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        // general, Design and the 30 rooms, each once.
+        let mut unique = seen.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!((seen.len(), unique.len()), (32, 32), "long {long}");
+        assert!(if long { pages > 2 } else { pages == 2 }, "{pages}");
+    }
+}
+
+impl Fixture {
+    /// Mina renames the Group on connection `s`; the reply frame.
+    fn rename(&self, s: &mut State, op: u8, name: &str) -> Frame {
+        let revision = self.ask(s, "group.info", pack(vec![])).uint(2).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let signed = Mutation {
+            op: [op; 16],
+            revision: Some(revision),
+            action: Action::Rename(name.into()),
+        }
+        .signed(&key(1), Some(self.group), Some(self.owner), now + 60_000);
+        self.engine.respond(
+            s,
+            frame(
+                4,
+                Some(self.group),
+                "command",
+                pack(vec![(1, Bytes(signed))]),
+            ),
+        )
+    }
+
+    fn group_name(&self, long: bool) -> String {
+        let mut s = self.connect(long);
+        self.ask(&mut s, "group.info", pack(vec![]))
+            .text(1)
+            .unwrap()
+    }
+}
+
+/// A `long-names-v1` writer saves a longer name; any other stays within the
+/// old limit and keeps a longer name it sends back shortened.
+#[test]
+fn only_a_long_names_writer_saves_a_longer_name() {
+    let f = fixture();
+    let longer = format!("Atlas {}", "z".repeat(500));
+    let mut old = f.connect(false);
+    let reply = f.rename(&mut old, 30, &"y".repeat(MAX_LABEL_CHARS + 1));
+    assert_eq!(reply.kind, "error");
+    assert_eq!(f.group_name(true), f.names[0]);
+    // Sending back what it was shown keeps the whole name.
+    let mut old = f.connect(false);
+    let shown = spaces_core::shortened(&f.names[0], MAX_LABEL_CHARS);
+    assert_eq!(f.rename(&mut old, 31, &shown).kind, "ok");
+    assert_eq!(f.group_name(true), f.names[0]);
+    let mut new = f.connect(true);
+    assert_eq!(f.rename(&mut new, 32, &longer).kind, "ok");
+    assert_eq!(f.group_name(true), longer);
+    assert_eq!(
+        f.group_name(false),
+        spaces_core::shortened(&longer, MAX_LABEL_CHARS)
+    );
+}
+
+/// `long-names-v1` is echoed to a client that declared it, and only then.
+#[test]
+fn the_server_echoes_long_names_only_to_a_client_that_declared_it() {
+    let f = fixture();
+    for long in [true, false] {
+        let mut names = vec![Text(wire::FEATURE_ROLES.into())];
+        if long {
+            names.push(Text(wire::FEATURE_LONG_NAMES.into()));
+        }
+        let hello = pack(vec![
+            (1, bytes(&[9; 32])),
+            (2, Array(vec![Uint(1)])),
+            (3, Array(names)),
+        ]);
+        let reply = f
+            .engine
+            .respond(&mut State::New, frame(1, None, "hello", hello));
+        let Some(Array(echoed)) = Fields::decode(&reply.body).unwrap().optional(2) else {
+            panic!("no echo");
+        };
+        let echoes = echoed
+            .iter()
+            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LONG_NAMES));
+        assert_eq!(echoes, long);
     }
 }

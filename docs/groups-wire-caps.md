@@ -440,14 +440,17 @@ cannot shorten a page for them. So, in order:
    Writers and server-side request checks keep the old limits. No behaviour change.
 2. The bridge declares `long-names-v1` in `hello` only for a host that opted in (a session-level flag, like
    `limits` in section 9.3). A host opts in once its own readers and inputs take long names.
-3. Server: to a connection without `long-names-v1`, a name over the old limit goes in a legacy form (the
-   first 119 characters and `…`, 63 for roles), so its pages keep the old byte bound and full length. Such a
-   connection writing back exactly the legacy form of the current name keeps the current name (no silent
-   rename from an old client's edit). To a `long-names-v1` connection, directory pages fill only as far as
-   their frame holds. The server echoes `long-names-v1` once this is in.
-4. Writers: the server accepts a longer name only on a connection that declared `long-names-v1`; clients
-   write one only where the server echoed it. `unbounded-v1` is not reused: today's `unbounded-v1` clients
-   still refuse long names.
+3. Server, old readers: to a connection without `long-names-v1`, a name over the old limit goes shortened
+   (`spaces_core::shortened`: the first characters and `…`, 120 in all, 64 for roles), so its pages keep the
+   old byte bound and full length. Such a connection writing back exactly the shortened form of the current
+   Group, channel or role name keeps the whole name (no silent rename from an old client's edit), and it keeps
+   the old writer limits.
+4. Server, new readers and writers: to a `long-names-v1` connection, directory pages fill only as far as their
+   frame holds, and its longer names are accepted on every write (commands, create, initialize, join). The
+   server echoes `long-names-v1` to it, so the echo always means both. A server never echoes it before it
+   accepts longer names: a newer client writing one to a server that refuses it would lose its socket.
+5. Clients: a client writes a longer name only on a connection whose server echoed `long-names-v1`.
+   `unbounded-v1` is not reused: today's `unbounded-v1` clients still refuse long names.
 
 ## 6. Messages over 16 KiB (Stage L, `long-body-v1`)
 

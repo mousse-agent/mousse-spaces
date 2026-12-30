@@ -425,6 +425,30 @@ impl Features {
             *name = spaces_core::shortened(name, spaces_core::MAX_LABEL_CHARS);
         }
     }
+
+    /// The store's name rules for this client's writes: whole names with
+    /// `long-names-v1`, otherwise within the old limits, keeping longer
+    /// names it sends back shortened.
+    pub(crate) fn name_rule(&self) -> spaces_store::NameRule {
+        if self.long_names {
+            spaces_store::NameRule::Whole
+        } else {
+            spaces_store::NameRule::Shortened
+        }
+    }
+
+    /// For a `long-names-v1` client, fill `page` only as far as a reply
+    /// limited to `frame` holds. Any other client reads only full pages, and
+    /// its shortened names keep them within the old bound.
+    pub(crate) fn fit<T>(&self, page: &mut wire::directory::Page<T>, frame: usize)
+    where
+        T: wire::directory::Item + Clone,
+    {
+        if self.long_names {
+            // Room for the reply's framing, as `role.list` keeps.
+            page.fit(frame - 1024);
+        }
+    }
 }
 
 pub(crate) enum State {
@@ -1075,6 +1099,10 @@ impl Engine {
                 if self.unbounded {
                     echoed.push(Text(wire::FEATURE_UNBOUNDED.into()));
                 }
+                // Longer names are sent to and taken from this client.
+                if features.long_names {
+                    echoed.push(Text(wire::FEATURE_LONG_NAMES.into()));
+                }
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
@@ -1092,6 +1120,10 @@ impl Engine {
                 let expires = c.expires;
                 let proof = Proof::verify(r, c, now)?;
                 ensure(proof.actor() != self.signing.public_key())?;
+                // Longer names only from a client that reads them.
+                if !features.long_names {
+                    proof.login().within_name_limits()?;
+                }
                 // An account list too large for this frame follows in
                 // `list.part` frames, before the login runs.
                 if proof.login().list_digest().is_some() {
@@ -1260,7 +1292,13 @@ impl Engine {
                             let signed = single(&r.body)?;
                             let creator = *creator.get().ok_or(wire::Invalid)?;
                             let created = match kind {
-                                "command" => store.create_signed(proof, creator, &signed, now)?,
+                                "command" => store.create_signed_as(
+                                    proof,
+                                    creator,
+                                    &signed,
+                                    now,
+                                    features.name_rule(),
+                                )?,
                                 // A lookup never creates; absence is an empty reply.
                                 "status" => match store.creation_status(proof, creator, &signed)? {
                                     Some(created) => created,
@@ -1324,6 +1362,7 @@ impl Engine {
                                 for item in &mut page.items {
                                     features.shown(&mut item.name);
                                 }
+                                features.fit(&mut page, wire::CONTROL);
                                 *channel_cursor = page.next.map(|id| (id, page.revision));
                                 page.encode()
                             }
@@ -1332,6 +1371,7 @@ impl Engine {
                                 for member in &mut page.items {
                                     features.shown(&mut member.name);
                                 }
+                                features.fit(&mut page, wire::FRAME);
                                 page.encode()
                             }
                             List::Bots => {
@@ -1349,6 +1389,7 @@ impl Engine {
                                 for bot in &mut page.items {
                                     features.shown(&mut bot.name);
                                 }
+                                features.fit(&mut page, wire::FRAME);
                                 page.encode()
                             }
                         }
@@ -1543,11 +1584,7 @@ impl Engine {
                     "command" | "status" => {
                         let signed = Upload::signed(upload, &r.body)?;
                         // A writer sent names shortened keeps longer ones it sends back.
-                        let names = if features.long_names {
-                            spaces_store::NameRule::Limited
-                        } else {
-                            spaces_store::NameRule::Shortened
-                        };
+                        let names = features.name_rule();
                         let (receipt, action) = if kind == "status" {
                             session.command_status_as(&signed, names)?
                         } else {
