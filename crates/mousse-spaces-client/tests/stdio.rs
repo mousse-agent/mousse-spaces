@@ -10289,3 +10289,55 @@ async fn a_long_text_round_trips_once_and_old_peers_see_the_lead_in() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A role name has no character limit for a host that opted in, as every
+/// other name: saved and listed whole. A host that did not opt in gets
+/// `invalid_name` past 64 characters and lists it shortened to 64.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_role_name_round_trips_only_for_hosts_that_opted_in() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
+    let long = format!("Reviewers {}", "\u{1f980}".repeat(300));
+    let save = |p: &mut Pipe, op: &str, name: &str| {
+        let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+        let at = json!({"groupId":handle});
+        let version = p.call("groups.roles.list", &at)["result"]["version"].clone();
+        let me = p.call("groups.info", &at)["result"]["myMemberId"].clone();
+        let input = json!({"groupId":handle,"opId":op,"expectedVersion":version,
+            "name":name,"memberIds":[me]});
+        (at, p.call("groups.roles.save", &input))
+    };
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let (_, refused) = save(&mut p, "role-0", &"r".repeat(65));
+    assert_eq!(refused["error"], "invalid_name", "{refused}");
+    p.0.stdin.take();
+    p.finish();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    p.call("groups.names", &json!({"long": true}));
+    let (at, saved) = save(&mut p, "role-1", &long);
+    assert_eq!(saved["result"]["roles"][0]["name"], long, "{saved}");
+    let listed = p.call("groups.roles.list", &at)["result"].clone();
+    assert_eq!(listed["roles"][0]["name"], long);
+    p.0.stdin.take();
+    p.finish();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let listed = p.call("groups.roles.list", &at)["result"].clone();
+    assert_eq!(
+        listed["roles"][0]["name"],
+        spaces_core::shortened(&long, 64)
+    );
+    p.0.stdin.take();
+    p.finish();
+
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
