@@ -141,6 +141,10 @@ impl crate::Service {
         let spaces_core::wire::Login::AccountOpen(r) = proof.login() else {
             return Err(Denied.into());
         };
+        // A list named by digest must be attached first (`Proof::attach_list`).
+        if r.list_digest.is_some() {
+            return Err(Denied.into());
+        }
         let group = proof.group().ok_or(Denied)?;
         self.with_remote(group, |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

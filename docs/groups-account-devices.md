@@ -880,6 +880,16 @@ Settled by §§1-7; listed here only to size the work.
   it, a registered device has no access at all (no session, so no reads,
   sends or tickets, and nothing is sealed to it); it gets in with
   `account.open` and a list that names it.
+- A list too large for a login frame (16 KiB) follows the login: the
+  `device.ticket` or `account.open` login carries `SHA-256(list envelope)`
+  in place of the list (signed with the rest of the login), the server
+  answers `{1: "list"}`, and the client sends `list.part {offset, bytes,
+  last}` frames in order, each within a control frame. The last part runs
+  the login with the whole list, once its digest matches; parts out of
+  order, a mismatched digest, or parts after the hello challenge's expiry
+  close the socket with nothing stored. There is no total size cap.
+  `account.refresh` takes its list inline only; a larger list renews through
+  `account.open`.
 - The server echoes `account-devices` only when its Net checks are in place.
   `spaces_store::AccountVerifier` has one method per `mousse-net-core`
   function of mousse-net#231 (`KeyPin::first_use`/`advance`,

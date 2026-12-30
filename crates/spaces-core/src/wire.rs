@@ -406,6 +406,15 @@ impl Login {
             Self::RevokeStatement(_) => "revoke.statement",
         }
     }
+    /// The digest a `device.ticket` or `account.open` signs for a list that
+    /// follows in `list.part` frames.
+    pub fn list_digest(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::DeviceTicket(r) => r.list_digest,
+            Self::AccountOpen(r) => r.list_digest,
+            _ => None,
+        }
+    }
     /// The account-device fields a login carries, signed by digest.
     fn account_payload(&self) -> Option<Vec<u8>> {
         match self {
@@ -628,6 +637,19 @@ impl Proof {
     }
     pub fn login(&self) -> &Login {
         &self.login
+    }
+    /// Put the list a verified login named by digest in place, once its
+    /// bytes match that digest; the login then reads as if sent inline.
+    pub fn attach_list(&mut self, list: Vec<u8>) -> Result<()> {
+        let (slot, digest) = match &mut self.login {
+            Login::DeviceTicket(r) => (&mut r.list, &mut r.list_digest),
+            Login::AccountOpen(r) => (&mut r.list, &mut r.list_digest),
+            _ => return Err(Invalid),
+        };
+        ensure(*digest == Some(account::list_digest(&list)))?;
+        *slot = list;
+        *digest = None;
+        Ok(())
     }
     pub fn group(&self) -> Option<Id> {
         self.group

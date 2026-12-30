@@ -878,8 +878,11 @@ async fn session(
         let kind = frame.kind.clone();
         let frame_group = frame.group;
         let revoking = kind == "auth" && spaces_core::wire::account::revokes_device(&frame.body);
-        let linking =
-            revoking || (kind == "auth" && spaces_core::wire::account::adds_device(&frame.body));
+        // The last `list.part` of a `device.ticket` runs the login that adds
+        // the device.
+        let linking = revoking
+            || kind == "list.part"
+            || (kind == "auth" && spaces_core::wire::account::adds_device(&frame.body));
         let reply_limit = Frame::reply_limit(&frame.kind);
         // Serialize response release with mutations. No successful revocation
         // can overtake an older authorized response queued for this socket.
@@ -1391,6 +1394,7 @@ fn served(kind: &str) -> bool {
         kind,
         "hello"
             | "auth"
+            | "list.part"
             | "command"
             | "command.part"
             | "status"
@@ -1522,7 +1526,7 @@ mod tests {
         ] {
             assert!(served(kind), "{kind}");
         }
-        assert!(served("auth") && served("device.list"));
+        assert!(served("auth") && served("device.list") && served("list.part"));
         assert!(!served("account.unknown") && !served(""));
     }
     use tokio::time::Instant;
