@@ -1012,6 +1012,15 @@ impl RemoteSession<'_> {
     ) -> Result<Vec<crate::SealDevice>> {
         self.0.private_devices(place, whose)
     }
+    pub fn private_keys_after(
+        &self,
+        id: Id,
+        after: u64,
+        take: usize,
+        authority: Option<&mut dyn crate::Authority>,
+    ) -> Result<(Vec<crate::PrivateKey>, Option<u64>)> {
+        self.0.private_keys_after(id, after, take, authority)
+    }
     pub fn bot_bind(&self, bot: Id, proof: &[u8]) -> Result<()> {
         self.0.bot_bind(bot, proof)
     }

@@ -1844,3 +1844,96 @@ fn in_a_local_group_a_stale_epoch_or_a_removed_member_or_device_is_refused_at_co
     assert!(sent.is_err(), "{sent:?}");
     assert_eq!(a.seqs(MINA, conv), vec![(1, 1), (2, 2)]);
 }
+
+fn rekey(a: &Atlas, conv: Id, epoch: u64) {
+    let sealed = a.sealed_now(conv, a.general, epoch as u8);
+    a.person(JO).private_rekey(conv, epoch, &sealed).unwrap();
+}
+
+fn epochs(keys: &[spaces_store::PrivateKey]) -> Vec<u64> {
+    keys.iter().map(|k| k.epoch).collect()
+}
+
+/// A reply from Jo under `epoch`.
+fn say(a: &Atlas, conv: Id, epoch: u64, id: u8) {
+    let reply = a.reply(JO, a.jo, conv, id);
+    a.person(JO)
+        .private_send(conv, epoch, &reply, Some(&mut Keeper))
+        .unwrap();
+}
+
+/// Every epoch `n` gets a key record for from `private.keys`, looking at
+/// `take` epochs a page.
+fn paged_keys(a: &Atlas, n: u8, conv: Id, take: usize) -> Vec<u64> {
+    let mut all = Vec::new();
+    let mut after = 0;
+    loop {
+        let (keys, next) = a
+            .person(n)
+            .private_keys_after(conv, after, take, Some(&mut Cleared))
+            .unwrap();
+        all.extend(epochs(&keys));
+        match next {
+            Some(next) => {
+                assert!(next > after);
+                after = next;
+            }
+            None => return all,
+        }
+    }
+}
+
+/// `private.keys` pages (#267) give exactly the key records `private.open`
+/// gives, each once, past the cursor by epoch: never a record of an epoch
+/// whose replies the reader can't read now. An epoch added between pages
+/// comes later, once; a reader removed is refused on every page.
+#[test]
+fn key_records_page_by_epoch_and_never_give_more_than_open() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [53; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    // A reply in each epoch: 2 with Kim, 3 without, 4 with her again.
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    rekey(&a, conv, 2);
+    say(&a, conv, 2, 62);
+    a.person(JO).private_remove(conv, a.kim).unwrap();
+    rekey(&a, conv, 3);
+    say(&a, conv, 3, 63);
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    rekey(&a, conv, 4);
+    say(&a, conv, 4, 64);
+
+    // Kim, removed and added again, reads from her return: epoch 4 only,
+    // as `private.open` gives her, and never epoch 2 from before.
+    let open = a.key_epochs(KIM, conv);
+    assert_eq!(open, [4]);
+    for take in [1, 2] {
+        assert_eq!(paged_keys(&a, KIM, conv, take), open);
+    }
+    // Jo reads every epoch, by either read.
+    assert_eq!(a.key_epochs(JO, conv), [1, 2, 3, 4]);
+    assert_eq!(paged_keys(&a, JO, conv, 1), [1, 2, 3, 4]);
+
+    // Two a page; an epoch added between pages comes later, once.
+    let page = |n: u8, after: u64, take: usize| {
+        a.person(n)
+            .private_keys_after(conv, after, take, Some(&mut Cleared))
+    };
+    let (keys, next) = page(JO, 0, 2).unwrap();
+    assert_eq!((epochs(&keys), next), (vec![1, 2], Some(2)));
+    a.person(JO).private_remove(conv, a.kim).unwrap();
+    rekey(&a, conv, 5);
+    say(&a, conv, 5, 65);
+    let (keys, next) = page(JO, 2, 2).unwrap();
+    assert_eq!((epochs(&keys), next), (vec![3, 4], Some(4)));
+    let (keys, next) = page(JO, 4, 2).unwrap();
+    assert_eq!((epochs(&keys), next), (vec![5], None));
+    assert_eq!(keys[0].record, vec![5; 8]);
+    assert_eq!(a.key_epochs(JO, conv), [1, 2, 3, 4, 5]);
+
+    // Kim, no longer a reader, gets nothing on any page.
+    for after in [0, 2] {
+        assert!(denied(page(KIM, after, 2)));
+    }
+}
