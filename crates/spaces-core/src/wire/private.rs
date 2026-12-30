@@ -643,7 +643,9 @@ impl Enrolled {
 /// reads (`docs/groups-wire-caps.md` 8.1).
 pub const ABILITIES_DOMAIN: &str = "mousse.spaces.private.abilities.v1";
 /// The device ability, and the `hello` feature, for sealed content past the
-/// old count caps (S1). Neither declared nor echoed until S1 is complete.
+/// old count caps (S1). A server echoes it to a client that declares it: it
+/// takes `private.abilities` and epoch abilities records there, and lists
+/// device abilities on `private.devices`.
 pub const SEALED_UNBOUNDED: &str = "sealed-unbounded-v1";
 /// The device ability for sealed bodies larger than one frame (S2).
 pub const SEALED_LONG: &str = "sealed-long-v1";

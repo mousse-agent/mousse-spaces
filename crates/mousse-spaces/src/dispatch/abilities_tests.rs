@@ -122,6 +122,28 @@ impl Fixture {
         state
     }
 
+    /// The names this server echoes to a `hello` declaring `names`.
+    fn echoed(&self, names: &[&str]) -> Vec<String> {
+        let declared = names.iter().map(|n| Text((*n).into())).collect();
+        let hello = pack(vec![
+            (1, bytes(&[9; 32])),
+            (2, Array(vec![Uint(1)])),
+            (3, Array(declared)),
+        ]);
+        let reply = self
+            .engine
+            .respond(&mut State::New, frame(1, None, "hello", hello));
+        let mut f = Fields::decode(&reply.body).unwrap();
+        f.array(2)
+            .unwrap()
+            .into_iter()
+            .filter_map(|n| match n {
+                Text(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn ask(&self, state: &mut State, kind: &str, body: Vec<u8>) -> Frame {
         self.engine
             .respond(state, frame(3, Some(self.group), kind, body))
@@ -237,4 +259,15 @@ fn an_undeclared_connection_gets_the_old_items_and_cannot_declare() {
     assert!(f.declare(&mut old, 1, 5, &[SEALED_UNBOUNDED], 2).is_some());
     let mut again = f.connect(&[SEALED_UNBOUNDED]);
     assert!(!f.listed(&mut again).reads(f.group, &[SEALED_UNBOUNDED]));
+}
+
+#[test]
+fn the_server_echoes_sealed_unbounded_only_to_a_client_that_declared_it() {
+    let f = fixture();
+    let unbounded = SEALED_UNBOUNDED.to_owned();
+    assert!(f.echoed(&[SEALED_UNBOUNDED]).contains(&unbounded));
+    assert!(!f.echoed(&[]).contains(&unbounded));
+    // `sealed-long-v1` is a device ability only: never echoed.
+    let long = SEALED_LONG.to_owned();
+    assert!(!f.echoed(&[SEALED_UNBOUNDED, SEALED_LONG]).contains(&long));
 }
