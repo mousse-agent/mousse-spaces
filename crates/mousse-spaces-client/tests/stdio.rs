@@ -3277,6 +3277,12 @@ async fn a_bots_reply_invokes_the_bots_it_names_for_a_desktop_that_asks() {
             "{bad}"
         );
     }
+    // A reply too large for one send frame is refused before it is sent,
+    // and nothing is kept: the same opId then goes out with a shorter list.
+    let fake: Vec<String> = (1..=200u8).map(|n| hex::encode([n; 16])).collect();
+    let big = json!({"groupId":handle,"botId":helper,"opId":"reply-1","channelId":channel,
+        "text":"x".repeat(spaces_core::wire::MESSAGE - 100),"replyTo":asked,"mentions":fake});
+    assert_eq!(p.call("groups.bots.reply", &big)["error"], "limit");
     let sent = p.call("groups.bots.reply", &reply("reply-1", json!([second])))["result"].clone();
     assert!(sent["messageId"].is_string(), "{sent}");
     // The kept digest covers the mentions: an exact retry answers its
@@ -3323,6 +3329,53 @@ async fn a_bots_reply_invokes_the_bots_it_names_for_a_desktop_that_asks() {
         "text":"Done","replyTo":sent["messageId"]});
     assert!(p.call("groups.bots.reply", &answer)["result"].is_object());
     close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// On a server without `unbounded-v1`, a reply whose mentions need the
+/// extension is `update_required` before anything is sent or kept, so the
+/// same opId then commits with a list that fits the annotation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_needing_the_extension_on_an_older_server_keeps_nothing() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve_legacy(store).await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+        "name":"Helper"});
+    let bot = p.call("groups.bots.register", &register)["result"]["botId"].clone();
+    assert!(bot.is_string(), "{bot}");
+    let feed = json!({"groupId":handle,"botId":bot});
+    assert_eq!(
+        p.call("groups.bots.mentions", &feed)["result"]["mentions"],
+        json!([])
+    );
+    answer_everyone(&mut p, &handle, &bot);
+    let channel = hex::encode(g.general);
+    let asked = mention(&mut p, &handle, &channel, &bot, "ask-1");
+    let reply = |mentions: Value| {
+        json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":channel,
+            "text":"On it","replyTo":asked,"mentions":mentions})
+    };
+    let fake: Vec<String> = (1..=40u8).map(|n| hex::encode([n; 16])).collect();
+    assert_eq!(
+        p.call("groups.bots.reply", &reply(json!(fake)))["error"],
+        "update_required"
+    );
+    let sent = p.call("groups.bots.reply", &reply(json!([])))["result"].clone();
+    assert!(sent["messageId"].is_string(), "{sent}");
+    close(p);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), 1);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
