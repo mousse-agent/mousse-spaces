@@ -1421,6 +1421,70 @@ fn a_capable_epoch_needs_every_sealed_device_and_rechecks_at_send() {
     assert!(readers_changed(send(11)));
 }
 
+/// A device that loses an ability its conversation's current epoch needs
+/// moves that epoch on at once; the device, sealed to the old epoch, gets
+/// `update_required` for its page until it declares the ability again. The
+/// next epoch's first record is stored once.
+#[test]
+fn a_downgrade_moves_the_epoch_and_asks_the_device_to_update() {
+    use spaces_store::EpochMark;
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [71; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    let (jo, mina) = (a.person(JO), a.person(MINA));
+    jo.private_enroll(&[2; 65], &[2; 8]).unwrap();
+    mina.private_enroll(&[3; 65], &[3; 8]).unwrap();
+    let both = vec![
+        "sealed-long-v1".to_string(),
+        "sealed-unbounded-v1".to_string(),
+    ];
+    let need = vec!["sealed-unbounded-v1".to_string()];
+    let declared = jo.private_declare(&[2; 65], a.jo, &[1; 8], 1, &both);
+    assert!(declared.is_ok());
+    let declared = mina.private_declare(&[3; 65], a.owner, &[1; 8], 1, &both);
+    assert!(declared.is_ok());
+    let capable = EpochKey {
+        abilities: Some(EpochMark {
+            signed: vec![7; 8],
+            required: need.clone(),
+        }),
+        ..a.sealed_now(conv, a.general, 4)
+    };
+    let jo_epoch = || jo.private_open(conv, 0, Some(&mut Cleared)).unwrap().epoch;
+    let open = |s: &spaces_store::Session<'_>| s.private_open(conv, 0, Some(&mut Cleared));
+    let epoch = jo_epoch();
+    jo.private_rekey(conv, epoch, &capable).unwrap();
+    let reply = a.reply(JO, a.jo, conv, 10);
+    let sent = jo.private_send(conv, epoch, &reply, Some(&mut Keeper));
+    assert!(sent.is_ok());
+    // Dropping an ability the epoch doesn't need changes nothing.
+    assert!(mina.private_withdraw(&need).unwrap());
+    assert_eq!(jo_epoch(), epoch);
+    assert!(open(&mina).is_ok());
+    // Dropping one it needs moves the epoch at once. Mina's device, sealed
+    // to the old one, must update to read its page; Jo still reads.
+    assert!(mina.private_withdraw(&[]).unwrap());
+    let next = jo_epoch();
+    assert_eq!(next, epoch + 1);
+    assert!(matches!(open(&mina), Err(StoreError::UpdateRequired)));
+    assert!(open(&jo).is_ok());
+    // The next epoch, sealed without abilities to every device: the first
+    // record wins, a second for it conflicts, and sends go through.
+    let legacy = a.sealed_now(conv, a.general, 5);
+    jo.private_rekey(conv, next, &legacy).unwrap();
+    let other = a.sealed_now(conv, a.general, 6);
+    let late = jo.private_rekey(conv, next, &other);
+    assert!(matches!(late, Err(StoreError::Policy(Conflict))));
+    let reply = a.reply(JO, a.jo, conv, 11);
+    let sent = jo.private_send(conv, next, &reply, Some(&mut Keeper));
+    assert!(sent.is_ok());
+    // A newer declaration lets Mina read the capable epoch's page again.
+    let declared = mina.private_declare(&[3; 65], a.owner, &[2; 8], 2, &need);
+    assert!(declared.is_ok());
+    assert!(open(&mina).is_ok());
+}
+
 /// Where a conversation stands is seen by its current readers only: the
 /// live `private` event tells no one else that it exists.
 #[test]
