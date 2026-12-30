@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use spaces_core::{
     Command::{self, *},
     Error::*,
-    PublicKey, Selection, MAX_CHANNELS,
+    PublicKey, Selection,
 };
 
 #[derive(Debug, PartialEq)]
@@ -684,14 +684,6 @@ pub(crate) fn disable_orphans(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn capacity(db: &Connection, query: &str, max: usize) -> Result<()> {
-    let count: i64 = db.query_row(query, [], |r| r.get(0))?;
-    if usize::try_from(count).map_err(|_| crate::Error::Invalid)? >= max {
-        return Err(Limit.into());
-    }
-    Ok(())
-}
-
 pub(super) fn new_key(db: &Connection, key: PublicKey) -> Result<()> {
     let used: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM devices WHERE pub=?1
@@ -727,7 +719,6 @@ fn save_channel(db: &Connection, actor: Id, current: Option<Id>, spec: Selection
         db.execute("DELETE FROM channel_bots WHERE channel_id=?", [channel])?;
         channel
     } else {
-        capacity(db, "SELECT count(*) FROM channels", MAX_CHANNELS)?;
         let channel = random_id()?;
         db.execute(
             "INSERT INTO channels(id,name,is_general,creator) VALUES(?,?,0,?)",

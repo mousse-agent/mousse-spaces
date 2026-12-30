@@ -179,7 +179,9 @@ A member can add another device. On the new device, call
 existing device. It returns a `DeviceRequest` that lasts ten minutes and
 opens no session. On an existing active device of the same member,
 `Client::devices(after, revoked)` lists one page of up to 64 of that member's
-active (or revoked) devices, and its open requests. Follow `next` until absent. Compare
+active (or revoked) devices, and up to 64 of its newest open requests. A
+member may have any number of open requests; older ones show as newer ones
+are approved or expire. Follow `next` until absent. Compare
 `DeviceRequest::comparison(group, member)` on both devices, then send
 `Action::ApproveDevice { request, applicant }`. The reply carries the new
 device ID. The new key can then `open`. Nobody else can approve, including
@@ -372,7 +374,7 @@ and a retry of a message that already committed still gets its receipt.
 caller's preference, never the Group revision, and replies `{1:muted}`.
 `channel.info` keys 6 and 7 report both. Mutes and other commands share one
 operation ID space per device; pruned mute receipts leave a permanent
-tombstone, and a device may make at most 16,384 mutes.
+tombstone. A device may make any number of mutes.
 
 ### Sending messages
 
@@ -428,13 +430,13 @@ one per socket and allow for each open database and its `-wal` and `-shm`
 files. If the system runs out of descriptors, new sockets wait and connected
 devices stay. A socket has no limit on how many requests it sends; it has one
 outstanding request at a time, a 60-second idle timeout and a 5-second write timeout.
-It caps creation at 64 catalog entries. A Group has no limit on people, bots,
+A server takes any number of Groups. A Group has no limit on people, bots,
 devices, messages or live invites. A Group can be written in for as long as
 the disk has room, with or without a host policy: the policy is reported,
-never enforced. Up to 4,096 applications may wait for a decision at once. Denial or cancellation frees
-an open slot and blocks that key on the same invite. Open applications and
-retained closures together have a hard limit of 8,192 rows per Group. At that limit
-withdraw an invite or wait for expiry before accepting more applications.
+never enforced. Any number of applications may wait for a decision, and
+moderators page through them. Denial or cancellation blocks that key on the
+same invite. Applications and denials go with their invite when it expires
+(at most a day after issue), is withdrawn or is used up by an approval.
 
 Approval, withdrawal and loss of issuer authority retire the invite and
 all its applications together. Issuing an invite or submitting, listing,
@@ -609,8 +611,8 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
 - `show` and `info` return the current revision. After `stale_revision`, reload
   and review the selection before submitting a fresh operation. Channel edits
   replace the complete name, member list and bot list atomically. Include
-  yourself. Use `-` for no bots. A Group takes any number of members and bots,
-  and up to 256 channels including `general`.
+  yourself. Use `-` for no bots. A Group takes any number of members, bots
+  and channels.
 - Only an included creator or included owner/admin may change a private
   channel. A forced removal can leave it without a manager. The owner can
   promote an existing participant through `Command::SetAdmin` in the store API.
