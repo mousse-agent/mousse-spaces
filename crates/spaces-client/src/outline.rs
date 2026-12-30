@@ -205,6 +205,7 @@ mod tests {
                 meta: Some(spaces_core::wire::Meta::for_message(&signed, vec![], bot).unwrap()),
                 extension: None,
                 files: None,
+                body: None,
                 message,
                 seq: 1,
                 committed: 6,

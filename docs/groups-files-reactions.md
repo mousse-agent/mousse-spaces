@@ -44,9 +44,10 @@ this version; the desktop keeps both hidden there.
 
 Old servers refuse a `hello` with more than 16 names. `files-v1` and `reactions-v1` stay separate names and follow
 #152's rule: toward a server that has not echoed `hello-names-v1`, the client sends today's 10 names plus new ones
-in this fixed order up to 16: `unbounded-v1`, `device-request-pages`, watch-changes, `long-body-v1`, `files-v1`,
-`reactions-v1`, `sealed-unbounded-v1`, `sealed-long-v1`. Once a server echoes `hello-names-v1`, the client reconnects
-once with all names. A server release that adds `files-v1` or `reactions-v1` also lifts the 16-name check and
+in this fixed order up to 16: `unbounded-v1`, `device-request-pages`, watch-changes, `files-v1`, `reactions-v1`,
+`account-devices`. `parts-v1` (Stage L long bodies, which ride files' uploads; it replaces the earlier `long-body-v1`),
+`long-names-v1`, `sealed-unbounded-v1` and `sealed-long-v1` follow and ride only the second hello: once a server
+echoes `hello-names-v1`, the client reconnects once with all names. A server release that adds `files-v1` or `reactions-v1` also lifts the 16-name check and
 echoes `hello-names-v1`.
 
 ## Bridge operation names

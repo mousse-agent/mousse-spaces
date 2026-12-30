@@ -19,6 +19,8 @@ pub enum Event {
         meta: Option<Box<Meta>>,
         /// Mentions beyond the annotation's (Stage W).
         extension: Option<Box<Extension>>,
+        /// A long message's body record (`parts-v1`): `message` is its lead-in.
+        body: Option<Box<spaces_core::wire::body::Body>>,
     },
     /// The roster, channels, permissions or Group settings changed. Re-read
     /// what you show.
@@ -83,6 +85,8 @@ pub enum LiveEvent {
         meta: Option<Box<Meta>>,
         /// Mentions beyond the annotation's (Stage W).
         extension: Option<Box<Extension>>,
+        /// A long message's body record (`parts-v1`): `message` is its lead-in.
+        body: Option<Box<spaces_core::wire::body::Body>>,
     },
     Changed {
         revision: u64,
@@ -421,6 +425,7 @@ impl Subscription {
                     message,
                     meta,
                     extension,
+                    body,
                 } => {
                     return Ok(Event::Message {
                         channel,
@@ -429,6 +434,7 @@ impl Subscription {
                         message,
                         meta,
                         extension,
+                        body,
                     });
                 }
                 LiveEvent::Changed { revision, .. } => return Ok(Event::Changed { revision }),
@@ -522,7 +528,7 @@ impl Subscription {
     fn event_live(&mut self, kind: &str, mut f: Fields) -> Result<LiveEvent> {
         match kind {
             "message" => {
-                let (channel, seq, committed, message, meta, extension) = decode_message(f)?;
+                let (channel, seq, committed, message, meta, extension, body) = decode_message(f)?;
                 let cursor = self
                     .cursors
                     .iter_mut()
@@ -540,6 +546,7 @@ impl Subscription {
                     message,
                     meta: meta.map(Box::new),
                     extension: extension.map(Box::new),
+                    body,
                 })
             }
             "private" => {
@@ -584,9 +591,17 @@ impl Subscription {
     }
 }
 
-/// A live message: channel, sequence, commit time, message, annotation and
-/// mentions extension.
-type Decoded = (Id, u64, u64, Message, Option<Meta>, Option<Extension>);
+/// A live message: channel, sequence, commit time, message, annotation,
+/// mentions extension and long body record.
+type Decoded = (
+    Id,
+    u64,
+    u64,
+    Message,
+    Option<Meta>,
+    Option<Extension>,
+    Option<Box<spaces_core::wire::body::Body>>,
+);
 
 fn decode_message(mut f: Fields) -> Result<Decoded> {
     let channel: Id = f.fixed(2)?;
@@ -594,9 +609,12 @@ fn decode_message(mut f: Fields) -> Result<Decoded> {
     let committed = count(&mut f, 4)?;
     let raw_meta = crate::optional_bytes(&mut f, 6)?;
     let extension = crate::optional_bytes(&mut f, 7)?;
-    let (message, meta, extension) = crate::verified_extended(&f.bytes(5)?, raw_meta, extension)?;
+    let record = crate::optional_bytes(&mut f, 8)?;
+    let signed = f.bytes(5)?;
+    let body = crate::body::verified_body(&signed, record)?;
+    let (message, meta, extension) = crate::verified_extended(&signed, raw_meta, extension)?;
     f.finish()?;
-    Ok((channel, seq, committed, message, meta, extension))
+    Ok((channel, seq, committed, message, meta, extension, body))
 }
 
 #[cfg(test)]
@@ -650,12 +668,12 @@ mod tests {
         };
 
         // Absent annotation is accepted.
-        let (_, seq, _, decoded, got_meta, _) = decode_message(encode(None)).unwrap();
+        let (_, seq, _, decoded, got_meta, _, _) = decode_message(encode(None)).unwrap();
         assert_eq!((seq, decoded.text.as_str()), (1, "Build, check this"));
         assert!(got_meta.is_none());
 
         // Valid signed annotation is accepted and verified.
-        let (_, _, _, _, got_meta, _) =
+        let (_, _, _, _, got_meta, _, _) =
             decode_message(encode(Some(Bytes(annotation.clone())))).unwrap();
         assert_eq!(got_meta, Some(meta));
 
@@ -762,7 +780,7 @@ mod tests {
         for count in [33, 320] {
             let (m, signed) = wide_message(&key, 1);
             let meta = wide_annotation(&key, &signed, ids(count));
-            let (_, _, _, message, got, _) = event(&signed, meta).unwrap();
+            let (_, _, _, message, got, _, _) = event(&signed, meta).unwrap();
             assert_eq!((message.id, message.text), (m.id, m.text));
             assert_eq!(got.unwrap().mentions, ids(count));
         }
