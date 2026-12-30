@@ -9321,3 +9321,143 @@ async fn an_old_server_gets_no_send_over_32_mentions() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// Standard padded base64, for file bytes over the pipe.
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+fn unb64(s: &str) -> Vec<u8> {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    for q in s.as_bytes().chunks(4) {
+        let pad = q.iter().filter(|c| **c == b'=').count();
+        let n = q.iter().fold(0u32, |n, c| {
+            (n << 6) | A.iter().position(|a| a == c).unwrap_or(0) as u32
+        });
+        out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8][..3 - pad]);
+    }
+    out
+}
+
+/// Over the pipe, as the desktop reads: a file whose stored bytes changed
+/// under the server, same length, is refused with `invalid_request` on the
+/// read that would complete it, that reply carries no bytes, and the same
+/// session then serves an intact file and an open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_file_is_refused_on_its_last_read_and_the_session_goes_on() {
+    use sha2::{Digest, Sha256};
+    use spaces_core::wire::files::CHUNK;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let general = hex::encode(g.general);
+    let send = |p: &mut Pipe, token: &str, name: &str, bytes: &[u8]| -> Value {
+        let begun = p.call(
+            "groups.files.begin",
+            &json!({"groupId": handle, "channelId": general, "name": name,
+                "type": "application/octet-stream", "size": bytes.len().to_string(),
+                "sha256": hex::encode(Sha256::digest(bytes))}),
+        )["result"]
+            .clone();
+        let id = begun["uploadId"].clone();
+        let mut at = 0;
+        while at < bytes.len() {
+            let end = (at + CHUNK).min(bytes.len());
+            let part = p.call(
+                "groups.files.part",
+                &json!({"uploadId": id, "offset": at.to_string(), "data": b64(&bytes[at..end])}),
+            );
+            assert_eq!(part["result"]["offset"], json!(end.to_string()), "{part}");
+            at = end;
+        }
+        p.call(
+            "groups.send",
+            &json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+                "text": "", "mentions": [], "files": [id]}),
+        )["result"]
+            .clone()
+    };
+    let damaged: Vec<u8> = (0..CHUNK + 100).map(|i| (i % 233) as u8).collect();
+    let intact = b"an intact file".to_vec();
+    let a = send(&mut p, "d-1", "a.bin", &damaged);
+    let b = send(&mut p, "d-2", "b.bin", &intact);
+    // The page that carries both signed records.
+    let read_page = json!({"groupId": handle, "channelId": general});
+    assert!(p.call("groups.open", &read_page)["result"]["messages"].is_array());
+
+    // One byte of the stored last chunk flipped, its length unchanged, while
+    // the server runs.
+    let file = data
+        .path()
+        .join("spaces")
+        .join(hex::encode(g.group))
+        .join("space.sqlite");
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let mut tail: Vec<u8> = db
+        .query_row(
+            "SELECT bytes FROM file_chunks WHERE start=?",
+            [CHUNK as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tail.len(), 100);
+    tail[0] ^= 1;
+    db.execute(
+        "UPDATE file_chunks SET bytes=? WHERE start=?",
+        rusqlite::params![tail, CHUNK as i64],
+    )
+    .unwrap();
+    drop(db);
+
+    let read = |message: &Value, offset: usize| {
+        json!({"groupId": handle, "channelId": general, "messageId": message["messageId"],
+            "index": 0, "offset": offset.to_string()})
+    };
+    let first = p.call("groups.files.read", &read(&a, 0));
+    assert_eq!(first["result"]["more"], json!(true), "{first}");
+    let got = unb64(first["result"]["data"].as_str().unwrap());
+    assert_eq!(got.len(), CHUNK);
+    // The read that would complete it: refused, and nothing but the error.
+    let last = p.call("groups.files.read", &read(&a, CHUNK));
+    assert_eq!(last["error"], json!("invalid_request"), "{last}");
+    assert!(last.get("result").is_none());
+    // What came back is short of the file and matches no complete hash.
+    assert!(got.len() < damaged.len());
+    assert_ne!(
+        hex::encode(Sha256::digest(&got)),
+        first["result"]["sha256"].as_str().unwrap()
+    );
+    // The same session goes on: the intact file reads whole, and an open.
+    let whole = p.call("groups.files.read", &read(&b, 0));
+    assert_eq!(whole["result"]["more"], json!(false), "{whole}");
+    assert_eq!(unb64(whole["result"]["data"].as_str().unwrap()), intact);
+    assert!(p.call("groups.open", &read_page)["result"]["messages"].is_array());
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

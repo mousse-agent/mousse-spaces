@@ -15,15 +15,19 @@ use crate::{Connection, Result};
 
 /// One floor step in `user_version`. Bases stay below it.
 const STEP: i64 = 16;
-/// Stage floors, ordinal (`docs/groups-wire-caps.md`, section 7.4): W 1, L 2,
-/// S1 3, S2 4. A later format, files for one, takes the next value free when
-/// it lands, raises it with [`raise`] in its first write's transaction, and
-/// moves [`READS`] up to it in the same change.
+/// Format floors, ordinal (`docs/groups-wire-caps.md`, section 7.4): a build
+/// that reads floor N reads every format at or below N. Each format takes the
+/// next value when it ships, never reserved ahead: W took 1 and files 2. It
+/// raises it with [`raise`] in its first write's transaction, and moves
+/// [`READS`] up to it in the same change.
 ///
 /// Readers of Stage W: message identities and records beyond the v1 annotation.
 pub(crate) const FLOOR_W: i64 = 1;
+/// Readers of files in channel messages (`files-v1`), the format that shipped
+/// after W: raised with the first stored file record.
+pub(crate) const FLOOR_FILES: i64 = 2;
 /// The highest floor this build reads.
-pub(crate) const READS: i64 = FLOOR_W;
+pub(crate) const READS: i64 = FLOOR_FILES;
 
 /// The file's base (with the rights mark) and floor.
 pub(crate) fn read(db: &Connection) -> Result<(i64, i64)> {
@@ -107,10 +111,12 @@ mod tests {
 
     #[test]
     fn this_build_reads_floors_up_to_its_own() {
-        for v in [1, 2, 3, 4, 5, 17, 18, 19, 20, 21] {
+        // Floors 0 (legacy), 1 (W) and 2 (files), each on bases 1..=5.
+        for v in [1, 2, 3, 4, 5, 17, 18, 19, 20, 21, 33, 34, 35, 36, 37] {
             assert!(readable(v), "{v}");
         }
-        for v in [0, 6, 15, 16, 22, 33, 34, -1] {
+        // Bad bases, and floor 3 and up: formats that ship after files.
+        for v in [0, 6, 15, 16, 22, 32, 38, 49, 50, -1] {
             assert!(!readable(v), "{v}");
         }
         assert!(raise(&db(3), READS + 1).is_err());
