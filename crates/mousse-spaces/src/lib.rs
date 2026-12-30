@@ -783,62 +783,7 @@ async fn session(
             Message::Binary(raw) => Frame::decode_with(&raw, spaces_core::wire::SEND).ok(),
             _ => None,
         };
-        let Some(frame) = frame.filter(|f| {
-            matches!(
-                f.kind.as_str(),
-                "hello"
-                    | "auth"
-                    | "command"
-                    | "command.part"
-                    | "status"
-                    | "send"
-                    | "history"
-                    | "group.info"
-                    | "group.roster"
-                    | "channel.list"
-                    | "channel.info"
-                    | "role.list"
-                    | "right.read"
-                    | "group.genesis"
-                    | "channel.roster"
-                    | "channel.unread"
-                    | "pending.list"
-                    | "device.list"
-                    | "pending.status"
-                    | "pending.cancel"
-                    | "pair.hello"
-                    | "pair.begin"
-                    | "pair.finish"
-                    | "subscribe"
-                    | "pending.find"
-                    | "reauth"
-                    | "bot.pending"
-                    | "mentions"
-                    | "send.status"
-                    | "read.advance"
-                    | "private.list"
-                    | "private.start"
-                    | "private.send"
-                    | "private.open"
-                    | "private.find"
-                    | "private.add"
-                    | "private.remove"
-                    | "private.rekey"
-                    | "private.devices"
-                    | "private.enroll"
-                    | "bot.bind"
-                    | "bot.keys"
-                    | "owner.load"
-                    | "owner.append"
-                    | "owner.current"
-                    | "owner.lookup"
-                    | "approval.publish"
-                    | "approval.lookup"
-                    | "requests.check"
-                    | "log.since"
-                    | "log.head"
-            )
-        }) else {
+        let Some(frame) = frame.filter(|f| served(&f.kind)) else {
             let _ = timeout(
                 DEADLINE,
                 socket.close(Some(CloseFrame {
@@ -1440,6 +1385,68 @@ async fn live_with_keepalive<S>(
 }
 
 /// The Group of an established session, when `frame` is for it.
+/// The frame kinds a socket takes; any other closes it.
+fn served(kind: &str) -> bool {
+    matches!(
+        kind,
+        "hello"
+            | "auth"
+            | "command"
+            | "command.part"
+            | "status"
+            | "send"
+            | "history"
+            | "group.info"
+            | "group.roster"
+            | "channel.list"
+            | "channel.info"
+            | "role.list"
+            | "right.read"
+            | "group.genesis"
+            | "channel.roster"
+            | "channel.unread"
+            | "pending.list"
+            | "device.list"
+            | "account.register"
+            | "account.ticket"
+            | "account.refresh"
+            | "account.remove"
+            | "pending.status"
+            | "pending.cancel"
+            | "pair.hello"
+            | "pair.begin"
+            | "pair.finish"
+            | "subscribe"
+            | "pending.find"
+            | "reauth"
+            | "bot.pending"
+            | "mentions"
+            | "send.status"
+            | "read.advance"
+            | "private.list"
+            | "private.start"
+            | "private.send"
+            | "private.open"
+            | "private.find"
+            | "private.add"
+            | "private.remove"
+            | "private.rekey"
+            | "private.devices"
+            | "private.enroll"
+            | "bot.bind"
+            | "bot.keys"
+            | "owner.load"
+            | "owner.append"
+            | "owner.current"
+            | "owner.lookup"
+            | "approval.publish"
+            | "approval.lookup"
+            | "requests.check"
+            | "log.since"
+            | "log.head"
+    )
+}
+
 fn established(state: &State, frame: &Frame) -> Option<spaces_core::Id> {
     state.group().filter(|g| frame.group == Some(*g))
 }
@@ -1502,6 +1509,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// The account-device frames reach the server over a real socket; a
+    /// socket that sends a kind the server does not serve still closes.
+    #[test]
+    fn the_socket_serves_the_account_frames() {
+        for kind in [
+            "account.register",
+            "account.ticket",
+            "account.refresh",
+            "account.remove",
+        ] {
+            assert!(served(kind), "{kind}");
+        }
+        assert!(served("auth") && served("device.list"));
+        assert!(!served("account.unknown") && !served(""));
+    }
     use tokio::time::Instant;
 
     #[test]
