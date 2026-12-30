@@ -749,20 +749,30 @@ pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) ->
 
 /// What an answer authorization is decided on.
 pub(super) trait Standing {
-    /// The author of `mention` in `channel`, looked for back to its floor.
-    async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<Id>>;
+    /// The member of `mention` in `channel`, looked for back to its floor,
+    /// and whether a bot wrote it.
+    async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<(Id, bool)>>;
+    /// The root's author of a bot's `mention` of `bot`, as this profile's
+    /// verified feed showed it.
+    async fn ask_root(&mut self, bot: Id, mention: Id) -> Result<Option<Id>>;
     /// The bot's sealed rights at the server's current rights version, and
     /// the live membership.
     async fn standing(&mut self, bot: Id) -> Result<(u64, personal::Admission, Snapshot)>;
 }
 
 impl Standing for Live<'_> {
-    async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<Id>> {
+    async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<(Id, bool)>> {
         let mut client = connect(&self.profile.groups, &self.scope).await?;
         super::history::find_back(&mut client, channel, |r| {
-            (r.message.id == mention).then_some(r.message.member)
+            (r.message.id == mention).then_some((
+                r.message.member,
+                r.meta.as_ref().is_some_and(|m| m.bot.is_some()),
+            ))
         })
         .await
+    }
+    async fn ask_root(&mut self, bot: Id, mention: Id) -> Result<Option<Id>> {
+        super::bots::ask_root(&self.profile.db, &self.scope, &bot, &mention)
     }
     async fn standing(&mut self, bot: Id) -> Result<(u64, personal::Admission, Snapshot)> {
         // `rights` reads this bot as the owner's own and active (`mine`).
@@ -772,34 +782,50 @@ impl Standing for Live<'_> {
     }
 }
 
-/// The asker of `mention` and the rights its answer is authorized on. The
-/// bot is checked first, so nothing is searched for a bot that is not
-/// this owner's; the rights and membership that decide are read again
-/// after the search, so a revocation or a departure during a long search
-/// is what counts.
+/// The asker of `mention`, everyone who must be allowed, and the rights its
+/// answer is authorized on. For a mention in another bot's reply the asker
+/// is the root's author, and the calling bot's owner (the mention's member)
+/// must be allowed too. The bot is checked first, so nothing is searched for
+/// a bot that is not this owner's; the rights and membership that decide are
+/// read again after the search, so a revocation or a departure during a long
+/// search is what counts.
 async fn asker_standing<S: Standing>(
     s: &mut S,
     bot: Id,
     channel: Id,
     mention: Id,
-) -> Result<(Id, u64, personal::Admission)> {
+) -> Result<(Id, Vec<Id>, u64, personal::Admission)> {
     s.standing(bot).await?;
-    let asker = s
+    let (member, by_bot) = s
         .author(channel, mention)
         .await?
         .ok_or(personal::NOT_AVAILABLE)?;
+    let (asker, askers) = if by_bot {
+        let root = s
+            .ask_root(bot, mention)
+            .await?
+            .ok_or(personal::NOT_AVAILABLE)?;
+        (root, vec![root, member])
+    } else {
+        (member, vec![member])
+    };
     let (version, body, now) = s.standing(bot).await?;
     // Never a paused (inactive) bot: `standing` read it as active.
-    if !super::personal_rights::may_answer(&body, &now, &hex::encode(asker), false) {
-        return Err(personal::ACCESS_DENIED);
+    for who in &askers {
+        if !super::personal_rights::may_answer(&body, &now, &hex::encode(who), false) {
+            return Err(personal::ACCESS_DENIED);
+        }
     }
-    Ok((asker, version, body))
+    Ok((asker, askers, version, body))
 }
 
 /// The owner's answer authorization for one reply of their personal bot
 /// (`spaces_core::wire::answer`): the mention's author must be allowed by
-/// the sealed record at the server's current rights version. Signed by the
-/// owner's device, valid for five minutes.
+/// the sealed record at the server's current rights version. For a mention
+/// in another bot's reply, the root's author (as this profile's verified
+/// feed showed it) and the calling bot's owner both must be, and the
+/// authorization names the root's author. Signed by the owner's device,
+/// valid for five minutes.
 pub(super) async fn authorize(
     profile: &mut Profile,
     group: &str,
@@ -809,7 +835,7 @@ pub(super) async fn authorize(
 ) -> Result<Vec<u8>> {
     use spaces_core::wire::SpaceSigner;
     let mut live = Live::open(profile, group).await?;
-    let (asker, version, body) = asker_standing(&mut live, bot, channel, mention).await?;
+    let (asker, askers, version, body) = asker_standing(&mut live, bot, channel, mention).await?;
     // After an ownership transfer, a grant of the earlier term holds nothing
     // until the bot's owner agrees to the new owner's term: it is never
     // silently reused. A grant to everyone needs no such agreement, and the
@@ -819,7 +845,7 @@ pub(super) async fn authorize(
         .iter()
         .any(|g| g.ability == "answer" && g.to.iter().any(|t| t == "everyone"));
     if !open
-        && asker != live.me
+        && askers.iter().any(|who| *who != live.me)
         && super::agree::term(&live.profile.groups, group).await? != 0
         && super::agree::term_waits(&mut *live.profile, group, &hex::encode(bot), "answer").await?
     {
@@ -1104,11 +1130,14 @@ mod standing_tests {
     }
 
     impl Standing for Fake {
-        async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<Id>> {
+        async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<(Id, bool)>> {
             super::super::history::find_back(&mut self.channel, channel, |r| {
-                (r.message.id == mention).then_some(r.message.member)
+                (r.message.id == mention).then_some((r.message.member, false))
             })
             .await
+        }
+        async fn ask_root(&mut self, _: Id, _: Id) -> Result<Option<Id>> {
+            Ok(None)
         }
         async fn standing(&mut self, _: Id) -> Result<(u64, personal::Admission, Snapshot)> {
             self.reads += 1;
@@ -1158,7 +1187,7 @@ mod standing_tests {
             .build()
             .unwrap()
             .block_on(asker_standing(&mut f, BOT, [3; 16], id(500)));
-        found.map(|(asker, version, _)| (asker, version))
+        found.map(|(asker, _, version, _)| (asker, version))
     }
 
     #[test]

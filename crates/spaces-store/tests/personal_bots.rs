@@ -815,3 +815,65 @@ fn a_revoked_owner_device_authorizes_no_more_answers() {
         .unwrap();
     assert_eq!(head(), before + 1);
 }
+
+#[test]
+fn a_personal_bot_asked_by_another_bot_is_authorized_for_the_roots_author() {
+    let f = fixture();
+    let mine = f.admitted(20, 10);
+    let general = f.general();
+    f.version(3, f.jo, 12, mine, 1).unwrap();
+    // Mina's Group bot Shared, which the admin may ask.
+    let shared = f
+        .run(
+            1,
+            f.owner,
+            13,
+            Action::RegisterBot {
+                name: "Shared".into(),
+                key: key(21).public_key(),
+                owner: f.owner,
+            },
+        )
+        .unwrap();
+    f.right(1, 14, shared, vec![f.admin]).unwrap();
+    // The admin asks Shared; Shared, under Mina, asks Jo's personal bot.
+    f.mention(2, f.admin, general, 30, shared);
+    let raw = Message {
+        group: f.group,
+        channel: general,
+        id: [31; 16],
+        member: f.owner,
+        author: key(21).public_key(),
+        created: 1,
+        text: "Asking".into(),
+    }
+    .signed(&key(21))
+    .unwrap();
+    let meta = Meta::for_message(&raw, vec![mine], Some(shared))
+        .unwrap()
+        .signed_with(&key(21))
+        .unwrap();
+    f.store
+        .session(f.group, &key(21))
+        .unwrap()
+        .send_authorized(&raw, Some(&meta), Some([30; 16]), None, 1)
+        .unwrap();
+    let denied = |r: spaces_store::Result<spaces_store::Ack>| matches!(r, Err(Policy(Denied)));
+    let signed = |a: &AnswerAuthorization| a.signed_with(&key(3)).unwrap();
+    // Jo's authorization must name the root's author, the admin: not Mina,
+    // whose bot wrote the mention.
+    let calling_owner = grant(&f, mine, general, 31, 1);
+    assert!(denied(f.answer(
+        20,
+        mine,
+        general,
+        40,
+        31,
+        Some(&signed(&calling_owner)),
+        1
+    )));
+    let mut root_author = grant(&f, mine, general, 31, 1);
+    root_author.asker = f.admin;
+    f.answer(20, mine, general, 40, 31, Some(&signed(&root_author)), 1)
+        .unwrap();
+}

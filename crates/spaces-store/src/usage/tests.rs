@@ -250,6 +250,18 @@ fn every_change_keeps_the_total_equal_to_the_full_count() {
         Ok(())
     });
     check("replied");
+    a.with(|db| {
+        // A reply that invokes another bot under the mentioning message.
+        crate::bots::asks_table(db)?;
+        db.execute(
+            "INSERT INTO bot_asks VALUES(?,?,?,?,?)",
+            params![1_000_000, [9u8; 16], [8u8; 16], ack.id, build],
+        )?;
+        // As the write that adds the table does: count again, with triggers.
+        total(db)?;
+        Ok(())
+    });
+    check("invoked");
     // A reaction, with the tables that come with the first one. Its message
     // is purged below, and the reaction with it.
     mina.react(a.general, [1; 16], Some("👍"), old).unwrap();

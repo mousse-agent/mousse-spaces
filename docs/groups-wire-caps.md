@@ -199,6 +199,21 @@ Existing, reused:
 - **Per-connection degrade precedents**:
   - live annotations are left out unless declared (`mousse-spaces/src/dispatch/live.rs:371`, `:436-447`);
   - `mentions` row field 7 is sent only when `roles_ok` (`mousse-spaces/src/bot.rs:91`);
+  - a bot's `mentions` request gets mentions in other bots' replies only with request field 3 = 1, which a
+    client sends only after the `bot-asks-v1` echo; each such row carries its root as row field 9 (a map:
+    1 = the root's signed message, 2 = its signed annotation). Those rows live only in the store's
+    `bot_asks` table, never in `mentions`, and share its cursor sequence. Without field 3 they are not
+    read, so an old bot never sees one and pages past them (this is not an item an old reader could
+    decode, so rule 5 below does not apply). An older server build reads only `mentions`, so after a
+    rollback it neither delivers such a row nor accepts a reply to one. **Row field 9 is claimed by `bot-asks-v1`**;
+  - the bot `mentions` row as served now: 1-6 as before, 7 `allowed` (`roles-v1`), 8 the mentions extension
+    (`unbounded-v1`), 9 the root (`bot-asks-v1`, only on a bot's mention when asked), 10 the files record
+    (`files-v1`; never for a bot's mention, whose message has no files the bot may read). History rows: 5 the
+    extension, 6 reserved for the long body (`long-body-v1`, not served yet), 7 the files record. A page is cut
+    so its rows fit one reply frame, always keeping its first row; the size counts the message, annotation,
+    extension, root message, root annotation and files record of each row (`wire::row_fits`). A bot's reply
+    that would start a bot is refused with `limit` at commit when its row, with the root, could not fit a
+    page alone, so no row ever blocks a bot's feed;
   - `max_read` is stripped without `read-sync` (`dispatch.rs:1192`);
   - a retention floor without `retention-floor` gets `update_required` (`dispatch.rs:1583`);
   - large rosters page, or get `update_required` (`dispatch.rs:1221`).
@@ -438,7 +453,7 @@ What the server sends a connection without `unbounded-v1`:
 | Item | To an old reader |
 |---|---|
 | Message with more than 32 mentions | the row as today, with its v1 annotation (bot ID and 32 mentions); the extension record is not sent |
-| Bot `mentions` page with a row whose v1 annotation does not name that bot (named only in the extension) | `update_required` (field 6 is required and the row is `finish`ed, `spaces-client/src/bot.rs:217-223`; skipping would lose the request silently) |
+| Bot `mentions` page with a row whose v1 annotation does not name that bot (named only in the extension) | `update_required` (field 6 is required and the row is `finish`ed, `spaces-client/src/bot.rs:217-223`; skipping would lose the request silently). The same for a bot's mention, but only on a request that asked for bots' mentions (field 3); one that did not never reads those rows and pages past them |
 | History page whose rows would exceed `FRAME` | cannot occur: rows to old readers stay ≤ 16.5 KiB + 1 KiB, and 12 fit |
 | Owner stream with more than 4,096 entries | `update_required` on the first page (the old total check would fail anyway) |
 | Requests chain over the old step or receiver counts | `update_required` |

@@ -3237,6 +3237,150 @@ async fn removing_a_bot_forgets_its_start_and_replies_also_through_status() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bots_reply_invokes_the_bots_it_names_for_a_desktop_that_asks() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids, mut p, handle, helper, _) = bot_group(dir).await;
+    assert!(mousse_spaces_client::CAPABILITIES.contains(&"groups.bots.asks"));
+    let channel = hex::encode(ids[0]);
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-2","expectedRevision":info["revision"],
+        "name":"Second"});
+    let second = p.call("groups.bots.register", &register)["result"]["botId"].clone();
+    let feed = json!({"groupId":handle,"botId":second});
+    assert_eq!(
+        p.call("groups.bots.mentions", &feed)["result"]["mentions"],
+        json!([])
+    );
+    answer_everyone(&mut p, &handle, &helper);
+    answer_everyone(&mut p, &handle, &second);
+    let asked = mention(&mut p, &handle, &channel, &helper, "ask-1");
+
+    // Mentions are unique bot IDs, never the bot itself.
+    let reply = |op: &str, mentions: Value| {
+        json!({"groupId":handle,"botId":helper,"opId":op,"channelId":channel,
+            "text":"Second, over to you","replyTo":asked,"mentions":mentions})
+    };
+    // Uppercase with letters in it, whatever digits the random IDs have.
+    let upper = hex::encode([0xabu8; 16]).to_uppercase();
+    for bad in [
+        json!([helper]),
+        json!([second, second]),
+        json!([upper]),
+        json!(["00"]),
+    ] {
+        assert_eq!(
+            p.call("groups.bots.reply", &reply("bad", bad.clone()))["error"],
+            "invalid_request",
+            "{bad}"
+        );
+    }
+    // A reply too large for one send frame is refused before it is sent,
+    // and nothing is kept: the same opId then goes out with a shorter list.
+    let fake: Vec<String> = (1..=200u8).map(|n| hex::encode([n; 16])).collect();
+    let big = json!({"groupId":handle,"botId":helper,"opId":"reply-1","channelId":channel,
+        "text":"x".repeat(spaces_core::wire::MESSAGE - 100),"replyTo":asked,"mentions":fake});
+    assert_eq!(p.call("groups.bots.reply", &big)["error"], "limit");
+    let sent = p.call("groups.bots.reply", &reply("reply-1", json!([second])))["result"].clone();
+    assert!(sent["messageId"].is_string(), "{sent}");
+    // The kept digest covers the mentions: an exact retry answers its
+    // receipt, other mentions (or none) are another reply.
+    assert_eq!(
+        p.call("groups.bots.reply", &reply("reply-1", json!([second])))["result"],
+        sent
+    );
+    for other in [json!([]), json!([hex::encode([9u8; 16])])] {
+        assert_eq!(
+            p.call("groups.bots.reply", &reply("reply-1", other))["error"],
+            "id_conflict"
+        );
+    }
+
+    // Without `bots`, the feed is as before; with it, the row names the
+    // calling bot and the root's author, and memberId stays the reply's.
+    assert_eq!(
+        p.call("groups.bots.mentions", &feed)["result"]["mentions"],
+        json!([])
+    );
+    let mut asks = feed.clone();
+    asks["bots"] = json!(true);
+    let rows = p.call("groups.bots.mentions", &asks)["result"]["mentions"].clone();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["messageId"], sent["messageId"]);
+    assert_eq!(rows[0]["botId"], helper);
+    assert_eq!(rows[0]["askerId"], info["myMemberId"]);
+    assert_eq!(rows[0]["memberId"], info["myMemberId"]);
+    assert_eq!(rows[0]["allowed"], true);
+    // A person's mention has neither field.
+    let mut helper_feed = json!({"groupId":handle,"botId":helper,"bots":true});
+    helper_feed["after"] = json!("0");
+    let own = p.call("groups.bots.mentions", &helper_feed)["result"]["mentions"].clone();
+    assert!(own
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r.get("botId").is_none() && r.get("askerId").is_none()));
+
+    // Second answers the bot's mention.
+    let answer = json!({"groupId":handle,"botId":second,"opId":"reply-2","channelId":channel,
+        "text":"Done","replyTo":sent["messageId"]});
+    assert!(p.call("groups.bots.reply", &answer)["result"].is_object());
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// On a server without `unbounded-v1`, a reply whose mentions need the
+/// extension is `update_required` before anything is sent or kept, so the
+/// same opId then commits with a list that fits the annotation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_needing_the_extension_on_an_older_server_keeps_nothing() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve_legacy(store).await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+        "name":"Helper"});
+    let bot = p.call("groups.bots.register", &register)["result"]["botId"].clone();
+    assert!(bot.is_string(), "{bot}");
+    let feed = json!({"groupId":handle,"botId":bot});
+    assert_eq!(
+        p.call("groups.bots.mentions", &feed)["result"]["mentions"],
+        json!([])
+    );
+    answer_everyone(&mut p, &handle, &bot);
+    let channel = hex::encode(g.general);
+    let asked = mention(&mut p, &handle, &channel, &bot, "ask-1");
+    let reply = |mentions: Value| {
+        json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":channel,
+            "text":"On it","replyTo":asked,"mentions":mentions})
+    };
+    let fake: Vec<String> = (1..=40u8).map(|n| hex::encode([n; 16])).collect();
+    assert_eq!(
+        p.call("groups.bots.reply", &reply(json!(fake)))["error"],
+        "update_required"
+    );
+    let sent = p.call("groups.bots.reply", &reply(json!([])))["result"].clone();
+    assert!(sent["messageId"].is_string(), "{sent}");
+    close(p);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), 1);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -8097,6 +8241,206 @@ fn ask(p: &mut Pipe, op: &str, input: &Value) -> Value {
             return frame;
         }
     }
+}
+
+/// `person` asks `relay` in `channel`, and `relay` answers naming `notes`.
+/// Returns the ID of the relay's reply: the mention `notes` answers.
+async fn relay_to(
+    person: &mut spaces_client::Client<'_>,
+    relay: &mut spaces_client::BotClient<'_>,
+    channel: [u8; 16],
+    relay_id: [u8; 16],
+    notes: [u8; 16],
+) -> String {
+    let asked = person
+        .prepare_mentioning(channel, "Relay, ask Notes", vec![relay_id])
+        .unwrap();
+    person
+        .transmit(&asked)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let reply = relay.prepare_reply(channel, "Notes?", vec![notes]).unwrap();
+    relay
+        .transmit_reply(&reply, Some(asked.id()))
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    hex::encode(reply.id())
+}
+
+/// Kim's Group bot Relay names Mina's personal bot Notes when Lee asks it.
+/// Mina's client authorizes Notes's answer only if Notes's sealed grant, as
+/// it is when she answers, holds both Lee (the root's author) and Kim (the
+/// calling bot's owner); the feed's `allowed` says the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_personal_bot_asked_by_another_bot_needs_both_people_in_its_grant() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let (store, g, kim, lee, _role) = agreement_group(root.path());
+    let relay = {
+        let s = store.session(g.group, &key(4)).unwrap();
+        let rev = s.view().unwrap().revision;
+        let relay = s
+            .apply(
+                [20; 16],
+                rev,
+                Command::RegisterBot {
+                    name: "Relay".into(),
+                    key: key(20).public_key(),
+                },
+            )
+            .unwrap()
+            .id;
+        let mina = store.session(g.group, &key(3)).unwrap();
+        let rev = mina.view().unwrap().revision;
+        let right = spaces_core::rights::AnswerRight {
+            everyone: true,
+            ..Default::default()
+        };
+        mina.apply([21; 16], rev, Command::SetAnswerRight { bot: relay, right })
+            .unwrap();
+        relay
+    };
+    let (e, stop, task) = serve(store).await;
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(dir.path(), 0o700);
+    provision(dir.path(), &e, 11, &[(g.group, 3)]);
+    let mut m = Pipe::start(dir.path());
+    m.hello();
+    let mh = m.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let at = json!({"groupId":mh});
+    ask(&mut m, "groups.private.channels", &at);
+    let me = ask(&mut m, "groups.info", &at)["result"]["myMemberId"].clone();
+    let general = hex::encode(g.general);
+    let roster = ask(&mut m, "groups.personal.list", &at)["result"].clone();
+    let add = json!({"groupId":mh,"channelId":general,"mousseBotId":"notes",
+        "opId":"add-notes","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
+    let added = ask(&mut m, "groups.personal.add", &add);
+    let notes = added["result"]["botId"].clone();
+    assert!(notes.is_string(), "{added}");
+    let notes_id: [u8; 16] = hex::decode(notes.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let rights = json!({"groupId":mh,"botId":notes});
+    // Mina saves who may ask Notes, by name, in her own term.
+    let grant = |m: &mut Pipe, op: &str, people: &[[u8; 16]]| {
+        let read = ask(m, "groups.rights.read", &rights)["result"].clone();
+        let mut people = people.to_vec();
+        people.sort();
+        let to: Vec<Value> = people
+            .iter()
+            .map(|p| json!({"kind":"person","memberId":hex::encode(p)}))
+            .collect();
+        let saved = ask(
+            m,
+            "groups.rights.save",
+            &json!({"groupId":mh,"opId":op,"expectedVersion":read["version"],"botId":notes,
+                "rolesVersion":read["rolesVersion"],
+                "abilities":[{"abilityId":"answer","version":1,"to":to}]}),
+        );
+        assert!(saved["result"].is_object(), "{saved}");
+    };
+    let feed = json!({"groupId":mh,"botId":notes,"bots":true});
+    // The first read only records Notes's start.
+    let first = ask(&mut m, "groups.bots.mentions", &feed);
+    assert_eq!(first["result"]["mentions"], json!([]), "{first}");
+    let row = |m: &mut Pipe, id: &str| -> Value {
+        let page = ask(m, "groups.bots.mentions", &feed);
+        let rows = page["result"]["mentions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{page}"))
+            .clone();
+        rows.into_iter()
+            .find(|r| r["messageId"] == id)
+            .unwrap_or_else(|| panic!("no row for {id} in {page}"))
+    };
+    let answer = |m: &mut Pipe, op: &str, to: &str| {
+        ask(
+            m,
+            "groups.bots.reply",
+            &json!({"groupId":mh,"botId":notes,"opId":op,"channelId":general,
+                "text":"Answer","replyTo":to}),
+        )
+    };
+    let lee_key = key(5);
+    let relay_key = key(20);
+    let mut lee_client = e.open(&lee_key, g.group).await.unwrap();
+    let mut relay_client = e.open_bot(&relay_key, g.group).await.unwrap();
+
+    // Both Lee and Kim may ask Notes: answered.
+    grant(&mut m, "both", &[kim, lee]);
+    let to = relay_to(
+        &mut lee_client,
+        &mut relay_client,
+        g.general,
+        relay,
+        notes_id,
+    )
+    .await;
+    let seen = row(&mut m, to.as_str());
+    assert_eq!(seen["botId"], json!(hex::encode(relay)), "{seen}");
+    assert_eq!(seen["askerId"], json!(hex::encode(lee)), "{seen}");
+    assert_eq!(seen["memberId"], json!(hex::encode(kim)), "{seen}");
+    assert_eq!(seen["allowed"], true, "{seen}");
+    let answered = answer(&mut m, "answer-1", to.as_str());
+    assert!(answered["result"]["sequence"].is_string(), "{answered}");
+
+    // Only Kim, the calling bot's owner: Lee, the root's author, may not.
+    grant(&mut m, "kim-only", &[kim]);
+    let to = relay_to(
+        &mut lee_client,
+        &mut relay_client,
+        g.general,
+        relay,
+        notes_id,
+    )
+    .await;
+    assert_eq!(row(&mut m, to.as_str())["allowed"], false);
+    let refused = answer(&mut m, "answer-2", to.as_str());
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+
+    // Only Lee: Kim, whose bot wrote the mention, may not.
+    grant(&mut m, "lee-only", &[lee]);
+    let to = relay_to(
+        &mut lee_client,
+        &mut relay_client,
+        g.general,
+        relay,
+        notes_id,
+    )
+    .await;
+    assert_eq!(row(&mut m, to.as_str())["allowed"], false);
+    let refused = answer(&mut m, "answer-3", to.as_str());
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+
+    // Allowed when read, then Lee's right is taken away before the answer.
+    grant(&mut m, "both-again", &[kim, lee]);
+    let to = relay_to(
+        &mut lee_client,
+        &mut relay_client,
+        g.general,
+        relay,
+        notes_id,
+    )
+    .await;
+    assert_eq!(row(&mut m, to.as_str())["allowed"], true);
+    grant(&mut m, "revoke-lee", &[kim]);
+    let refused = answer(&mut m, "answer-4", to.as_str());
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+
+    drop(lee_client);
+    drop(relay_client);
+    close(m);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 /// groups.rights.agree and groups.receipts.list against a real server in

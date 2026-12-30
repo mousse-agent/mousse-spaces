@@ -71,6 +71,9 @@ pub(crate) struct Transport {
     /// The server echoed `long-names-v1`: it sends and takes names past the
     /// old limits on this connection.
     pub(crate) server_long_names: bool,
+    /// The server serves bots' mentions of other bots on request
+    /// (`bot-asks-v1`).
+    pub(crate) server_bot_asks: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -563,6 +566,7 @@ impl Transport {
             server_files: false,
             server_account: false,
             named: false,
+            server_bot_asks: false,
             features_asked: false,
         })
     }
@@ -607,6 +611,7 @@ impl Transport {
             server_files: false,
             server_account: false,
             named: false,
+            server_bot_asks: false,
             features_asked: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
@@ -670,6 +675,7 @@ impl Transport {
         if account_login(&login) && !t.server_account {
             return Err(Error::Unsupported);
         }
+        t.server_bot_asks = has_feature(spaces_core::wire::FEATURE_BOT_ASKS);
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;

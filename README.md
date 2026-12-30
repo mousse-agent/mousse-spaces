@@ -945,6 +945,7 @@ in stored UTF-8 bytes. Inactive rows count until physically removed.
 | Mentions or bot annotation of a message | 32 + signed annotation length |
 | Mention | 40 |
 | Bot reply receipt | 80 |
+| Bot's mention of another bot (its cursor, root and calling bot) | 72 |
 
 Fixed fields use 16-byte IDs, 65-byte public keys, 32-byte digests, 8-byte
 integers and single-byte flags or roles. Reserve the creator slot even

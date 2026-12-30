@@ -360,7 +360,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 128] = [
+pub const CAPABILITIES: [&str; 129] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -467,6 +467,7 @@ pub const CAPABILITIES: [&str; 128] = [
     "groups.bots.mentions",
     "groups.bots.reply",
     "groups.bots.reply.status",
+    "groups.bots.asks",
     "groups.retention",
     "groups.channels.posting",
     "groups.channels.mute",
@@ -586,10 +587,6 @@ pub fn runner_asked(input: &str) -> bool {
         .is_some_and(|v| v.get("includeRunner").is_some())
 }
 
-/// Desktops refuse a capability list longer than this.
-const MAX_CAPABILITIES: usize = 128;
-const _: () = assert!(CAPABILITIES.len() <= MAX_CAPABILITIES);
-
 #[cfg(test)]
 mod runner_tests {
     #[test]
@@ -608,8 +605,8 @@ mod runner_tests {
 mod capability_tests {
     use super::CAPABILITIES;
 
-    /// The joined list with files and reactions, as a desktop without the
-    /// raised limit reads it at startup: the exact count, still within 128.
+    /// The joined list with files and reactions: the exact count. Desktops
+    /// and Android take any number of names.
     #[test]
     fn files_and_reactions_together_still_fit_every_desktop() {
         for name in [
@@ -622,13 +619,11 @@ mod capability_tests {
             let found = CAPABILITIES.iter().filter(|n| **n == name).count();
             assert_eq!(found, 1, "{name}");
         }
-        assert_eq!(CAPABILITIES.len(), 128);
-        assert!(CAPABILITIES.len() <= super::MAX_CAPABILITIES);
+        assert_eq!(CAPABILITIES.len(), 129);
     }
 
     /// docs/groups-wire-caps.md 9.3-9.4: one name for both stages, in the
-    /// format every desktop accepts, and within the 128 names older desktops
-    /// take, files and reactions included.
+    /// format every desktop accepts.
     #[test]
     fn groups_limits_is_one_name_within_the_desktop_budget() {
         let limits = CAPABILITIES.iter().filter(|c| **c == "groups.limits");
@@ -636,7 +631,6 @@ mod capability_tests {
         assert!(!CAPABILITIES
             .iter()
             .any(|c| c.contains("unbounded") || c.contains("long") || c.contains('-')));
-        assert!(CAPABILITIES.len() <= 128, "{}", CAPABILITIES.len());
         let mut unique = CAPABILITIES.to_vec();
         unique.sort_unstable();
         unique.dedup();

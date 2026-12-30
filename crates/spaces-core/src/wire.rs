@@ -126,6 +126,11 @@ pub const FEATURE_FILES: &str = "files-v1";
 /// clients that declare that one still refuse such names. A server sends
 /// such a name only to a connection that declared this.
 pub const FEATURE_LONG_NAMES: &str = "long-names-v1";
+/// Echoed in `challenge` field 2 by servers that record a bot's mentions of
+/// other bots under a person's message (never declared by clients). Only
+/// then may a bot's `mentions` request carry field 3 = 1, which asks for
+/// those rows too, each with its root as row field 9.
+pub const FEATURE_BOT_ASKS: &str = "bot-asks-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -209,6 +214,18 @@ fn checked(raw: &[u8], k: PublicKey) -> Result<Vec<u8>> {
 /// reference or in parts instead (`docs/groups-wire-caps.md` 7). Events and
 /// every session without a wider bound keep it.
 pub const SEND: usize = MESSAGE + 2048;
+
+/// The bytes a page of rows (history, bot `mentions`) may take in one reply
+/// frame: [`FRAME`] less room for the reply's own envelope.
+pub const ROWS: usize = FRAME - 8 * 1024;
+/// The encoding bytes counted for each row besides the records it carries.
+pub const ROW_OVERHEAD: usize = 64;
+
+/// Whether one row carrying `bytes` of records fits a reply page on its
+/// own: what a server's page cut and a bot reply's admission both use.
+pub fn row_fits(bytes: usize) -> bool {
+    bytes.saturating_add(ROW_OVERHEAD) <= ROWS
+}
 
 /// The `send` bound of a session: [`SEND`], or [`FRAME`] once the session
 /// negotiated files (`files-v1`), whose `send` carries the files record.

@@ -1140,6 +1140,8 @@ impl Engine {
                 if features.long_names {
                     echoed.push(Text(wire::FEATURE_LONG_NAMES.into()));
                 }
+                // Always: only a bot that opts in per request gets bots' mentions.
+                echoed.push(Text(wire::FEATURE_BOT_ASKS.into()));
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),

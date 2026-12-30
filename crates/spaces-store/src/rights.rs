@@ -435,6 +435,30 @@ fn reads_channel(db: &Connection, member: Id, channel: Id) -> Result<bool> {
         )?)
 }
 
+/// A mention in `caller`'s reply can still be answered in `channel`: the
+/// calling bot is active in it, and the root's author (`asker`) and the
+/// calling bot's owner (`member`) are active members who read it.
+fn chain_reads(db: &Connection, channel: Id, caller: Id, asker: Id, member: Id) -> Result<bool> {
+    Ok(crate::bots::reads(db, caller, channel)?
+        && reads_channel(db, asker, channel)?
+        && reads_channel(db, member, channel)?)
+}
+
+/// The feed's `allowed` for a mention in `caller`'s reply: [`chain_reads`],
+/// and both people may ask `bot` now.
+pub(crate) fn may_ask_from(
+    db: &Connection,
+    bot: Id,
+    channel: Id,
+    caller: Id,
+    asker: Id,
+    member: Id,
+) -> Result<bool> {
+    Ok(chain_reads(db, channel, caller, asker, member)?
+        && may_ask(db, bot, asker)?
+        && may_ask(db, bot, member)?)
+}
+
 /// D2/D3: a personal bot's answer counts only on its owner's own
 /// authorization for this asker and mention, checked here in the committing
 /// transaction: signed by an active device of the bot's owner, at the bot's
@@ -487,6 +511,14 @@ fn check_personal(
 /// whose genesis names a keeper that right must also be confirmed at the
 /// server's verified head (`answers`): a right found only on this disk, as
 /// after a restore, is cannot_check, and so is a reply with no `answers`.
+///
+/// A mention in another bot's reply descends from a person's message, its
+/// root, still served in `channel`. Then both the root's author and the
+/// calling bot's owner (the mention's member) must be allowed, both must
+/// read `channel`, and the calling bot must still be active in it. A
+/// personal bot's authorization names the root's author as its asker.
+///
+/// Returns the root the reply's own mentions invoke under.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_reply(
     db: &Connection,
@@ -497,11 +529,13 @@ pub(crate) fn check_reply(
     answers: Option<&mut dyn Answers>,
     authorization: Option<&[u8]>,
     now: u64,
-) -> Result<()> {
+) -> Result<Id> {
     let Some(message) = reply_to else {
         return Err(Denied.into());
     };
-    let author: Option<Id> = if crate::bots::has_table(db, "mentions")? {
+    // A person's mention is in `mentions`; one in another bot's reply only
+    // in `bot_asks`.
+    let person: Option<Id> = if crate::bots::has_table(db, "mentions")? {
         db.query_row(
             "SELECT m.member FROM mentions x JOIN messages m ON m.id=x.message
              WHERE x.bot=? AND x.message=? AND m.channel=?",
@@ -512,25 +546,54 @@ pub(crate) fn check_reply(
     } else {
         None
     };
-    if personal(db, bot)? {
-        let Some(asker) = author else {
-            return Err(Denied.into());
-        };
-        return check_personal(db, group, bot, channel, message, asker, authorization, now);
-    }
-    let member = match author {
-        Some(member) if may_ask(db, bot, member)? => member,
-        _ => return Err(Denied.into()),
+    let (root, askers) = match person {
+        Some(member) => (message, vec![member]),
+        None => {
+            let Some((member, root, caller)) = crate::bots::ask_of(db, message, bot, channel)?
+            else {
+                return Err(Denied.into());
+            };
+            let floor = crate::retention::floor(db, channel, now)?;
+            let Some((asker, ..)) = crate::bots::live_root(db, root, channel, floor)? else {
+                return Err(Denied.into());
+            };
+            if !chain_reads(db, channel, caller, asker, member)? {
+                return Err(Denied.into());
+            }
+            (root, vec![asker, member])
+        }
     };
+    if personal(db, bot)? {
+        check_personal(
+            db,
+            group,
+            bot,
+            channel,
+            message,
+            askers[0],
+            authorization,
+            now,
+        )?;
+        return Ok(root);
+    }
+    for asker in &askers {
+        if !may_ask(db, bot, *asker)? {
+            return Err(Denied.into());
+        }
+    }
     if !keeper_named(db)? {
         // No confirmed source for this Group's rights: the store decides.
-        return Ok(());
+        return Ok(root);
     }
-    match answers.map(|a| a.may_ask(bot, member)) {
-        Some(Ok(())) => Ok(()),
-        Some(Err(crate::Refused::Denied)) => Err(Denied.into()),
-        Some(Err(crate::Refused::Unconfirmed)) | None => Err(crate::Error::Unconfirmed),
+    let answers = answers.ok_or(crate::Error::Unconfirmed)?;
+    for asker in askers {
+        match answers.may_ask(bot, asker) {
+            Ok(()) => {}
+            Err(crate::Refused::Denied) => return Err(Denied.into()),
+            Err(crate::Refused::Unconfirmed) => return Err(crate::Error::Unconfirmed),
+        }
     }
+    Ok(root)
 }
 
 impl crate::Session<'_> {

@@ -1617,8 +1617,10 @@ impl Session<'_> {
             // after a retry of an already committed message has been answered.
             // Bots never post in an admins-only channel.
             crate::channel_prefs::check_post(db, &actor, m.channel)?;
+            // A bot's reply invokes the bots it names under this root.
+            let mut root = None;
             if let Principal::Bot(me) = actor {
-                crate::rights::check_reply(
+                root = Some(crate::rights::check_reply(
                     db,
                     self.group,
                     me,
@@ -1627,13 +1629,25 @@ impl Session<'_> {
                     answers,
                     authorization,
                     now,
-                )?;
+                )?);
             }
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;
             }
             if let Some(x) = &extension {
                 crate::bots::check_mentions(db, m.channel, &x.mentions)?;
+            }
+            // A bot that this reply starts must be able to read it: its feed
+            // row, with the root, fits one reply page.
+            if let (Principal::Bot(me), Some(root)) = (&actor, root) {
+                let targets = annotation
+                    .iter()
+                    .flat_map(|a| &a.mentions)
+                    .chain(extension.iter().flat_map(|x| &x.mentions));
+                let bytes = signed.len()
+                    + meta.map_or(0, <[u8]>::len)
+                    + extra.extension.map_or(0, <[u8]>::len);
+                crate::bots::check_row(db, root, *me, targets, bytes)?;
             }
             // A backward clock adjustment cannot invalidate an authorized retry.
             if m.created > now.saturating_add(120_000) {
@@ -1660,10 +1674,10 @@ impl Session<'_> {
                 ],
             )?;
             if let (Some(a), Some(raw)) = (&annotation, meta) {
-                crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?)?;
+                crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?, root)?;
             }
             if let (Some(x), Some(raw)) = (&extension, extra.extension) {
-                crate::bots::record_extension(db, x, raw, &actor)?;
+                crate::bots::record_extension(db, x, raw, &actor, root)?;
             }
             crate::identity::record(db, m.id, &digest, &records)?;
             if let Some(files) = &files {

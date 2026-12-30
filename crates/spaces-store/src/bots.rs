@@ -28,8 +28,22 @@ pub struct Mention {
     /// bot reads them with [`BotSession::file_read`].
     pub files: Option<Vec<u8>>,
     /// Whether its author may ask this bot now. A reply to it is refused
-    /// otherwise; with no right saved, always true.
+    /// otherwise; with no right saved, always true. For a bot's mention: its
+    /// root's author and the calling bot's owner both may.
     pub allowed: bool,
+    /// Set for a mention in another bot's reply ([`BotSession::mentions_with`]).
+    pub ask: Option<Ask>,
+}
+
+/// Where a bot's mention of this bot comes from.
+pub struct Ask {
+    /// The bot whose reply mentions this one.
+    pub caller: Id,
+    /// The person's message the chain started from, still served: its
+    /// author, signed bytes and annotation.
+    pub asker: Id,
+    pub root: Vec<u8>,
+    pub root_meta: Vec<u8>,
 }
 
 /// A reply this bot committed, and whether retention has since removed it.
@@ -292,6 +306,13 @@ impl BotSession<'_> {
     /// Mentions of this bot by people after `after`, oldest first, only in
     /// channels the bot can read now.
     pub fn mentions(&self, after: u64, limit: u64) -> Result<Vec<Mention>> {
+        self.mentions_with(after, limit, false)
+    }
+
+    /// [`Self::mentions`], and with `bots` also mentions in other bots'
+    /// replies ([`Ask`]) whose root is still served. Without `bots` those
+    /// rows are left out, so a reader from before them pages past them.
+    pub fn mentions_with(&self, after: u64, limit: u64, bots: bool) -> Result<Vec<Mention>> {
         if !(1..=12).contains(&limit) {
             return Err(Limit.into());
         }
@@ -311,24 +332,71 @@ impl BotSession<'_> {
                 .into_iter()
                 .map(|c| Ok((c.id, crate::retention::floor(db, c.id, now)?)))
                 .collect::<Result<Vec<(Id, u64)>>>()?;
+            // People's mentions are in `mentions`; other bots' are only in
+            // `bot_asks`, read only when asked. Both share one cursor sequence.
+            // Each select carries the message's mentions extension and its
+            // file record (`files-v1`), the latter for a bot-asks row only as
+            // a bot's history does: for a message that mentions it.
+            let extension = extension_column(db)?.replace("messages.id", "m.id");
+            let record = crate::message_files::record_column(db, "m")?;
+            let asked = crate::message_files::record_column_for(db, "m", &actor)?;
+            let asks = if bots && has_table(db, "bot_asks")? {
+                format!(
+                    " UNION ALL
+                 SELECT k.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{extension},
+                 {asked},k.root,k.caller
+                 FROM bot_asks k JOIN messages m ON m.id=k.message
+                 JOIN message_meta a ON a.message=m.id WHERE k.bot=?1 AND k.seq>?2"
+                )
+            } else {
+                String::new()
+            };
             let mut q = db.prepare(&format!(
-                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{},{} FROM mentions x
-                 JOIN messages m ON m.id=x.message JOIN message_meta a ON a.message=m.id WHERE x.bot=? AND x.seq>? ORDER BY x.seq",
-                extension_column(db)?.replace("messages.id", "m.id"),
-                crate::message_files::record_column(db, "m")?
+                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{extension},
+                 {record},NULL,NULL
+                 FROM mentions x JOIN messages m ON m.id=x.message
+                 JOIN message_meta a ON a.message=m.id WHERE x.bot=?1 AND x.seq>?2{asks}
+                 ORDER BY 1",
             ))?;
             let mut rows = q.query(params![bot, after])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 let channel: Id = r.get(1)?;
                 let seq = counter(r.get(2)?)?;
-                if !visible.iter().any(|(id, floor)| *id == channel && seq > *floor) {
+                let Some(&(_, floor)) = visible
+                    .iter()
+                    .find(|(id, floor)| *id == channel && seq > *floor)
+                else {
                     continue;
-                }
+                };
                 let signed: Vec<u8> = r.get(4)?;
                 let meta: Vec<u8> = r.get(5)?;
                 let extension: Option<Vec<u8>> = r.get(7)?;
                 let in_annotation = extension.is_none() || annotation_names(&signed, &meta, bot)?;
+                let member: Id = r.get(6)?;
+                let origin = match (r.get::<_, Option<Id>>(9)?, r.get::<_, Option<Id>>(10)?) {
+                    (Some(root), Some(caller)) => Some((root, caller)),
+                    _ => None,
+                };
+                let (allowed, ask) = match origin {
+                    None => (crate::rights::may_ask(db, bot, member)?, None),
+                    Some((root, caller)) => {
+                        // A root no longer served is never delivered.
+                        let Some((asker, root, root_meta)) = live_root(db, root, channel, floor)?
+                        else {
+                            continue;
+                        };
+                        let allowed =
+                            crate::rights::may_ask_from(db, bot, channel, caller, asker, member)?;
+                        let ask = Ask {
+                            caller,
+                            asker,
+                            root,
+                            root_meta,
+                        };
+                        (allowed, Some(ask))
+                    }
+                };
                 out.push(Mention {
                     cursor: counter(r.get(0)?)?,
                     channel,
@@ -339,7 +407,8 @@ impl BotSession<'_> {
                     extension,
                     in_annotation,
                     files: r.get(8)?,
-                    allowed: crate::rights::may_ask(db, bot, r.get(6)?)?,
+                    allowed,
+                    ask,
                 });
                 if out.len() as u64 == limit {
                     break;
@@ -445,14 +514,7 @@ pub(crate) fn wrote(
 /// Every mention must name an active bot with access to the channel.
 pub(crate) fn check_mentions(db: &Connection, channel: Id, mentions: &[Id]) -> Result<()> {
     for bot in mentions {
-        let allowed: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM active_bots WHERE id=?1 AND (
-                (SELECT is_general FROM channels WHERE id=?2)
-                OR EXISTS(SELECT 1 FROM channel_bots WHERE channel_id=?2 AND bot_id=?1)))",
-            params![bot, channel],
-            |r| r.get(0),
-        )?;
-        if !allowed {
+        if !reads(db, *bot, channel)? {
             return Err(Denied.into());
         }
     }
@@ -492,14 +554,17 @@ pub(crate) fn extension_column(db: &Connection) -> Result<&'static str> {
     })
 }
 
-/// Keep a message's mentions extension (`wire::mentions`) and record a
-/// person's mentions in it. The extension is disjoint from the annotation, so
-/// each bot is recorded, and invoked, once per message.
+/// Keep a message's mentions extension (`wire::mentions`) and record its
+/// mentions as [`record`] does the annotation's: a person's all invoke, and
+/// a bot's reply invokes under `root` through the same path. The extension
+/// is disjoint from the annotation, so each bot is recorded, and invoked,
+/// once per message.
 pub(crate) fn record_extension(
     db: &Connection,
     extension: &spaces_core::wire::mentions::Mentions,
     raw: &[u8],
     actor: &Principal,
+    root: Option<Id>,
 ) -> Result<()> {
     // Added with the first extension; `record` made `mentions` already.
     db.execute_batch(
@@ -516,7 +581,10 @@ pub(crate) fn record_extension(
         "INSERT INTO message_mentions VALUES(?,?)",
         params![extension.message, raw],
     )?;
-    if let Principal::Bot(_) = actor {
+    if let Principal::Bot(bot) = actor {
+        if let Some(root) = root {
+            invoke(db, extension.message, &extension.mentions, *bot, root)?;
+        }
         return Ok(());
     }
     for target in &extension.mentions {
@@ -537,8 +605,13 @@ pub(crate) fn meta_column(db: &Connection) -> Result<&'static str> {
     })
 }
 
-/// Keep a message's annotation and record a person's mentions. A bot's own
-/// mentions stay in its signed annotation but never invoke another bot.
+/// Keep a message's annotation and record its mentions. A person's mentions
+/// all invoke. A bot's reply invokes the bots it names under `root`, the
+/// person's message its answered mention descends from
+/// ([`crate::rights::check_reply`]): each bot at most once per root, never a
+/// bot the root itself named, and never the replying bot. A skipped mention
+/// stays in the signed annotation.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     db: &Connection,
     meta: &Meta,
@@ -547,6 +620,7 @@ pub(crate) fn record(
     digest: Hash,
     seq: i64,
     committed: i64,
+    root: Option<Id>,
 ) -> Result<()> {
     // Added lazily so existing Groups work unchanged until a bot takes part.
     // The trigger keeps retention purges working with or without enforced keys.
@@ -585,6 +659,9 @@ pub(crate) fn record(
             "INSERT INTO bot_receipts VALUES(?,?,?,?,?)",
             params![meta.message, bot, digest, seq, committed],
         )?;
+        if let Some(root) = root {
+            invoke(db, meta.message, &meta.mentions, *bot, root)?;
+        }
         return Ok(());
     }
     for target in &meta.mentions {
@@ -594,6 +671,197 @@ pub(crate) fn record(
         )?;
     }
     Ok(())
+}
+
+/// Record a bot's reply `message` naming `targets` (from its annotation or
+/// its mentions extension) as invocations under `root`: each bot at most
+/// once per root, never a bot the root itself named (in either record), and
+/// never the replying bot `caller`. A skipped one stays in the signed record.
+fn invoke(db: &Connection, message: Id, targets: &[Id], caller: Id, root: Id) -> Result<()> {
+    for target in targets {
+        if *target == caller || invoked(db, root, *target)? {
+            continue;
+        }
+        asks_table(db)?;
+        // Take the next mention cursor and keep the row only in `bot_asks`:
+        // AUTOINCREMENT never hands that number out again, and a build that
+        // reads only `mentions` never sees it.
+        db.execute(
+            "INSERT INTO mentions(message,bot) VALUES(?,?)",
+            params![message, target],
+        )?;
+        let seq = db.last_insert_rowid();
+        db.execute("DELETE FROM mentions WHERE seq=?", [seq])?;
+        db.execute(
+            "INSERT INTO bot_asks(seq,message,bot,root,caller) VALUES(?,?,?,?,?)",
+            params![seq, message, target, root, caller],
+        )?;
+    }
+    Ok(())
+}
+
+/// Refuse (`limit`) a bot's reply that would start at least one of
+/// `targets` under `root` when the feed row that bot reads would not fit one
+/// reply page: the reply's records (`bytes`: message, annotation and
+/// extension) plus the root's message and annotation it carries
+/// ([`spaces_core::wire::row_fits`], the rule the server's page cut uses).
+/// Such a row would block that bot's feed. A reply that starts nobody is not
+/// checked.
+pub(crate) fn check_row<'a>(
+    db: &Connection,
+    root: Id,
+    caller: Id,
+    targets: impl IntoIterator<Item = &'a Id>,
+    bytes: usize,
+) -> Result<()> {
+    let mut starts = false;
+    for target in targets {
+        if *target != caller && !invoked(db, root, *target)? {
+            starts = true;
+            break;
+        }
+    }
+    if !starts {
+        return Ok(());
+    }
+    let root_bytes: i64 = db.query_row(
+        "SELECT length(m.signed)+length(a.signed) FROM messages m
+         JOIN message_meta a ON a.message=m.id WHERE m.id=?",
+        [root],
+        |r| r.get(0),
+    )?;
+    let root_bytes = usize::try_from(root_bytes).map_err(|_| Error::Invalid)?;
+    if !row_fits(bytes.saturating_add(root_bytes)) {
+        return Err(Limit.into());
+    }
+    Ok(())
+}
+
+/// [`spaces_core::wire::row_fits`]; unit tests may lower the page budget.
+fn row_fits(bytes: usize) -> bool {
+    #[cfg(test)]
+    if let Some(rows) = ROWS_FOR_TESTS.with(std::cell::Cell::get) {
+        return bytes.saturating_add(spaces_core::wire::ROW_OVERHEAD) <= rows;
+    }
+    spaces_core::wire::row_fits(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A page budget in place of [`spaces_core::wire::ROWS`], on this thread.
+    pub(crate) static ROWS_FOR_TESTS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Bot-origin invocations: the mention of `bot` in a bot's reply `message`,
+/// its cursor `seq` (from the `mentions` sequence, so cursors stay unique
+/// and increasing), the person's message it descends from (`root`) and the
+/// bot that called. Added lazily with the first one. These rows are never in
+/// `mentions`, so a build from before them, which reads only `mentions`,
+/// neither delivers one nor accepts a reply to one. A row goes with its
+/// reply. Messages leave only as a channel prefix or all at once, and a root
+/// precedes its replies in their channel, so the root is gone by then and no
+/// later hop can name the bot again under it.
+pub(crate) fn asks_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bot_asks (
+            seq INTEGER PRIMARY KEY CHECK(seq>0),
+            message BLOB NOT NULL CHECK(length(message)=16),
+            bot BLOB NOT NULL CHECK(length(bot)=16),
+            root BLOB NOT NULL CHECK(length(root)=16),
+            caller BLOB NOT NULL CHECK(length(caller)=16),
+            UNIQUE(root,bot),
+            UNIQUE(message,bot)
+         ) STRICT;
+         CREATE TRIGGER IF NOT EXISTS forget_bot_asks AFTER DELETE ON messages
+         BEGIN
+            DELETE FROM bot_asks WHERE message=OLD.id;
+         END;",
+    )?;
+    Ok(())
+}
+
+/// Whether `bot` was already invoked under `root`: named by the root itself
+/// (in its annotation or its extension, both kept in `mentions`) or by a
+/// reply that descends from it.
+fn invoked(db: &Connection, root: Id, bot: Id) -> Result<bool> {
+    let named: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mentions WHERE message=? AND bot=?)",
+        params![root, bot],
+        |r| r.get(0),
+    )?;
+    Ok(named
+        || (has_table(db, "bot_asks")?
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_asks WHERE root=? AND bot=?)",
+                params![root, bot],
+                |r| r.get(0),
+            )?))
+}
+
+/// A mention of `bot` in another bot's reply `message` in `channel`: the
+/// reply's member (the calling bot's owner), its root and the calling bot.
+pub(crate) fn ask_of(
+    db: &Connection,
+    message: Id,
+    bot: Id,
+    channel: Id,
+) -> Result<Option<(Id, Id, Id)>> {
+    if !has_table(db, "bot_asks")? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT m.member,k.root,k.caller FROM bot_asks k JOIN messages m ON m.id=k.message
+             WHERE k.message=? AND k.bot=? AND m.channel=?",
+            params![message, bot, channel],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
+/// A root's author, signed bytes and annotation.
+pub(crate) type Root = (Id, Vec<u8>, Vec<u8>);
+
+/// A root still served in `channel`: its author, signed bytes and
+/// annotation. `None` once it is gone or under the retention floor `floor`.
+pub(crate) fn live_root(
+    db: &Connection,
+    root: Id,
+    channel: Id,
+    floor: u64,
+) -> Result<Option<Root>> {
+    let row = db
+        .query_row(
+            "SELECT m.member,m.seq,m.signed,a.signed FROM messages m
+             JOIN message_meta a ON a.message=m.id WHERE m.id=? AND m.channel=? AND a.bot IS NULL",
+            params![root, channel],
+            |r| {
+                Ok((
+                    r.get::<_, Id>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(match row {
+        Some((member, seq, signed, meta)) if counter(seq)? > floor => Some((member, signed, meta)),
+        _ => None,
+    })
+}
+
+/// Whether `bot` is active and reads `channel`: the general channel, or
+/// one it was given.
+pub(crate) fn reads(db: &Connection, bot: Id, channel: Id) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM active_bots WHERE id=?1 AND (
+            (SELECT is_general FROM channels WHERE id=?2)
+            OR EXISTS(SELECT 1 FROM channel_bots WHERE channel_id=?2 AND bot_id=?1)))",
+        params![bot, channel],
+        |r| r.get(0),
+    )?)
 }
 
 /// A bot's own receipt for a reply, even after the message was purged.
@@ -628,8 +896,9 @@ pub(crate) fn receipt(db: &Connection, bot: Id, message: Id) -> Result<Option<(H
 }
 
 /// Logical bytes of the bot tables a send writes: each annotation stores its
-/// message and bot IDs plus its signed bytes, each mention row 40 bytes and
-/// each reply receipt 80 bytes. Counted in storage admission and usage.
+/// message and bot IDs plus its signed bytes, each mention row 40 bytes, each
+/// reply receipt 80 bytes and each bot-origin invocation 72 bytes. Counted in
+/// storage admission and usage.
 pub(crate) fn usage_bytes(db: &Connection) -> Result<i64> {
     let mut total = 0;
     if has_table(db, "message_meta")? {
@@ -639,7 +908,7 @@ pub(crate) fn usage_bytes(db: &Connection) -> Result<i64> {
             |r| r.get::<_, i64>(0),
         )?;
     }
-    for (table, size) in [("mentions", 40), ("bot_receipts", 80)] {
+    for (table, size) in [("mentions", 40), ("bot_receipts", 80), ("bot_asks", 72)] {
         if has_table(db, table)? {
             total += size
                 * db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
@@ -648,4 +917,127 @@ pub(crate) fn usage_bytes(db: &Connection) -> Result<i64> {
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::{has_table, ROWS_FOR_TESTS};
+    use crate::{Error::Policy, Id, Service, SoftwareKey};
+    use spaces_core::{
+        rights::AnswerRight,
+        wire::{Message, Meta},
+        Command::{RegisterBot, SetAnswerRight},
+        Error::Limit,
+    };
+
+    fn key(n: u8) -> SoftwareKey {
+        SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+    }
+
+    /// Mina's message `id` (device 1, member `member`) in `channel`, signed
+    /// by `n`, naming `mentions`, as bot `bot`'s if given.
+    #[allow(clippy::too_many_arguments)]
+    fn signed(
+        group: Id,
+        channel: Id,
+        member: Id,
+        n: u8,
+        id: u8,
+        mut mentions: Vec<Id>,
+        bot: Option<Id>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        mentions.sort();
+        let raw = Message {
+            group,
+            channel,
+            id: [id; 16],
+            member,
+            author: key(n).public_key(),
+            created: 1,
+            text: format!("Message {id}"),
+        }
+        .signed(&key(n))
+        .unwrap();
+        let meta = Meta::for_message(&raw, mentions, bot)
+            .unwrap()
+            .signed_with(&key(n))
+            .unwrap();
+        (raw, meta)
+    }
+
+    /// With the page budget lowered so the row can't fit, a bot's reply that
+    /// would start another bot is refused and leaves nothing: no message, no
+    /// invocation, no cursor, no receipt. One that starts nobody commits, and
+    /// an exact resend of one that committed is answered from its receipt.
+    #[test]
+    fn a_reply_whose_row_could_not_fit_is_refused_and_leaves_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Service::open(root.path()).unwrap();
+        let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+        let mina = store.session(g.group, &key(1)).unwrap();
+        let rev = |s: &crate::Session<'_>| s.view().unwrap().revision;
+        let register = |op: u8, n: u8| {
+            mina.apply(
+                [op; 16],
+                rev(&mina),
+                RegisterBot {
+                    name: format!("Bot {n}"),
+                    key: key(n).public_key(),
+                },
+            )
+            .unwrap()
+            .id
+        };
+        let (a, b) = (register(2, 10), register(3, 11));
+        for (op, bot) in [(4, a), (5, b)] {
+            let right = AnswerRight {
+                everyone: true,
+                ..Default::default()
+            };
+            mina.apply([op; 16], rev(&mina), SetAnswerRight { bot, right })
+                .unwrap();
+        }
+        let (raw, meta) = signed(g.group, g.general, g.owner, 1, 1, vec![a], None);
+        mina.send_with(&raw, Some(&meta), 1).unwrap();
+        let bot_a = store.session(g.group, &key(10)).unwrap();
+        let state = || {
+            store
+                .with(g.group, |db| {
+                    let head: i64 = db.query_row(
+                        "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='mentions'),0)",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let messages: i64 =
+                        db.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?;
+                    let asks: i64 = if has_table(db, "bot_asks")? {
+                        db.query_row("SELECT count(*) FROM bot_asks", [], |r| r.get(0))?
+                    } else {
+                        0
+                    };
+                    Ok((head, messages, asks))
+                })
+                .unwrap()
+        };
+        let before = state();
+        let reply = |id: u8, mentions: Vec<Id>| {
+            let (raw, meta) = signed(g.group, g.general, g.owner, 10, id, mentions, Some(a));
+            bot_a.send_reply_full(&raw, Some(&meta), Some([1; 16]), None, None, 1)
+        };
+        ROWS_FOR_TESTS.set(Some(spaces_core::wire::ROW_OVERHEAD + 100));
+        assert!(matches!(reply(2, vec![b]), Err(Policy(Limit))));
+        assert_eq!(state(), before);
+        assert_eq!(bot_a.sent([2; 16]).unwrap(), None);
+        // A reply that starts nobody, at the same budget, commits.
+        reply(3, vec![]).unwrap();
+        // At the real budget the reply starting B commits; its exact resend
+        // is answered from its receipt even at the lowered one.
+        ROWS_FOR_TESTS.set(None);
+        let ack = reply(4, vec![b]).unwrap();
+        ROWS_FOR_TESTS.set(Some(spaces_core::wire::ROW_OVERHEAD + 100));
+        assert_eq!(reply(4, vec![b]).unwrap(), ack);
+        ROWS_FOR_TESTS.set(None);
+        let after = state();
+        assert_eq!((after.1, after.2), (before.1 + 2, 1));
+    }
 }

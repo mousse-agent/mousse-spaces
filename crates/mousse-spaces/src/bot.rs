@@ -1,5 +1,6 @@
 //! Requests on an authenticated `bot` socket. A bot lists and reads its
-//! channels, reads people's mentions of it and posts replies. Nothing else.
+//! channels, reads people's (and, when it asks, other bots') mentions of it
+//! and posts replies. Nothing else.
 use spaces_core::wire::{
     self, bytes, count, directory::List, ensure, pack, text, Fields, Frame, Value::*,
 };
@@ -81,11 +82,18 @@ pub(crate) fn respond(
                 _ => return Err(wire::Invalid.into()),
             };
             let limit = count(&mut f, 2)?;
+            // Bots' mentions too (`bot-asks-v1`): only for a bot that asks.
+            let bots = match f.optional(3) {
+                None => false,
+                Some(Uint(1)) => true,
+                _ => return Err(wire::Invalid.into()),
+            };
             f.finish()?;
-            let rows = session.mentions(after, limit)?;
+            let rows = session.mentions_with(after, limit, bots)?;
             // A bot named only in the extension can't see why in the v1
             // annotation it reads (field 6 is required): it must update.
-            // Skipping the row would lose the request silently.
+            // Skipping the row would lose the request silently. Bots' rows
+            // come only to a bot that asked for them.
             if !unbounded && rows.iter().any(|m| !m.in_annotation) {
                 return Err(crate::dispatch::UpdateRequired.into());
             }
@@ -97,6 +105,9 @@ pub(crate) fn respond(
                     } else {
                         0
                     }
+                    + m.ask
+                        .as_ref()
+                        .map_or(0, |a| a.root.len() + a.root_meta.len())
                     + if files_ok {
                         m.files.as_ref().map_or(0, Vec::len)
                     } else {
@@ -125,6 +136,13 @@ pub(crate) fn respond(
                     }
                     if let (true, Some(extension)) = (unbounded, m.extension) {
                         row.push((8, Bytes(extension)));
+                    }
+                    // A bot's mention: the person's message it descends from.
+                    if let Some(ask) = m.ask {
+                        row.push((
+                            9,
+                            Map(vec![(1, Bytes(ask.root)), (2, Bytes(ask.root_meta))]),
+                        ));
                     }
                     // The file record, as on history rows (`files-v1`).
                     if let (true, Some(files)) = (files_ok, m.files) {
@@ -289,13 +307,12 @@ pub(crate) fn send_body(body: &[u8], unbounded: bool) -> Result<PersonSend> {
 /// `files::RECORD` each) twelve rows can outgrow a frame; the page's cursor
 /// then names the last row kept, so the next page goes on from there.
 pub(crate) fn fit<T>(mut rows: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<T> {
-    let budget = wire::FRAME - 8 * 1024;
     let mut used = 0;
     let keep = rows
         .iter()
         .take_while(|r| {
-            used += size(r) + 64;
-            used <= budget
+            used += size(r) + wire::ROW_OVERHEAD;
+            used <= wire::ROWS
         })
         .count()
         .max(1);
@@ -338,4 +355,57 @@ pub(crate) fn history_row(r: spaces_store::Entry, unbounded: bool, files_ok: boo
         row.push((7, Bytes(files)));
     }
     Map(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+    use spaces_core::wire::{row_fits, FRAME, ROWS, ROW_OVERHEAD};
+
+    /// A page of twelve large rows (message, annotation, extension, root
+    /// message, root annotation and file record each counted) is cut where
+    /// the next row would pass the budget, and paging on from the last kept
+    /// cursor reads every row once, in order.
+    #[test]
+    fn fit_cuts_at_the_budget_and_the_next_page_goes_on_from_there() {
+        // (cursor, bytes): a mix of small rows and rows near a third of a frame.
+        let rows: Vec<(u64, usize)> = (1..=30u64)
+            .map(|c| (c, if c % 3 == 0 { FRAME / 3 } else { 20 * 1024 }))
+            .collect();
+        let size = |r: &(u64, usize)| r.1;
+        let budget = spaces_core::wire::ROWS;
+        let mut after = 0;
+        let mut seen = Vec::new();
+        while let Some(start) = rows.iter().position(|r| r.0 > after) {
+            let page: Vec<_> = rows[start..].iter().take(12).copied().collect();
+            let kept = fit(page.clone(), size);
+            assert!(!kept.is_empty());
+            assert_eq!(kept[..], page[..kept.len()]);
+            let used: usize = kept.iter().map(|r| r.1 + ROW_OVERHEAD).sum();
+            assert!(used <= budget || kept.len() == 1);
+            // The next row would not have fit.
+            if let Some(next) = page.get(kept.len()) {
+                assert!(used + next.1 + ROW_OVERHEAD > budget);
+            }
+            seen.extend(kept.iter().map(|r| r.0));
+            after = kept.last().unwrap().0;
+        }
+        assert_eq!(seen, (1..=30).collect::<Vec<_>>());
+        // One row too large alone still comes, on its own page.
+        let huge = vec![(1u64, FRAME), (2, 10)];
+        assert_eq!(fit(huge, size), [(1, FRAME)]);
+    }
+
+    /// The row rule at its exact boundary, and `fit` agrees with it: a row
+    /// that fits alone is the whole page, together with nothing else.
+    #[test]
+    fn a_row_fits_up_to_the_page_budget_and_no_further() {
+        let max = ROWS - ROW_OVERHEAD;
+        assert!(row_fits(max));
+        assert!(!row_fits(max + 1));
+        assert!(!row_fits(usize::MAX));
+        let size = |r: &(u64, usize)| r.1;
+        assert_eq!(fit(vec![(1u64, max), (2, 0)], size), [(1, max)]);
+        assert_eq!(fit(vec![(1u64, max - ROW_OVERHEAD), (2, 0)], size).len(), 2);
+    }
 }

@@ -19,7 +19,7 @@ pub use devices::{Device, Devices};
 mod bot_keys;
 pub use bot_keys::BoundBot;
 mod bots;
-pub use bots::{BotIdentity, BotSession, Mention, Sent};
+pub use bots::{Ask, BotIdentity, BotSession, Mention, Sent};
 pub use private::{
     Authority, EpochKey, PrivateEntry, PrivateKey, PrivateMark, PrivateOpen, PrivatePlace,
     PrivateRow, Refused, Replier, SealDevice,
