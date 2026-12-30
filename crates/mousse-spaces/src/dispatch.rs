@@ -438,7 +438,7 @@ pub(crate) struct Features {
 /// Keep the leading `rows` that fit `budget` bytes encoded, with room for
 /// the page's other fields; at least one. Returns them and, when rows were
 /// left out, the ID of the last one kept: the page's cursor.
-fn fill(rows: Vec<(Id, wire::Value)>, budget: usize) -> (Vec<wire::Value>, Option<Id>) {
+pub(crate) fn fill(rows: Vec<(Id, wire::Value)>, budget: usize) -> (Vec<wire::Value>, Option<Id>) {
     let mut total = 64;
     let mut kept = Vec::with_capacity(rows.len());
     let mut last = None;
@@ -1185,6 +1185,8 @@ impl Engine {
                 }
                 // `role.list` reads in pages (no client declares it).
                 echoed.push(Text(wire::FEATURE_ROLE_PAGES.into()));
+                // `private.devices` reads in pages (no client declares it).
+                echoed.push(Text(wire::FEATURE_PRIVATE_PAGES.into()));
                 // Longer names are sent to and taken from this client.
                 if features.long_names {
                     echoed.push(Text(wire::FEATURE_LONG_NAMES.into()));

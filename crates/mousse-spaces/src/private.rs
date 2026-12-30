@@ -368,7 +368,7 @@ pub(crate) fn devices(
     body: &[u8],
 ) -> Result<Vec<u8>> {
     open_gate(mode)?;
-    let r = Devices::decode(body)?;
+    let (r, page): (Devices, _) = wire::private::DevicesPage::parse(body)?;
     // The place is a conversation the caller reads, or else a channel.
     let listed = match session.private_devices(
         spaces_store::PrivatePlace::Conversation(r.place),
@@ -379,7 +379,7 @@ pub(crate) fn devices(
             session.private_devices(spaces_store::PrivatePlace::Channel(r.place), &r.members)?
         }
     };
-    let devices = listed
+    let mut devices = listed
         .into_iter()
         .map(|d| {
             let seal = PublicKey::from_sec1(&d.seal_key).map_err(|_| wire::Invalid)?;
@@ -397,7 +397,28 @@ pub(crate) fn devices(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    fits(DeviceKeys { devices }.encode())
+    // An older client reads the whole list in one reply.
+    let Some((after, limit)) = page else {
+        return fits(DeviceKeys { devices }.encode());
+    };
+    devices.sort_unstable_by_key(|d| (d.member, d.device));
+    devices.dedup_by_key(|d| (d.member, d.device));
+    // Keyset: past the cursor by (member, device), never by position, so a
+    // device added or removed between pages moves no other.
+    devices.retain(|d| after.is_none_or(|a| (d.member, d.device) > a));
+    let more = devices.len() as u64 > limit;
+    devices.truncate(limit as usize);
+    let rows = devices
+        .iter()
+        .map(|d| (d.member, wire::private::device_item(d)))
+        .collect();
+    // Filled only as far as the frame holds; a short page says more follow.
+    let (rows, cut) = crate::dispatch::fill(rows, ROOM);
+    let mut fields = vec![(1, wire::Value::Array(rows))];
+    if more || cut.is_some() {
+        fields.push((2, wire::Value::Uint(1)));
+    }
+    Ok(wire::pack(fields))
 }
 
 /// Keep the caller device's seal key once its proof checks: signed by this

@@ -21,6 +21,8 @@ use Value::*;
 pub const MAX_PEOPLE: usize = MAX_NAMED;
 /// Device keys in one `private.devices` reply.
 pub const MAX_DEVICES: usize = 16 * MAX_PEOPLE;
+/// The most device keys one `private.devices` page asks for.
+pub const DEVICE_PAGE: u64 = 1024;
 
 fn id(i: &Id) -> Value {
     Bytes(i.to_vec())
@@ -284,6 +286,67 @@ impl Devices {
         ensure(!s.members.is_empty())?;
         f.finish()?;
         Ok(s)
+    }
+}
+
+/// A device's place in `private.devices` order: its member, then its key.
+pub type DeviceCursor = (Id, PublicKey);
+
+/// What a `private.devices` request asks for beyond [`Devices`]: `None` for
+/// the whole list, else the cursor (absent for the first page) and limit.
+pub type DevicesPaging = Option<(Option<DeviceCursor>, u64)>;
+
+/// One page of `private.devices`, from a client whose server echoed
+/// [`super::FEATURE_PRIVATE_PAGES`]: the devices of [`Devices`] past `after`,
+/// at most `limit`, 3 after member, 4 after device, 5 limit. The reply is a
+/// [`DeviceKeys`] page ([`DeviceKeys::decode_page`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevicesPage {
+    pub request: Devices,
+    pub after: Option<DeviceCursor>,
+    pub limit: u64,
+}
+
+impl DevicesPage {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut fields = vec![
+            (1, id(&self.request.place)),
+            (2, sorted_ids(&self.request.members)),
+            (5, Uint(self.limit)),
+        ];
+        if let Some((member, device)) = self.after {
+            fields.push((3, id(&member)));
+            fields.push((4, key(device)));
+        }
+        pack(fields)
+    }
+
+    /// The request, and the cursor and limit when it asks for a page; an
+    /// older client asks for the whole list ([`Devices`]).
+    pub fn parse(body: &[u8]) -> Result<(Devices, DevicesPaging)> {
+        let mut f = Fields::decode(body)?;
+        let request = Devices {
+            place: f.fixed(1)?,
+            members: read_ids(&mut f, 2, MAX_PEOPLE)?,
+        };
+        ensure(!request.members.is_empty())?;
+        let member = optional_id(&mut f, 3)?;
+        let device = match f.optional(4) {
+            None => None,
+            Some(Bytes(raw)) => Some(PublicKey::from_sec1(&raw).map_err(|_| Invalid)?),
+            Some(_) => return Err(Invalid),
+        };
+        let page = match (member, device, f.optional(5)) {
+            (None, None, None) => None,
+            (member, device, Some(Uint(limit))) => {
+                ensure(member.is_some() == device.is_some())?;
+                ensure((1..=DEVICE_PAGE).contains(&limit))?;
+                Some((member.zip(device), limit))
+            }
+            _ => return Err(Invalid),
+        };
+        f.finish()?;
+        Ok((request, page))
     }
 }
 
@@ -992,23 +1055,7 @@ impl DeviceKeys {
         let mut devices: Vec<&DeviceKey> = self.devices.iter().collect();
         devices.sort_unstable_by_key(|d| (d.member, d.device));
         devices.dedup_by_key(|d| (d.member, d.device));
-        let items = devices
-            .iter()
-            .map(|d| {
-                let mut item = vec![
-                    (1, id(&d.member)),
-                    (2, key(d.device)),
-                    (3, key(d.seal)),
-                    (4, Bytes(d.proof.clone())),
-                ];
-                if let Some(a) = &d.abilities {
-                    item.push((5, Bytes(a.declaration.clone())));
-                    let effective = a.effective.iter().map(|n| Text(n.clone())).collect();
-                    item.push((6, Array(effective)));
-                }
-                Map(item)
-            })
-            .collect();
+        let items = devices.into_iter().map(device_item).collect();
         pack(vec![(1, Array(items))])
     }
 
@@ -1016,40 +1063,87 @@ impl DeviceKeys {
         let mut f = fields;
         let listed = items(&mut f, 1)?;
         ensure(listed.len() <= MAX_DEVICES)?;
-        let mut devices: Vec<DeviceKey> = Vec::with_capacity(listed.len());
-        for mut d in listed {
-            let (member, device, seal, proof) = (
-                d.fixed(1)?,
-                public(&mut d, 2)?,
-                public(&mut d, 3)?,
-                blob(&mut d, 4)?,
-            );
-            let abilities = match d.optional(5) {
-                None => None,
-                Some(Bytes(declaration)) if !declaration.is_empty() => Some(DeviceAbilities {
-                    declaration,
-                    effective: names(&mut d, 6)?,
-                }),
-                Some(_) => return Err(Invalid),
-            };
-            let device = DeviceKey {
-                member,
-                device,
-                seal,
-                proof,
-                abilities,
-            };
-            d.finish()?;
-            ensure(
-                devices
-                    .last()
-                    .is_none_or(|last| (last.member, last.device) < (device.member, device.device)),
-            )?;
-            devices.push(device);
-        }
+        let devices = read_devices(listed, None)?;
         f.finish()?;
         Ok(Self { devices })
     }
+
+    /// A page that answers [`DevicesPage`] past `after`, at most `limit`
+    /// devices, and whether more follow its last one.
+    pub fn decode_page(
+        fields: Fields,
+        after: Option<(Id, PublicKey)>,
+        limit: u64,
+    ) -> Result<(Self, bool)> {
+        let mut f = fields;
+        let listed = items(&mut f, 1)?;
+        ensure(listed.len() as u64 <= limit)?;
+        let devices = read_devices(listed, after)?;
+        let more = match f.optional(2) {
+            None => false,
+            Some(Uint(1)) => true,
+            Some(_) => return Err(Invalid),
+        };
+        f.finish()?;
+        // A page with more after it brings a device to go on from.
+        ensure(!more || !devices.is_empty())?;
+        Ok((Self { devices }, more))
+    }
+}
+
+/// One device as `private.devices` carries it.
+pub fn device_item(d: &DeviceKey) -> Value {
+    let mut item = vec![
+        (1, id(&d.member)),
+        (2, key(d.device)),
+        (3, key(d.seal)),
+        (4, Bytes(d.proof.clone())),
+    ];
+    if let Some(a) = &d.abilities {
+        item.push((5, Bytes(a.declaration.clone())));
+        let effective = a.effective.iter().map(|n| Text(n.clone())).collect();
+        item.push((6, Array(effective)));
+    }
+    Map(item)
+}
+
+/// Devices ordered by member then device, without repeats, each past
+/// `after` when given.
+fn read_devices(listed: Vec<Fields>, after: Option<(Id, PublicKey)>) -> Result<Vec<DeviceKey>> {
+    let mut devices: Vec<DeviceKey> = Vec::with_capacity(listed.len());
+    for mut d in listed {
+        let (member, device, seal, proof) = (
+            d.fixed(1)?,
+            public(&mut d, 2)?,
+            public(&mut d, 3)?,
+            blob(&mut d, 4)?,
+        );
+        let abilities = match d.optional(5) {
+            None => None,
+            Some(Bytes(declaration)) if !declaration.is_empty() => Some(DeviceAbilities {
+                declaration,
+                effective: names(&mut d, 6)?,
+            }),
+            Some(_) => return Err(Invalid),
+        };
+        let device = DeviceKey {
+            member,
+            device,
+            seal,
+            proof,
+            abilities,
+        };
+        d.finish()?;
+        ensure(
+            devices
+                .last()
+                .map(|last| (last.member, last.device))
+                .or(after)
+                .is_none_or(|before| before < (device.member, device.device)),
+        )?;
+        devices.push(device);
+    }
+    Ok(devices)
 }
 
 /// `private.find`: 1 message ID. Where a reply with that ID is, among the
@@ -1409,6 +1503,82 @@ mod tests {
         }
         let mut empty = fields(&opened(vec![]).encode());
         assert!(empty.optional(5).is_none());
+    }
+
+    #[test]
+    fn device_pages_read_past_their_cursor_and_end_where_more_follow() {
+        let device = |member: u8, n: u8| DeviceKey {
+            member: [member; 16],
+            device: pk(n),
+            seal: pk(100 + n),
+            proof: vec![n],
+            abilities: None,
+        };
+        // Ordered by member, then device key.
+        let mut all = [device(1, 1), device(1, 2), device(2, 3), device(2, 4)];
+        all.sort_by_key(|d| (d.member, d.device));
+        let at = |d: &DeviceKey| (d.member, d.device);
+        let page = |rows: &[DeviceKey], more: bool| {
+            let mut out = vec![(1, Array(rows.iter().map(device_item).collect()))];
+            if more {
+                out.push((2, Uint(1)));
+            }
+            pack(out)
+        };
+        let read = |raw: Vec<u8>, after, limit| DeviceKeys::decode_page(fields(&raw), after, limit);
+        let (first, more) = read(page(&all[..2], true), None, 2).unwrap();
+        assert_eq!((first.devices, more), (all[..2].to_vec(), true));
+        let cursor1 = Some(at(&all[1]));
+        let (rest, more) = read(page(&all[2..], false), cursor1, 2).unwrap();
+        assert_eq!((rest.devices, more), (all[2..].to_vec(), false));
+        // Short is fine; past the limit, at or before the cursor, out of
+        // order, or more with nothing to go on from is refused.
+        assert!(read(page(&all[..1], true), None, 5).is_ok());
+        assert!(read(page(&all[..3], false), None, 2).is_err());
+        assert!(read(page(&all[1..2], false), cursor1, 5).is_err());
+        let swapped = [all[1].clone(), all[0].clone()];
+        assert!(read(page(&swapped, false), None, 5).is_err());
+        assert!(read(page(&[], true), None, 5).is_err());
+        assert!(read(page(&[], false), Some(at(&all[3])), 5).is_ok());
+
+        // Requests: the old body is the whole list; a page names its limit
+        // and, past the first, both halves of its cursor.
+        let request = Devices {
+            place: [9; 16],
+            members: vec![[1; 16], [2; 16]],
+        };
+        let (old, paged) = DevicesPage::parse(&request.encode()).unwrap();
+        assert_eq!((old, paged), (request.clone(), None));
+        let ask = |after, limit| {
+            DevicesPage {
+                request: request.clone(),
+                after,
+                limit,
+            }
+            .encode()
+        };
+        let cursor = Some(at(&all[1]));
+        assert_eq!(
+            DevicesPage::parse(&ask(cursor, 7)).unwrap(),
+            (request.clone(), Some((cursor, 7)))
+        );
+        for bad in [0, DEVICE_PAGE + 1] {
+            assert!(DevicesPage::parse(&ask(None, bad)).is_err());
+        }
+        let half = pack(vec![
+            (1, id(&request.place)),
+            (2, sorted_ids(&request.members)),
+            (3, id(&[1; 16])),
+            (5, Uint(3)),
+        ]);
+        assert!(DevicesPage::parse(&half).is_err());
+        let no_limit = pack(vec![
+            (1, id(&request.place)),
+            (2, sorted_ids(&request.members)),
+            (3, id(&[1; 16])),
+            (4, key(pk(1))),
+        ]);
+        assert!(DevicesPage::parse(&no_limit).is_err());
     }
 
     #[test]
