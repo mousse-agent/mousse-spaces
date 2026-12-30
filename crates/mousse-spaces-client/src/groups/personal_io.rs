@@ -922,6 +922,8 @@ pub(super) async fn owner_save(profile: &mut Profile, input: &str) -> Result<Val
     match live.record(&intent, &plain).await {
         Step::Done(()) => {}
         Step::Uncertain => return Err(personal::UNCERTAIN),
+        // Past one owner entry: nothing was stored.
+        Step::Refused(f) if f == crate::Failure("limit") => return Err(f),
         Step::Refused(_) => return Err(personal::CONFLICT),
     }
     let op = format!("pr-{}", hex::encode(&intent[..16]));
