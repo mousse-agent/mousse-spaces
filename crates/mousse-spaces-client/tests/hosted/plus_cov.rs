@@ -28,6 +28,9 @@ struct Member {
     channel: String,
     id: Value,
     p: Pipe,
+    /// The person's number, as `join` was given it, and this device's key.
+    n: u8,
+    device: PublicKey,
 }
 
 fn issuer() -> SoftwareKey {
@@ -70,7 +73,27 @@ fn supplied_at(
     device: &PublicKey,
     extra: Value,
 ) -> Value {
-    let mut claim = claims(&issuer(), &key(1).public_key(), 1, device, purpose, 120_000);
+    supplied_lasting(port, purpose, person, endpoint, device, extra, 120_000)
+}
+
+/// [`supplied_at`] for a pass that lives `lifetime` ms.
+fn supplied_lasting(
+    port: u16,
+    purpose: &str,
+    person: u8,
+    endpoint: [u8; 32],
+    device: &PublicKey,
+    extra: Value,
+    lifetime: u64,
+) -> Value {
+    let mut claim = claims(
+        &issuer(),
+        &key(1).public_key(),
+        1,
+        device,
+        purpose,
+        lifetime,
+    );
     claim.person_ref = [person; 32];
     claim.endpoint_ref = endpoint;
     if let Some(invite) = extra.get("inviteId").and_then(Value::as_str) {
@@ -90,6 +113,19 @@ fn supplied_at(
 
 fn open_pass(h: &Hosted) -> Value {
     supplied(h.port, "open", 7, &h.device, json!({}))
+}
+
+/// An `open` pass for `person`'s `device` that lives as long as a pass may
+/// (10 minutes, five times the usual), so a slow run of a long test meets
+/// neither its expiry nor its renewal (#202).
+fn lasting_open(port: u16, person: u8, device: &PublicKey) -> Value {
+    let endpoint = if person == 7 {
+        [0xe0; 32]
+    } else {
+        [person; 32]
+    };
+    let lifetime = spaces_core::pass::MAX_LIFETIME_MS;
+    supplied_lasting(port, "open", person, endpoint, device, json!({}), lifetime)
 }
 
 /// The owner's child, naming on stderr the step and server code of a
@@ -276,6 +312,8 @@ fn join(h: &mut Hosted, n: u8, name: &str) -> Member {
         channel,
         id,
         p: g,
+        n,
+        device,
     }
 }
 
@@ -529,8 +567,23 @@ fn answer_to(h: &mut Hosted, bot: &Value, op: &str, to: Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_change() {
     let mut h = hosted().await;
+    // This test runs long: under load past the 120 s the usual passes live,
+    // and then the next call answers `pass_required` until the app renews
+    // it (#202). Passes that outlast the run keep it about agreements.
+    let lasting = lasting_open(h.port, 7, &h.device);
+    assert_eq!(
+        h.p.call("groups.pass.supply", &lasting).1["result"],
+        json!({})
+    );
     let mut jo = join(&mut h, 0x21, "Jo");
     let mut sam = join(&mut h, 0x22, "Sam");
+    for m in [&mut jo, &mut sam] {
+        let lasting = lasting_open(h.port, m.n, &m.device);
+        assert_eq!(
+            m.p.call("groups.pass.supply", &lasting).1["result"],
+            json!({})
+        );
+    }
     let group = h.group.clone();
     let channel = h.channel.clone();
     let bot = personal_bot(&mut h);
