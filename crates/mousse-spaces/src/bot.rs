@@ -307,13 +307,12 @@ pub(crate) fn send_body(body: &[u8], unbounded: bool) -> Result<PersonSend> {
 /// `files::RECORD` each) twelve rows can outgrow a frame; the page's cursor
 /// then names the last row kept, so the next page goes on from there.
 pub(crate) fn fit<T>(mut rows: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<T> {
-    let budget = wire::FRAME - 8 * 1024;
     let mut used = 0;
     let keep = rows
         .iter()
         .take_while(|r| {
-            used += size(r) + 64;
-            used <= budget
+            used += size(r) + wire::ROW_OVERHEAD;
+            used <= wire::ROWS
         })
         .count()
         .max(1);
@@ -361,7 +360,7 @@ pub(crate) fn history_row(r: spaces_store::Entry, unbounded: bool, files_ok: boo
 #[cfg(test)]
 mod tests {
     use super::fit;
-    use spaces_core::wire::FRAME;
+    use spaces_core::wire::{row_fits, FRAME, ROWS, ROW_OVERHEAD};
 
     /// A page of twelve large rows (message, annotation, extension, root
     /// message, root annotation and file record each counted) is cut where
@@ -374,7 +373,7 @@ mod tests {
             .map(|c| (c, if c % 3 == 0 { FRAME / 3 } else { 20 * 1024 }))
             .collect();
         let size = |r: &(u64, usize)| r.1;
-        let budget = FRAME - 8 * 1024;
+        let budget = spaces_core::wire::ROWS;
         let mut after = 0;
         let mut seen = Vec::new();
         while let Some(start) = rows.iter().position(|r| r.0 > after) {
@@ -382,11 +381,11 @@ mod tests {
             let kept = fit(page.clone(), size);
             assert!(!kept.is_empty());
             assert_eq!(kept[..], page[..kept.len()]);
-            let used: usize = kept.iter().map(|r| r.1 + 64).sum();
+            let used: usize = kept.iter().map(|r| r.1 + ROW_OVERHEAD).sum();
             assert!(used <= budget || kept.len() == 1);
             // The next row would not have fit.
             if let Some(next) = page.get(kept.len()) {
-                assert!(used + next.1 + 64 > budget);
+                assert!(used + next.1 + ROW_OVERHEAD > budget);
             }
             seen.extend(kept.iter().map(|r| r.0));
             after = kept.last().unwrap().0;
@@ -395,5 +394,18 @@ mod tests {
         // One row too large alone still comes, on its own page.
         let huge = vec![(1u64, FRAME), (2, 10)];
         assert_eq!(fit(huge, size), [(1, FRAME)]);
+    }
+
+    /// The row rule at its exact boundary, and `fit` agrees with it: a row
+    /// that fits alone is the whole page, together with nothing else.
+    #[test]
+    fn a_row_fits_up_to_the_page_budget_and_no_further() {
+        let max = ROWS - ROW_OVERHEAD;
+        assert!(row_fits(max));
+        assert!(!row_fits(max + 1));
+        assert!(!row_fits(usize::MAX));
+        let size = |r: &(u64, usize)| r.1;
+        assert_eq!(fit(vec![(1u64, max), (2, 0)], size), [(1, max)]);
+        assert_eq!(fit(vec![(1u64, max - ROW_OVERHEAD), (2, 0)], size).len(), 2);
     }
 }

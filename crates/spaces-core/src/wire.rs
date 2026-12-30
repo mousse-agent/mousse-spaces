@@ -215,6 +215,18 @@ fn checked(raw: &[u8], k: PublicKey) -> Result<Vec<u8>> {
 /// every session without a wider bound keep it.
 pub const SEND: usize = MESSAGE + 2048;
 
+/// The bytes a page of rows (history, bot `mentions`) may take in one reply
+/// frame: [`FRAME`] less room for the reply's own envelope.
+pub const ROWS: usize = FRAME - 8 * 1024;
+/// The encoding bytes counted for each row besides the records it carries.
+pub const ROW_OVERHEAD: usize = 64;
+
+/// Whether one row carrying `bytes` of records fits a reply page on its
+/// own: what a server's page cut and a bot reply's admission both use.
+pub fn row_fits(bytes: usize) -> bool {
+    bytes.saturating_add(ROW_OVERHEAD) <= ROWS
+}
+
 /// The `send` bound of a session: [`SEND`], or [`FRAME`] once the session
 /// negotiated files (`files-v1`), whose `send` carries the files record.
 /// Callers pass `false` until files exist.
