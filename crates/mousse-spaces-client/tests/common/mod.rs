@@ -92,6 +92,18 @@ impl Loopback {
         self.run(server.without_unbounded_echo())
     }
 
+    /// [`Self::serve`] as a server from before Stage L: no `parts-v1` echo.
+    #[allow(dead_code)]
+    pub async fn serve_without_parts(
+        &self,
+        addr: SocketAddr,
+        store: Service,
+        creator: PublicKey,
+    ) -> Running {
+        let server = self.bind(addr, store, Some(creator)).await;
+        self.run(server.without_parts_echo())
+    }
+
     /// Serve at `addr` with a known creator.
     pub async fn serve(&self, addr: SocketAddr, store: Service, creator: PublicKey) -> Running {
         self.run(self.bind(addr, store, Some(creator)).await)
