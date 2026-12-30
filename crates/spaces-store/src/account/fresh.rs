@@ -175,3 +175,35 @@ impl crate::Service {
         self.remote(proof)
     }
 }
+
+impl crate::Service {
+    /// Why the device with `key` was refused a session in `group`, when it
+    /// is one this Group knows: `Revoked` (revoked, or its member left) or
+    /// `Suspended` (an account device without access now). `None` for any
+    /// other key or reason. Reads only; the caller has already verified a
+    /// proof by `key`.
+    pub fn device_standing(
+        &self,
+        group: Id,
+        key: PublicKey,
+        now: u64,
+    ) -> Result<Option<super::Refusal>> {
+        self.with_remote(group, |db| {
+            let row: Option<(Id, bool)> = db
+                .query_row(
+                    "SELECT d.id,d.revoked OR NOT m.active FROM devices d
+                     JOIN members m ON m.id=d.member_id WHERE d.pub=?",
+                    [key.as_bytes().as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(match row {
+                None => None,
+                Some((_, true)) => Some(super::Refusal::Revoked),
+                Some((device, false)) => {
+                    suspended(db, device, now)?.then_some(super::Refusal::Suspended)
+                }
+            })
+        })
+    }
+}

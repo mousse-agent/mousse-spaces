@@ -48,6 +48,14 @@ pub enum Refusal {
     /// list at least as new.
     #[error("current_list_needed")]
     CurrentListNeeded,
+    /// This account device has no access now: past its `fresh until`, or
+    /// registered with a binding no list has verified. Named only to the
+    /// device itself, on a client that declared `account-devices`.
+    #[error("suspended")]
+    Suspended,
+    /// This device is revoked, or its member left. Named as `Suspended`.
+    #[error("revoked")]
+    Revoked,
 }
 
 impl Refusal {
@@ -59,6 +67,8 @@ impl Refusal {
             Self::IssuerSuspended => "issuer_suspended",
             Self::FreshProofInvalid => "fresh_proof_invalid",
             Self::CurrentListNeeded => "current_list_needed",
+            Self::Suspended => "suspended",
+            Self::Revoked => "revoked",
         }
     }
 }
