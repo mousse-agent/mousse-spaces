@@ -32,12 +32,6 @@ fn pin(chain: &[Vec<u8>]) -> Option<KeyPin> {
 pub struct NetVerifier;
 
 impl AccountVerifier for NetVerifier {
-    /// Not yet: the server echoes `account-devices` only once account lists
-    /// of any size reach it after the login (mousse-spaces#197).
-    fn available(&self) -> bool {
-        false
-    }
-
     fn binding_account(&self, binding: &[u8]) -> Option<[u8; 16]> {
         SignedGroupsDevice::decode(binding)
             .ok()
@@ -342,7 +336,8 @@ mod tests {
         assert!(NetVerifier.chain(Some(&chain), &foreign).is_none());
         assert_eq!(NetVerifier.chain(Some(&chain), &chain), Some(chain.clone()));
         assert_eq!(NetVerifier.chain(None, &chain), Some(chain));
-        assert!(!NetVerifier.available());
+        // The real checks are ready: the server echoes `account-devices`.
+        assert!(NetVerifier.available());
     }
 
     /// Net's positive vector: a Plus-signed list naming one computer and
