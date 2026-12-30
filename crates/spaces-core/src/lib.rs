@@ -83,6 +83,26 @@ pub fn read_label(raw: &str) -> Result<String, Error> {
     Ok(name)
 }
 
+/// `name` as a reader that takes at most `limit` characters is sent it: the
+/// name itself when it fits, otherwise its first characters and `…`, at
+/// most `limit` in all and still a valid [`read_label`] (trimmed and NFC).
+pub fn shortened(name: &str, limit: usize) -> String {
+    if name.chars().count() <= limit {
+        return name.to_owned();
+    }
+    let mut keep = limit.saturating_sub(1);
+    loop {
+        let head: String = name.chars().take(keep).collect();
+        let short: String = format!("{}\u{2026}", head.trim_end()).nfc().collect();
+        if keep == 0
+            || (short.chars().count() <= limit && read_label(&short).as_ref() == Ok(&short))
+        {
+            return short;
+        }
+        keep -= 1;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Selection {
     pub name: String,
@@ -459,6 +479,28 @@ mod tests {
         for bad in [" ", "a\nb", &"a".repeat(121)] {
             assert_eq!(label(bad), Err(Error::InvalidName));
         }
+        // Old readers get at most their limit, still a valid name.
+        assert_eq!(shortened("Design", 120), "Design");
+        let long = "a".repeat(121);
+        let short = shortened(&long, 120);
+        assert_eq!(short, format!("{}\u{2026}", "a".repeat(119)));
+        assert_eq!(label(&short), Ok(short.clone()));
+        // A cut before a space trims it; a cut inside a combining sequence stays NFC.
+        let spaced = format!("{} {}", "b".repeat(118), "c".repeat(10));
+        assert_eq!(
+            shortened(&spaced, 120),
+            format!("{}\u{2026}", "b".repeat(118))
+        );
+        let marks = format!("{}x\u{301}\u{302}{}", "d".repeat(118), "e".repeat(5));
+        let cut = shortened(&marks, 120);
+        assert!(
+            cut.chars().count() <= 120 && label(&cut) == Ok(cut.clone()),
+            "{cut:?}"
+        );
+        assert!(rights::role_name(&shortened(&"r".repeat(65), rights::MAX_ROLE_NAME)).is_ok());
+        assert!(
+            !shortened(&format!("general{}", "x".repeat(200)), 120).eq_ignore_ascii_case("general")
+        );
         // Readers take any length that fits the byte bound, nothing else more.
         assert_eq!(read_label(&"a".repeat(121)), Ok("a".repeat(121)));
         assert!(read_label(&"🦀".repeat(MAX_LABEL_BYTES / 4)).is_ok());
