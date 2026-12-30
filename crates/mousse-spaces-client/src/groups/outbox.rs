@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spaces_client::{Client, Error, Outline, Row};
-use spaces_core::{wire::MESSAGE, Id};
+use spaces_core::Id;
 use std::collections::{HashMap, HashSet};
 
 /// The most sends one page is checked for.
@@ -198,6 +198,22 @@ async fn acknowledged_files(
     })))
 }
 
+/// What a send transmits: an ordinary message, or a long one (`parts-v1`).
+enum Outgoing {
+    Plain(spaces_client::Draft),
+    Long(spaces_client::LongDraft),
+}
+
+impl Outgoing {
+    /// The message that goes on the wire: the long one's lead-in.
+    fn draft(&self) -> &spaces_client::Draft {
+        match self {
+            Self::Plain(draft) => draft,
+            Self::Long(long) => &long.draft,
+        }
+    }
+}
+
 pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: SendText = object(input)?;
     let channel: Id = fixed(&req.channel_id)?;
@@ -205,7 +221,10 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     if !is_token(token) || (req.text.trim().is_empty() && req.files.is_empty()) {
         return Err(INVALID);
     }
-    if req.text.len() > MESSAGE {
+    // A text past one message goes as a long body (`parts-v1`, Stage L), not
+    // beside files yet.
+    let long = spaces_client::is_long(&req.text);
+    if long && !req.files.is_empty() {
         return Err(FULL);
     }
     // A file send whose receipt is saved: answered from it once the server
@@ -232,6 +251,11 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let mut client = connect(&profile.groups, &req.group_id).await?;
     if files.is_some() && !client.supports_files() {
         return Err(Failure("update_required"));
+    }
+    // A server without long bodies gets nothing past one message: `limit`,
+    // refused here before anything is sent, as for any text too long.
+    if long && !client.supports_parts() {
+        return Err(FULL);
     }
     client.channel_state(channel).await?;
     // The profile holds the exclusive DB lock. Never span a network await
@@ -262,12 +286,22 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         {
             return Err(Failure("id_conflict"));
         }
-        client.rebuild_draft(outline, channel, &text)?
+        if long {
+            Outgoing::Long(client.rebuild_long(outline, channel, &text)?)
+        } else {
+            Outgoing::Plain(client.rebuild_draft(outline, channel, &text)?)
+        }
     } else {
-        let draft = match recoverable {
-            Some((id, created)) => client.prepare_as(id, created, channel, &text, mentions)?,
-            None => client.prepare_mentioning(channel, &text, mentions)?,
+        let (id, created) = match recoverable {
+            Some(at) => at,
+            None => (spaces_client::random()?, spaces_client::now()?),
         };
+        let outgoing = if long {
+            Outgoing::Long(client.prepare_long(id, created, channel, &text, mentions)?)
+        } else {
+            Outgoing::Plain(client.prepare_as(id, created, channel, &text, mentions)?)
+        };
+        let draft = outgoing.draft();
         let tx = profile.db.transaction()?;
         tx.execute(
             "INSERT INTO drafts(scope,client_id,channel,record)
@@ -276,17 +310,18 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         )?;
         super::files::save(&tx, &req.group_id, token, files.as_ref(), &text)?;
         tx.commit()?;
-        draft
+        outgoing
     };
 
     // Even acknowledged records go back through the current server grant.
     // The file record is signed again on each try; the server compares its
     // content, so a retry with new uploads answers the first receipt.
-    let in_flight = match &files {
-        None => client.transmit(&draft).await?,
-        Some(f) => {
-            let record = client.sign_files(&draft, f.files.clone(), f.fallback)?;
-            client.transmit_files(&draft, &record, &f.uploads).await?
+    let in_flight = match (&draft, &files) {
+        (Outgoing::Long(long), _) => client.transmit_long(long).await?,
+        (Outgoing::Plain(draft), None) => client.transmit(draft).await?,
+        (Outgoing::Plain(draft), Some(f)) => {
+            let record = client.sign_files(draft, f.files.clone(), f.fallback)?;
+            client.transmit_files(draft, &record, &f.uploads).await?
         }
     };
     let ack = match in_flight.acknowledge().await {
