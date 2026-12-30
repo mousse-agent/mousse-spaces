@@ -2576,6 +2576,8 @@ mod failure_tests {
 }
 
 #[cfg(test)]
+mod body_tests;
+#[cfg(test)]
 mod long_names_tests;
 #[cfg(test)]
 mod unbounded_tests;
