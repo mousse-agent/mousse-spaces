@@ -770,24 +770,6 @@ impl Live<'_> {
     }
 }
 
-/// The latest sealed record of this member's own personal `bot`, read and
-/// verified from their owner stream, or `None` when there is none yet. The
-/// caller compares its version with the server's `personal.rights.version`
-/// from the same read it builds on (`policy_local`); `Live::rights` is the
-/// same reader with that check made on a fresh read.
-pub(super) async fn sealed_rights(
-    profile: &mut Profile,
-    scope: &str,
-    bot: Id,
-) -> Result<Option<(u64, personal::Admission)>> {
-    let mut live = Live::open(profile, scope).await?;
-    if !live.mine(bot).await? {
-        return Err(personal::ACCESS_DENIED);
-    }
-    let plains = live.sealed().await?;
-    super::personal_rights::latest(&plains, &hex::encode(bot))
-}
-
 /// `groups.rights.read` of the owner's own personal bot: the owner
 /// projection of the verified sealed record. Never a server holder list.
 pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) -> Result<Value> {
@@ -796,9 +778,10 @@ pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) ->
     read.run(&mut client, group, bot).await
 }
 
-/// One [`owner_read`] on a connection the caller already holds. What it
-/// needs from the profile is read first, before any await: a `&Connection`
-/// is not `Send`.
+/// One owner read of their own personal bots on a connection the caller
+/// already holds: [`owner_read`], or the sealed records a policy read
+/// needs. What it needs from the profile is read first, before any await:
+/// a `&Connection` is not `Send`.
 pub(super) struct OwnerRead {
     seal: Result<SoftwareKey>,
 }
@@ -831,6 +814,35 @@ impl OwnerRead {
             super::personal_rights::project(group, bot, version, &body, &now.group_owner)?;
         read["rolesVersion"] = serde_json::json!(roles_version);
         Ok(read)
+    }
+
+    /// The latest sealed record of each of `bots`, this member's own
+    /// personal bots, from one read of their owner stream on `client`, or
+    /// `None` for one with none yet. The caller compares each version with
+    /// the server's `personal.rights.version` from the same read it builds
+    /// on (`policy_local`); [`rights_on`] is the same reader with that check
+    /// made on a fresh read.
+    pub(super) async fn sealed(
+        self,
+        client: &mut Session<'_>,
+        scope: &str,
+        bots: &[Id],
+    ) -> Result<Vec<(Id, Option<(u64, personal::Admission)>)>> {
+        let me = member_on(client).await?;
+        for bot in bots {
+            if !mine_on(client, me, *bot).await? {
+                return Err(personal::ACCESS_DENIED);
+            }
+        }
+        let plains = sealed_on(client, scope, self.seal?).await?;
+        let mut out = Vec::with_capacity(bots.len());
+        for bot in bots {
+            out.push((
+                *bot,
+                super::personal_rights::latest(&plains, &hex::encode(bot))?,
+            ));
+        }
+        Ok(out)
     }
 }
 

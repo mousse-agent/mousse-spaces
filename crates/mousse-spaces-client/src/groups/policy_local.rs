@@ -328,8 +328,10 @@ pub fn local_view(r: &LocalRead, handle: &str) -> Result<View> {
     Ok(v)
 }
 
-async fn read_local(profile: &mut crate::Profile, handle: &str, group: Id) -> Result<LocalRead> {
-    let mut client = super::connect(&profile.groups, handle).await?;
+/// A local-mode read on `client`. The sealed records of this reader's own
+/// personal bots are left for the caller to read on the same connection
+/// (`personal_io::OwnerRead::sealed`): that needs the profile.
+async fn read_local(client: &mut super::private::Session<'_>, group: Id) -> Result<LocalRead> {
     ensure(client.supports_roles())?;
     let directory = client.group_directory().await?;
     let revision = client.revision();
@@ -338,26 +340,14 @@ async fn read_local(profile: &mut crate::Profile, handle: &str, group: Id) -> Re
     for b in &directory.bots {
         rights.push((b.id, client.answer_right(b.id).await?));
     }
-    let me = client.member();
-    drop(client);
-    // The owner's sealed grants of each of this reader's personal bots.
-    let mut sealed = Vec::new();
-    for b in &directory.bots {
-        if b.personal && b.owner_member_id == me && !b.inactive {
-            sealed.push((
-                b.id,
-                super::personal_io::sealed_rights(profile, handle, b.id).await?,
-            ));
-        }
-    }
     Ok(LocalRead {
         group,
-        me,
+        me: client.member(),
         revision,
         directory,
         roles,
         rights,
-        sealed,
+        sealed: Vec::new(),
     })
 }
 
@@ -390,10 +380,10 @@ impl PolicySource for GroupSource<'_> {
             .find(|g| g.handle == handle)
             .ok_or(CANNOT_CHECK)?;
         let (group, device) = (b.group, b.public_key().fingerprint());
-        let status = super::connect(&self.profile.groups, handle)
-            .await?
-            .genesis_status()
-            .await?;
+        // One connection for the genesis and, in local mode, every read after
+        // it: each asks the server again, and a failure fails the read.
+        let mut client = super::connect(&self.profile.groups, handle).await?;
+        let status = client.genesis_status().await?;
         let found = mode(
             status.as_ref().map(|s| &s.record),
             status
@@ -403,12 +393,26 @@ impl PolicySource for GroupSource<'_> {
         )?;
         match found {
             Mode::Keeper => {
+                drop(client);
                 let a = self.native().access(handle).await?;
                 self.found = Some((handle.to_owned(), Mode::Keeper, None));
                 Ok(a)
             }
             Mode::Local => {
-                let r = read_local(&mut *self.profile, handle, group).await?;
+                let mut r = read_local(&mut client, group).await?;
+                // The owner's sealed grants of each of this reader's personal bots.
+                let mine: Vec<Id> = r
+                    .directory
+                    .bots
+                    .iter()
+                    .filter(|b| b.personal && b.owner_member_id == r.me && !b.inactive)
+                    .map(|b| b.id)
+                    .collect();
+                if !mine.is_empty() {
+                    let read = super::personal_io::OwnerRead::prepare(self.profile, handle)?;
+                    r.sealed = read.sealed(&mut client, handle, &mine).await?;
+                }
+                drop(client);
                 let a = local_access(&r, handle, &device)?;
                 let v = local_view(&r, handle)?;
                 self.found = Some((handle.to_owned(), Mode::Local, Some(v)));
