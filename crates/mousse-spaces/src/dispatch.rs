@@ -1542,10 +1542,16 @@ impl Engine {
                     }
                     "command" | "status" => {
                         let signed = Upload::signed(upload, &r.body)?;
-                        let (receipt, action) = if kind == "status" {
-                            session.command_status(&signed)?
+                        // A writer sent names shortened keeps longer ones it sends back.
+                        let names = if features.long_names {
+                            spaces_store::NameRule::Limited
                         } else {
-                            session.apply_signed(&signed, now)?
+                            spaces_store::NameRule::Shortened
+                        };
+                        let (receipt, action) = if kind == "status" {
+                            session.command_status_as(&signed, names)?
+                        } else {
+                            session.apply_signed_as(&signed, now, names)?
                         };
                         // The store forgot the member's private state as it
                         // applied the removal; the gate refuses them too
