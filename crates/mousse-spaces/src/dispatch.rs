@@ -763,10 +763,17 @@ impl Backend {
         mut self,
         verifier: Box<dyn spaces_store::AccountVerifier>,
     ) -> Self {
-        if let Self::Standalone { account, .. } = &mut self {
+        self.set_account_verifier(verifier);
+        self
+    }
+    #[cfg(any(test, feature = "test-verifier"))]
+    pub(crate) fn set_account_verifier(
+        &mut self,
+        verifier: Box<dyn spaces_store::AccountVerifier>,
+    ) {
+        if let Self::Standalone { account, .. } = self {
             *account = verifier;
         }
-        self
     }
     fn account(&self) -> Result<&dyn spaces_store::AccountVerifier> {
         match self {
@@ -1596,7 +1603,10 @@ impl Engine {
                             &request.chain,
                             now,
                         )?;
-                        pack(vec![])
+                        match session.account_fresh_until()? {
+                            Some(until) => pack(vec![(1, Uint(until))]),
+                            None => pack(vec![]),
+                        }
                     }
                     "account.remove" => {
                         let request = wire::account::Remove::decode(&r.body)?;
@@ -1953,7 +1963,7 @@ impl Engine {
                     proof.actor().fingerprint(),
                     true,
                 );
-                opened(&store.remote(&proof)?, "standalone")?
+                account_opened(&store.remote(&proof)?)?
             }
             Login::AccountOpen(_) => {
                 ensure(features.account_devices)?;
@@ -1961,7 +1971,7 @@ impl Engine {
                 let session = store
                     .account_open(self.backend.account()?, &proof, now)
                     .map_err(|e| standing(store, &proof, features, now, e))?;
-                opened(&session, "standalone")?
+                account_opened(&session)?
             }
             Login::RevokeStatement(_) => {
                 ensure(features.account_devices)?;
@@ -2010,6 +2020,20 @@ fn creation(state: &State, frame: &Frame) -> Option<(PublicKey, Id)> {
     let signed = single(&frame.body).ok()?;
     let (mutation, _) = wire::Mutation::verify_record(&signed, proof.actor(), None, None).ok()?;
     Some((proof.actor(), mutation.op))
+}
+
+/// An account device's `open` answer: also its `fresh until` (field 9), so
+/// the client shows the server's bound and never extends it itself.
+fn account_opened(session: &RemoteSession<'_>) -> Result<Vec<u8>> {
+    let mut f = Fields::decode(&opened(session, "standalone")?)?;
+    let mut items: Vec<(u64, wire::Value)> = (1..=7)
+        .map(|n| f.optional(n).map(|v| (n, v)))
+        .collect::<Option<_>>()
+        .ok_or(wire::Invalid)?;
+    if let Some(until) = session.account_fresh_until()? {
+        items.push((9, Uint(until)));
+    }
+    Ok(pack(items))
 }
 
 fn opened(session: &RemoteSession<'_>, mode: &str) -> Result<Vec<u8>> {

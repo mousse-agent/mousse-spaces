@@ -60,6 +60,12 @@ pub(crate) struct Transport {
     pub(crate) server_personal: bool,
     /// The server keeps reactions and sends their live event (`reactions-v1`).
     pub(crate) server_reactions: bool,
+    /// The server echoed `account-devices`.
+    pub(crate) server_account: bool,
+    /// The request in flight is an account-device frame or login: its named
+    /// refusals (`spaces_core::wire::account::CODES`) stay named. Any other
+    /// request reads them as `access_denied`, as before.
+    pub(crate) named: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -548,6 +554,8 @@ impl Transport {
             server_owner_stream: false,
             server_personal: false,
             server_reactions: false,
+            server_account: false,
+            named: false,
             features_asked: false,
         })
     }
@@ -588,6 +596,8 @@ impl Transport {
             server_owner_stream: false,
             server_personal: false,
             server_reactions: false,
+            server_account: false,
+            named: false,
             features_asked: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
@@ -645,6 +655,11 @@ impl Transport {
             t.server_private && has_feature(spaces_core::wire::owner::FEATURE_OWNER_STREAM);
         t.server_personal = has_feature(spaces_core::wire::FEATURE_PERSONAL);
         t.server_reactions = has_feature(spaces_core::wire::reactions::FEATURE_REACTIONS);
+        t.server_account = has_feature(spaces_core::wire::account::FEATURE_ACCOUNT_DEVICES);
+        // An account-device login goes only to a server that serves it.
+        if account_login(&login) && !t.server_account {
+            return Err(Error::Unsupported);
+        }
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;
@@ -655,13 +670,16 @@ impl Transport {
         t.group = group;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;
+        t.named = account_login(&login);
         t.write(login.request_kind(), request, body).await?;
         let expected = if matches!(login, Login::Join { .. } | Login::ManagedJoin { .. }) {
             "pending"
         } else {
             "ok"
         };
-        let response = t.read(request, expected).await?;
+        let response = t.read(request, expected).await;
+        t.named = false;
+        let response = response?;
         // Only a fallback whose signed challenge and login both verified
         // marks the server as older, and only for a while.
         if fell_back {
@@ -721,7 +739,11 @@ impl Transport {
                 "update_required" => Error::UpdateRequired,
                 "reset_required" => Error::ResetRequired,
                 "gone" => Error::Gone,
-                _ => Error::Invalid,
+                code => match account_code(code) {
+                    Some(code) if self.named => Error::Account(code),
+                    Some(_) => Error::Denied,
+                    None => Error::Invalid,
+                },
             }),
             kind if kind == expected => Ok(fields),
             _ => Err(Error::Invalid),
@@ -844,13 +866,32 @@ where
                     "limit" => Error::Limit,
                     "pairing_failed" => Error::Pairing,
                     "update_required" => Error::UpdateRequired,
-                    _ => Error::Invalid,
+                    code => account_code(code).map_or(Error::Invalid, |_| Error::Denied),
                 }),
                 _ => Err(Error::Invalid),
             };
         }
         return Err(Error::Invalid);
     }
+}
+
+/// A login only a server that echoes `account-devices` takes.
+fn account_login(login: &Login) -> bool {
+    matches!(
+        login,
+        Login::TicketChallenge { .. }
+            | Login::DeviceTicket(_)
+            | Login::AccountOpen(_)
+            | Login::RevokeStatement(_)
+    )
+}
+
+/// The account-device refusals a server names, as their own codes.
+pub(crate) fn account_code(code: &str) -> Option<&'static str> {
+    spaces_core::wire::account::CODES
+        .iter()
+        .find(|c| **c == code)
+        .copied()
 }
 
 /// Whether a `challenge` field 2 echo names `name`.
@@ -877,7 +918,8 @@ pub(crate) mod names {
     /// `hello-names-v1`. A new name joins the end, after these in this order
     /// (docs/groups-wire-caps.md section 3): `unbounded-v1`,
     /// `device-request-pages`, the watch-changes feature, `long-body-v1`,
-    /// `files-v1`, `reactions-v1`, `sealed-unbounded-v1`, `sealed-long-v1`.
+    /// `files-v1`, `reactions-v1`, `account-devices`, `sealed-unbounded-v1`,
+    /// `sealed-long-v1`.
     pub(crate) const ORDER: &[&str] = &[
         wire::FEATURE_RETENTION_FLOOR,
         wire::FEATURE_LIVE_ANNOTATIONS,
@@ -893,6 +935,7 @@ pub(crate) mod names {
         wire::FEATURE_DEVICE_REQUEST_PAGES,
         wire::FEATURE_WATCH_CHANGES,
         wire::reactions::FEATURE_REACTIONS,
+        wire::account::FEATURE_ACCOUNT_DEVICES,
     ];
 
     #[cfg(feature = "test-hooks")]
@@ -1044,6 +1087,27 @@ fn diag(code: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Each account-device refusal a server names stays that code; any other
+    /// unknown code is still an invalid answer.
+    #[test]
+    fn account_codes_keep_their_names() {
+        for code in spaces_core::wire::account::CODES {
+            assert_eq!(super::account_code(code), Some(*code));
+        }
+        assert_eq!(super::account_code("something_else"), None);
+    }
+
+    /// The account-device logins go only to a server that serves them.
+    #[test]
+    fn account_logins_are_recognized() {
+        use spaces_core::wire::Login;
+        assert!(super::account_login(&Login::TicketChallenge {
+            member: [1; 16],
+            ticket: [2; 16],
+        }));
+        assert!(!super::account_login(&Login::Open));
+    }
+
     use super::*;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, client_async};

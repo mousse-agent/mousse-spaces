@@ -818,6 +818,7 @@ dependencies = [
 name = "mousse-spaces-client"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "groups-log",
  "hex",
  "mousse-net-core",

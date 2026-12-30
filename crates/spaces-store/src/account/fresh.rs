@@ -207,3 +207,27 @@ impl crate::Service {
         })
     }
 }
+
+impl crate::RemoteSession<'_> {
+    /// This session's own device's `fresh until` (Unix ms), when it is an
+    /// account device under F3.
+    pub fn account_fresh_until(&self) -> Result<Option<u64>> {
+        self.0
+            .transaction(rusqlite::TransactionBehavior::Deferred, |db, actor| {
+                let crate::Principal::Person { device, .. } = actor else {
+                    return Ok(None);
+                };
+                if !super::tracked(db)? {
+                    return Ok(None);
+                }
+                let until: Option<Option<i64>> = db
+                    .query_row(
+                        "SELECT fresh_until FROM account_devices WHERE device=?",
+                        [device],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(until.flatten().and_then(|t| u64::try_from(t).ok()))
+            })
+    }
+}

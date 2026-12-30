@@ -1,5 +1,7 @@
 //! Headless native client. Provision trust and scoped signing keys out of band.
 //! Each connection is bound to one Group and one fresh authentication proof.
+mod account;
+pub use account::{Redeemed, RevokeAnswer};
 mod bot;
 mod bot_keys;
 mod directory;
@@ -94,6 +96,13 @@ pub enum Error {
     /// The message expired, was deleted or is not in that channel.
     #[error("gone")]
     Gone,
+    /// An account-device refusal the server named
+    /// (`spaces_core::wire::account::CODES`).
+    #[error("{0}")]
+    Account(&'static str),
+    /// The server does not serve this (no `account-devices` echo).
+    #[error("unsupported")]
+    Unsupported,
 }
 impl From<wire::Invalid> for Error {
     fn from(_: wire::Invalid) -> Self {
@@ -849,6 +858,22 @@ impl Endpoint {
             |_, challenge, request| Ok(Login::open_body(challenge, group, request, device)?),
         )
         .await?;
+        let member = f.fixed(1)?;
+        Client::opened(self, transport, device, group, member, f)
+    }
+}
+
+impl<'a, K: SpaceSigner + ?Sized> Client<'a, K> {
+    /// A standalone session from a login's `open` answer, whose member is
+    /// already read.
+    pub(crate) fn opened(
+        endpoint: &Endpoint,
+        transport: Transport,
+        device: &'a K,
+        group: Id,
+        member: Id,
+        mut f: Fields,
+    ) -> Result<Self> {
         if f.text(7)? != "standalone" || count(&mut f, 5)? != 1 {
             return Err(Error::Invalid);
         }
@@ -856,8 +881,8 @@ impl Endpoint {
             transport,
             device,
             group,
-            server: self.server,
-            member: f.fixed(1)?,
+            server: endpoint.server,
+            member,
             device_id: f.fixed(3)?,
             revision: count(&mut f, 6)?,
             renewal: None,

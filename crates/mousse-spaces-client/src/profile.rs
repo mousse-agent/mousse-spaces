@@ -1069,6 +1069,20 @@ impl Profile {
                 generation INTEGER NOT NULL CHECK(generation>0),
                 keys TEXT NOT NULL
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS account_links (
+                op_id TEXT PRIMARY KEY,
+                grp BLOB NOT NULL CHECK(length(grp)=16),
+                member BLOB NOT NULL CHECK(length(member)=16),
+                ticket BLOB NOT NULL CHECK(length(ticket)=16),
+                secret BLOB NOT NULL CHECK(length(secret)=32),
+                destination TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS account_statements (
+                grp BLOB NOT NULL CHECK(length(grp)=16),
+                destination TEXT NOT NULL,
+                statement BLOB NOT NULL,
+                PRIMARY KEY(grp,destination)
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS device_adds (
                 op_id TEXT PRIMARY KEY, request TEXT NOT NULL,
                 grp BLOB NOT NULL CHECK(length(grp)=16),
