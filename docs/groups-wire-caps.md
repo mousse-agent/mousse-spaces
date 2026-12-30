@@ -211,8 +211,16 @@ Existing, reused:
   its own Group (`dispatch.rs:874-879`).
 
 Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
-- `FEATURE_UNBOUNDED = "unbounded-v1"`. A client declares it once all its Stage R decoders are in. A server echoes
-  it only once all of Stage W is in: admission lifted, every read path degrading, parts, paging.
+- `FEATURE_UNBOUNDED = "unbounded-v1"`. A client declares it once all its Stage R decoders are in. A server's echo
+  means **this server enforces no count caps**:
+  - mentions past 32 are accepted and served in the mentions extension;
+  - the store keeps no count caps;
+  - rosters and device requests are read by page.
+
+  Every server that has all three echoes it; it is not a setting. Records still fit one `send` frame
+  (`wire::SEND`): a record larger than one frame needs parts, which get their own feature, `parts-v1`, later. That
+  is not part of `unbounded-v1`, and a client never needs this echo to know whether parts exist, because
+  `send_fits` refuses an oversized frame locally.
 - `FEATURE_LONG_BODY = "long-body-v1"`. Declared and echoed only once Stage L is complete on that end. A server may
   echo `unbounded-v1` without it, never the reverse.
 
