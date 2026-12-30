@@ -244,11 +244,17 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(())
     }
 
-    /// `account.remove`.
-    pub async fn account_remove(&mut self, tag: [u8; 16]) -> Result<()> {
-        self.account("account.remove", Remove { tag }.encode())
-            .await?
-            .finish()?;
-        Ok(())
+    /// `account.remove`: the device this call revoked, if any.
+    pub async fn account_remove(&mut self, tag: [u8; 16]) -> Result<Option<Id>> {
+        let mut f = self
+            .account("account.remove", Remove { tag }.encode())
+            .await?;
+        let revoked = match f.optional(1) {
+            None => None,
+            Some(Bytes(b)) => Some(b.try_into().map_err(|_| Error::Invalid)?),
+            Some(_) => return Err(Error::Invalid),
+        };
+        f.finish()?;
+        Ok(revoked)
     }
 }
