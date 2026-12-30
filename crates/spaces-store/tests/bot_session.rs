@@ -1205,7 +1205,18 @@ fn a_bot_reads_the_files_of_the_message_that_mentions_it_and_no_others() {
     // The message that did not ask it stays closed, though Build reads the
     // channel's history.
     assert!(denied(build.file_read(a.design, [21; 16], 0, 0, now)));
-    assert!(build.history(a.design, None, 12).is_ok());
+    // In its history too, only the message that asked it carries its file
+    // record; the other one's file metadata stays hidden.
+    let seen = build.history(a.design, None, 12).unwrap();
+    let records: Vec<bool> = seen.rows.iter().map(|r| r.files.is_some()).collect();
+    assert_eq!(records.len(), 2);
+    let asked_row = seen
+        .rows
+        .iter()
+        .find(|r| r.files.is_some())
+        .expect("the mention's record");
+    assert_eq!(asked_row.files.as_deref(), Some(&asked[..]));
+    assert_eq!(records.iter().filter(|r| **r).count(), 1);
     // History rows carry each record; a person reads both files.
     let page = jo.history(a.design, None, 12).unwrap();
     assert!(page.rows.iter().all(|r| r.files.is_some()));

@@ -593,6 +593,24 @@ mod runner_tests {
 mod capability_tests {
     use super::CAPABILITIES;
 
+    /// The joined list with files and reactions, as a desktop without the
+    /// raised limit reads it at startup: the exact count, still within 128.
+    #[test]
+    fn files_and_reactions_together_still_fit_every_desktop() {
+        for name in [
+            "groups.files.begin",
+            "groups.files.part",
+            "groups.files.read",
+            "groups.reactions",
+            "groups.react",
+        ] {
+            let found = CAPABILITIES.iter().filter(|n| **n == name).count();
+            assert_eq!(found, 1, "{name}");
+        }
+        assert_eq!(CAPABILITIES.len(), 126);
+        assert!(CAPABILITIES.len() <= super::MAX_CAPABILITIES);
+    }
+
     /// docs/groups-wire-caps.md 9.3-9.4: one name for both stages, in the
     /// format every desktop accepts, and within the 128 names older desktops
     /// take, files and reactions included.

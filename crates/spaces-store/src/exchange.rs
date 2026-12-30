@@ -23,8 +23,8 @@ use spaces_core::{
 pub(crate) struct Extra<'a> {
     /// `mousse-spaces-message-mentions-v1`.
     pub extension: Option<&'a [u8]>,
-    /// Reserved for `mousse-spaces-message-files-v1`: refused until it exists.
-    /// The files and reactions work fills it in; the identity already has its slot.
+    /// Always refused: a `mousse-spaces-message-files-v1` record comes with its
+    /// uploads through `Session::send_files`, which fills the identity's slot.
     pub files: Option<&'a [u8]>,
 }
 
@@ -1480,11 +1480,13 @@ impl Session<'_> {
         authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
-        // The files slot is reserved until `files-v1` exists.
+        // A files record comes only with its uploads, through `send_files`.
         if extra.files.is_some() {
             return Err(Denied.into());
         }
-        let records = Records::of(meta, extra.extension, None, extra.files).map_err(|_| Denied)?;
+        // The files record fills the identity's files slot (`files-v1`).
+        let record = files.map(|(record, _)| record);
+        let records = Records::of(meta, extra.extension, None, record).map_err(|_| Denied)?;
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
         if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
@@ -1664,7 +1666,7 @@ impl Session<'_> {
                 WHERE channel=? AND seq<? AND seq>? ORDER BY seq DESC LIMIT ?",
                 crate::bots::meta_column(db)?,
                 crate::bots::extension_column(db)?,
-                crate::message_files::record_column(db, "messages")?
+                crate::message_files::record_column_for(db, "messages", &actor)?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1706,7 +1708,7 @@ impl Session<'_> {
                 WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
                 crate::bots::meta_column(db)?,
                 crate::bots::extension_column(db)?,
-                crate::message_files::record_column(db, "messages")?
+                crate::message_files::record_column_for(db, "messages", &actor)?
             ))?;
             let mut rows = q.query(params![
                 channel,

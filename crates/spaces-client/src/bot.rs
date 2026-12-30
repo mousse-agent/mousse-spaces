@@ -380,7 +380,7 @@ impl BotClient<'_> {
                 pack(fields)
             }
         };
-        crate::check_send_frame(self.group, &body)?;
+        crate::check_send_frame(self.group, &body, false)?;
         self.transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,
