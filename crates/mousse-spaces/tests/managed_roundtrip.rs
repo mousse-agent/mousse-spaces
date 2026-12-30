@@ -2409,3 +2409,130 @@ async fn a_saved_checkpoint_never_skips_or_repeats_a_change() {
         .is_err());
     r.shutdown().await;
 }
+
+/// Delete on either side of sign-in, and a reconnect while the old socket
+/// closes. A session signed in before the delete is closed by it. One that
+/// signs in after it is departed, is told the outcome, and stays open: the
+/// deletion it already knew of never closes it, however late it is
+/// announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_closes_sessions_from_before_it_and_spares_those_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let open = || {
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+    };
+    let mut before = open().await.unwrap();
+    let general = before.group_directory().await.unwrap().channels[0].id;
+    let mut writer = open().await.unwrap();
+    let deleted_at = writer.revision() + 1;
+    let delete = writer
+        .prepare_command([0x0e; 16], spaces_core::wire::Action::DeleteGroup)
+        .unwrap();
+    assert_eq!(
+        writer
+            .transmit_command(&delete)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await,
+        Ok(None)
+    );
+    // Reconnect at once, while the sockets from before are being closed.
+    let mut after = open().await.unwrap();
+    assert_eq!(after.revision(), deleted_at);
+    assert_eq!(after.command_status(&delete).await, Ok(None));
+    // The session from before is closed by the deletion.
+    let closed = timeout(Duration::from_secs(5), async {
+        loop {
+            if before.history(general, None).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "a session from before the delete stayed open"
+    );
+    // Well after the announcement, the session from after is still open.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(after.command_status(&delete).await, Ok(None));
+    r.shutdown().await;
+}
+
+/// The window itself: a socket that connects while a delete commits, and
+/// signs in after it, sees the Group as gone and is never closed by that
+/// delete's announcement. Each round races a delete against a sign-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_racing_a_delete_sees_it_or_is_closed_by_it() {
+    for round in 0..8u8 {
+        let dir = tempfile::tempdir().unwrap();
+        let r = initialized(&dir.path().join("managed")).await;
+        let (issuer, owner) = (key(0x11), key(0x33));
+        let mut writer =
+            r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+                .await
+                .unwrap();
+        let deleted_at = writer.revision() + 1;
+        let delete = writer
+            .prepare_command([0x20 + round; 16], spaces_core::wire::Action::DeleteGroup)
+            .unwrap();
+        let (racer, sent) = tokio::join!(
+            r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open")),
+            writer.transmit_command(&delete),
+        );
+        let _unread = sent.unwrap();
+        let mut c = racer.unwrap();
+        if c.revision() == deleted_at {
+            // Signed in after the commit: departed, and never closed by it.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(c.command_status(&delete).await, Ok(None), "round {round}");
+        } else {
+            // Signed in before it: the deletion closes this session.
+            let gone = timeout(Duration::from_secs(5), async {
+                loop {
+                    if c.group_info().await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(gone.is_ok(), "round {round}: stayed open after the delete");
+        }
+        r.shutdown().await;
+    }
+}
+
+/// An endpoint revoked on either side of sign-in: a session signed in
+/// before it is refused at its next request, and signing in again after it
+/// is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_refuses_sessions_from_before_it_and_sign_ins_after() {
+    use mousse_net_core::cbor::{self, Fields, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let mut before =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    assert!(before.group_info().await.is_ok());
+    let body = cbor::encode(&Value::Map(vec![
+        (1, Value::Text("revoke_endpoint".into())),
+        (2, Value::Bytes(SPACE.to_vec())),
+        (3, Value::Bytes([0xe0; 32].to_vec())),
+    ]));
+    let reply = mousse_spaces::admin_call(&r.admin, &body).await.unwrap();
+    assert_eq!(Fields::decode(&reply).unwrap().text(1).unwrap(), "revoked");
+    assert!(before.group_info().await.is_err());
+    assert!(r
+        .e
+        .open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+        .await
+        .is_err());
+    r.shutdown().await;
+}
