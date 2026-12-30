@@ -784,6 +784,10 @@ values. So the gate is per owner, in the owner stream, ahead of the server-store
 
 ### 8.4 Large sealed items (S2, ability `sealed-long-v1`, after Stage L and S1)
 
+Superseded in part by section 8.7 (#209): sealed bodies and large owner entries reuse Stage L's transport (one
+files upload, checked against a signed record), not the chained sealed parts below. The rest of this section
+(the outer message stays a verifiable v1 record, the AAD binding, what the server can check) still holds.
+
 - **Private reply over 16 KiB.**
   - The outer v1 message stays ≤ 16 KiB, so old devices still pass `Message::verify`. Its sealed lead-in payload
     gains field 4 `{length, count, head}`, allowed only in epochs whose required set holds `sealed-long-v1`.
@@ -819,7 +823,7 @@ values. So the gate is per owner, in the owner stream, ahead of the server-store
 | Private reply mentions 32 (`spaces-client/src/private.rs:32`, `:122`, `:155`) | S1 | unbounded payload field 2 in capable epochs |
 | Private reply body 16 KiB inside the seal (`PAYLOAD`, `private.rs:35`) | S2 | sealed lead-in plus sealed parts |
 | Owner `ENTRY` 32 KiB (`wire/owner.rs:34`) | S2 | sealed lead plus parts; `ENTRY` becomes a record bound |
-| Receipt readers 256, bot IDs 3 (`groups/receipt_log.rs:123`, `:137`; `groups/receipts.rs:228`) | S1 | receipt `Row` version 1, written only in entries whose epoch record lists the ability; marked, so old owner devices get `update_required` for the receipt stream, never a page they reject |
+| Receipt readers 256, bot IDs 3 (`groups/receipt_log.rs:46`, `:127`; `groups/receipts.rs:228`) | S1 | the owner-device gate of 8.1a with a new ability, `receipts-uncapped` (section 8.7): only the owner's own devices read the receipt stream |
 | Personal bot `MAX_ABOUT` 2,000 / `MAX_SKILLS` 256 (`groups/personal_io.rs:817-850`) | S1 up to one entry, S2 beyond | see below |
 | Request-chain values 32 and steps 8 inside sealed handoffs (`spaces-core/src/wire/requests.rs:157`, `:594`; `groups/handoff.rs:5-10`, `:295-297`) | S1 | A handoff is a sealed private reply, read by the receiving bot's runner. The server-visible checks (`requests.check`: passes, steps, receivers, `spaces-store/src/requests.rs:346`, `:415`) move in W. The sealed `Handoff` / `Return` values and steps move only in epochs whose required set holds `sealed-unbounded-v1`; a larger sealed handoff body needs `sealed-long-v1` (S2). |
 | Group bot about / skills 4,096 B / 64 (`groups/roles.rs:382-383`) | R (removal) | not a storage cap. Any non-empty Group bot about or skills is refused right after (`roles.rs:403-411`: "Nothing native keeps a Group bot's about or skills"), so the check is dead and can go. Storing Group bot descriptions at all is a new feature (owner decision 8). |
@@ -845,6 +849,56 @@ values. So the gate is per owner, in the owner stream, ahead of the server-store
   - A reader in between sees the new admission's marked legacy text, never a wrong full description, because a
     profile entry counts only when it names the current admission hash. A reader that sees a profile entry for an
     older admission ignores it.
+
+### 8.7 Building S1 and S2 on Stage L and 8.1a (#209)
+
+What still carries a sealed count or length cap on `main`, and how each goes:
+
+| Cap (code) | Readers | Gate | Stage |
+|---|---|---|---|
+| Receipt readers 256, bot IDs 3 (`groups/receipt_log.rs:46`, `groups/receipts.rs:228`) | the owner's devices | 8.1a ability `receipts-uncapped` | S1 |
+| Owner `ENTRY` 32 KiB (`wire/owner.rs:34`): long receipts, personal bot profile entries | the owner's devices | 8.1a ability `sealed-long-v1` | S2 |
+| Private reply mentions 32 (`spaces-client/src/private.rs:32`) | every reader's devices | 8.1 declarations and epoch record, `sealed-unbounded-v1` | S1 |
+| Sealed handoff values 32, steps 8 (`wire/requests.rs:35-37`) | the receiving bot's runner | as private replies, `sealed-unbounded-v1` | S1 |
+| Private reply body, about 12 KiB inside the seal (`PAYLOAD`, `private.rs:35`) | every reader's devices | 8.1, `sealed-long-v1` | S2 |
+| Private readers 1,024 and devices 16,384 in one listing (`wire/private.rs:20-22`) | every member listing them | paging (8.1, `private.devices`), not a device gate | W |
+
+Approval cards, personal bot name, about and skills already pass their old caps under 8.1a.
+
+- **Owner-side items need no server change.** Their readers are the owner's own devices, which 8.1a already
+  gates, and the server only ever sees sealed entries. `receipts-uncapped` joins the known abilities, and a
+  receipt past 256 readers or 3 bot IDs is written only while every enrolled owner device announced it. No
+  format floor: no stored format changes.
+- **Private conversations need 8.1 as designed.** Their readers are other members' devices, so a per-owner
+  record cannot speak for them. The device declarations (`private.abilities`, server-held counters and
+  withdrawal), the epoch abilities record and the recheck at commit of 8.1-8.3 come first, with their tests in
+  8.6. Until they ship, private writers keep today's caps.
+- **Sealed bodies reuse Stage L (S2), sealed end to end.**
+  - The body's plaintext, padded with zeros to a multiple of 4 KiB, is sealed in one AEAD under the epoch key
+    (private replies) or the entry key (owner entries). The AAD is the group, conversation or stream, message
+    or entry ID, and epoch. The sealed bytes go up as one files upload (`file.begin` / `file.part`), under
+    `read_bound`.
+  - The lead-in is an ordinary sealed reply or entry within today's bounds. Inside the seal it carries the
+    body's plaintext length and SHA-256, so a reader checks the opened body against what the author sealed.
+  - Outside the seal, a signed record `mousse-spaces-private-body-v1` {group, conversation, message ID, lead-in
+    digest, author, sealed length, SHA-256 of the sealed bytes} names the upload, as Stage L's body record does.
+    The server checks the upload against it at commit and serves the bytes with an access-checked read. It sees
+    only the sealed size, rounded up to 4 KiB, as it sees a short reply's sealed size today; no plaintext, no
+    plaintext digest, and nothing a non-member can read.
+  - **Transport feature:** none new. A server that echoes `parts-v1` with `files-v1` takes sealed bodies too,
+    since the checks are Stage L's without the lead-in comparison (the server cannot read the lead-in).
+  - **Device ability:** `sealed-long-v1`, under 8.1 for private replies and 8.1a for owner entries. A writer
+    seals a body only into an epoch or entry whose readers all declared it; otherwise it refuses locally and
+    keeps the draft.
+  - **Old readers:** a device without the ability is never sealed into such an epoch (8.2), so it reads lead-ins
+    only as today. A downgraded device gets `update_required` for that page, never a corrupted one.
+- **Format floors** take the next value when each ships (W 1, files 2, L 3): the first of 8.1's stored records
+  (an abilities declaration or an epoch abilities record) raises the floor to 4; sealed bodies, if they ship
+  later, raise it to the next value then. Owner-side gates raise none.
+- **Permissions stay as they are.** Every new read is checked as the matching read is today: a private body
+  as `private.open` for that epoch and sequence, an owner body as `owner.load` by the owner.
+- **Build order.** `receipts-uncapped`; then 8.1 (declarations, epoch records, recheck, recovery); then private
+  mentions and handoffs (S1); then sealed bodies for owner entries and private replies (S2).
 
 ### 8.6 Tests (focused first)
 
