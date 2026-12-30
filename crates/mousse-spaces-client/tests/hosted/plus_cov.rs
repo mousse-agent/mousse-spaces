@@ -788,10 +788,22 @@ fn sam_asks(
         return out;
     }
     // An authorized reply opens the bot's own session: its `bot` pass,
-    // asked for exactly once (never the member pass), then the same reply.
-    let asked_for = needs(&events);
+    // asked for exactly once, then the same reply. The member's own `open`
+    // pass may be asked for beside it, independently: a renewal when that
+    // pass nears expiry, which depends on how long the run took (#202). The
+    // bot pass is never stood in for by it.
+    let needed = needs(&events);
+    assert!(
+        needed
+            .iter()
+            .all(|e| matches!(e["purpose"].as_str(), Some("bot" | "open"))),
+        "{events:?}"
+    );
+    let asked_for: Vec<&Value> = needed
+        .into_iter()
+        .filter(|e| e["purpose"] == "bot")
+        .collect();
     assert_eq!(asked_for.len(), 1, "{events:?}");
-    assert_eq!(asked_for[0]["purpose"], "bot", "{events:?}");
     let bot_key =
         PublicKey::from_sec1(&hex::decode(asked_for[0]["botPublicKey"].as_str().unwrap()).unwrap())
             .unwrap();
