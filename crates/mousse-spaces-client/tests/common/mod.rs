@@ -80,16 +80,16 @@ impl Loopback {
         (endpoint, stop, task)
     }
 
-    /// [`Self::serve`] with a server that echoes `unbounded-v1`.
+    /// [`Self::serve`] as a server from before Stage W: no `unbounded-v1` echo.
     #[allow(dead_code)]
-    pub async fn serve_unbounded(
+    pub async fn serve_legacy(
         &self,
         addr: SocketAddr,
         store: Service,
         creator: PublicKey,
     ) -> Running {
         let server = self.bind(addr, store, Some(creator)).await;
-        self.run(server.with_unbounded_echo())
+        self.run(server.without_unbounded_echo())
     }
 
     /// Serve at `addr` with a known creator.
@@ -127,14 +127,14 @@ pub async fn serve(store: Service) -> Running {
         .await
 }
 
-/// [`serve`] with a server that echoes `unbounded-v1` (Stage W, tests only).
+/// [`serve`] as a server from before Stage W: no `unbounded-v1` echo.
 #[allow(dead_code)]
-pub async fn serve_unbounded(store: Service) -> Running {
+pub async fn serve_legacy(store: Service) -> Running {
     let loopback = Loopback::new();
     let server = loopback
         .bind(ANY_PORT, store, Some(key(2).public_key()))
         .await
-        .with_unbounded_echo();
+        .without_unbounded_echo();
     loopback.run(server)
 }
 

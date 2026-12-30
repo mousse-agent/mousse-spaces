@@ -107,8 +107,8 @@ pub const FEATURE_HELLO_NAMES: &str = "hello-names-v1";
 pub const OLD_HELLO_NAMES: usize = 16;
 /// Stage W (`docs/groups-wire-caps.md`, section 3). Declared by clients that
 /// read the mentions extension (history row field 5, live event field 7, bot
-/// `mentions` row field 8). A server echoes it only once every part of Stage W
-/// is in; a client writes over an old cap only on a connection that got it.
+/// `mentions` row field 8). Every server with Stage W echoes it; a client
+/// writes over an old cap only on a connection that got it.
 pub const FEATURE_UNBOUNDED: &str = "unbounded-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]

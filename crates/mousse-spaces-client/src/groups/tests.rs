@@ -1121,7 +1121,7 @@ async fn the_reactions_and_limits_opt_ins_each_add_only_their_own() {
     assert_eq!(keys(&limits_reply), with_limits);
     assert_eq!(keys(&both_reply), with_limits);
     for reply in [&limits_reply, &both_reply] {
-        assert_eq!(reply["limits"], json!({"unbounded":false,"longBody":false}));
+        assert_eq!(reply["limits"], json!({"unbounded":true,"longBody":false}));
     }
 
     // Events: a message reaches every watch; a reaction only those that asked.

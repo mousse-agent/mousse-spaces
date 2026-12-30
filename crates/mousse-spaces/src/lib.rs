@@ -476,7 +476,7 @@ impl Server {
                 hooks,
                 turns: Default::default(),
                 work: Default::default(),
-                unbounded: false,
+                unbounded: true,
             }),
             public,
             pin,
@@ -497,15 +497,15 @@ impl Server {
             files: None,
         })
     }
-    /// Echo `unbounded-v1` and serve the mentions extension to connections
-    /// that declare it. A server echoes the feature only once all of Stage W
-    /// is in (`docs/groups-wire-caps.md`, section 3), so until then only
-    /// integration tests turn it on.
-    #[cfg(feature = "unbounded-preview")]
-    pub fn with_unbounded_echo(mut self) -> Self {
+    /// Act as a server from before Stage W: never echo `unbounded-v1`, so
+    /// every connection keeps the old admission and reads. Every server echoes
+    /// it (`docs/groups-wire-caps.md`, section 3); integration tests use this
+    /// to check what older servers and their clients do.
+    #[cfg(feature = "test-legacy-server")]
+    pub fn without_unbounded_echo(mut self) -> Self {
         Arc::get_mut(&mut self.engine)
             .expect("before serving")
-            .unbounded = true;
+            .unbounded = false;
         self
     }
     /// Tighten or relax the slow-subscriber bounds.

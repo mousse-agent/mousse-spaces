@@ -3,8 +3,7 @@ mod common;
 #[cfg(unix)]
 use common::protect;
 use common::{
-    key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, serve_unbounded, Loopback,
-    Relay,
+    key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, serve_legacy, Loopback, Relay,
 };
 use serde_json::{json, Value};
 use spaces_client::Trust;
@@ -4668,8 +4667,8 @@ async fn send_mentions_delivers_to_bots_across_members() {
             "invalid_request"
         );
     }
-    // More than 32 need a server that echoed `unbounded-v1`; this one did
-    // not, so the send is refused before anything is sent.
+    // Past 32 the extension carries the rest; every mention must still name
+    // a bot that may read the channel, and these name none.
     let too_many: Vec<String> = (0..33).map(|n| format!("{n:032x}")).collect();
     assert_eq!(
         mina.call(
@@ -4677,7 +4676,7 @@ async fn send_mentions_delivers_to_bots_across_members() {
             &json!({"groupId":mina_handle,"channelId":general,
                 "clientMessageId":"too-many","text":"@all","mentions":too_many}),
         )["error"],
-        "update_required"
+        "access_denied"
     );
 
     // Mina mentions both her own bot and Ada's bot (unsorted input order).
@@ -9174,9 +9173,9 @@ async fn mentions_group(
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
     let (e, stop, task) = if unbounded {
-        serve_unbounded(store).await
-    } else {
         serve(store).await
+    } else {
+        serve_legacy(store).await
     };
     provision(dir, &e, 9, &[(g.group, 3)]);
     (stop, task, hex::encode(g.general))
@@ -9340,7 +9339,7 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     let store = || Service::open(data.path()).unwrap();
     // First a server from before `unbounded-v1`.
     let (e, stop, task) = server
-        .serve("127.0.0.1:0".parse().unwrap(), store(), key(2).public_key())
+        .serve_legacy("127.0.0.1:0".parse().unwrap(), store(), key(2).public_key())
         .await;
     let addr = e.address.loopback().unwrap();
     provision(plain_dir.path(), &e, 9, &[(g.group, 3)]);
@@ -9385,9 +9384,7 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     // The same server comes back echoing `unbounded-v1`.
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-    let (_, stop, task) = server
-        .serve_unbounded(addr, store(), key(2).public_key())
-        .await;
+    let (_, stop, task) = server.serve(addr, store(), key(2).public_key()).await;
     let (events, reply) = answer(&mut plain, "groups.watch", &plain_watch);
     assert!(reply["result"].is_object(), "{reply}");
     assert_eq!(

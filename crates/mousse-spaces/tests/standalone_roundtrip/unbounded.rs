@@ -52,7 +52,7 @@ async fn forty_mentions_commit_once_and_reach_every_reader_and_bot() {
     let root = tempfile::tempdir().unwrap();
     // Seed the store before the server opens it.
     let (group, general, jo_id) = seed(root.path());
-    let server = Keys::generate().start_unbounded(root.path()).await;
+    let server = Keys::generate().start(root.path()).await;
     let bots = register(&server, group, jo_id, 40).await;
     let jo = key(4);
     let ids: Vec<Id> = bots.iter().map(|(id, _)| *id).collect();
@@ -67,6 +67,8 @@ async fn forty_mentions_commit_once_and_reach_every_reader_and_bot() {
     let mut sub = sub;
 
     let mut person = e.open(&jo, group).await.unwrap();
+    // Every server echoes `unbounded-v1` to a client that declares it.
+    assert!(person.supports_unbounded());
     let draft = person
         .prepare_mentioning(general, "All hands", ids.clone())
         .unwrap();
@@ -131,7 +133,7 @@ async fn forty_mentions_commit_once_and_reach_every_reader_and_bot() {
 async fn a_server_without_the_echo_gets_no_send_over_32_mentions() {
     let root = tempfile::tempdir().unwrap();
     let (group, general, jo_id) = seed(root.path());
-    let server = Keys::generate().start(root.path()).await;
+    let server = Keys::generate().start_legacy(root.path()).await;
     let bots = register(&server, group, jo_id, 33).await;
     let jo = key(4);
     let ids: Vec<Id> = bots.iter().map(|(id, _)| *id).collect();
@@ -175,7 +177,7 @@ async fn a_server_without_the_echo_gets_no_send_over_32_mentions() {
 async fn a_send_frame_over_the_bound_is_refused_before_sending() {
     let root = tempfile::tempdir().unwrap();
     let (group, general, _) = seed(root.path());
-    let server = Keys::generate().start_unbounded(root.path()).await;
+    let server = Keys::generate().start(root.path()).await;
     let jo = key(4);
     let mut person = server.endpoint.open(&jo, group).await.unwrap();
     let text = "x".repeat(spaces_core::wire::MESSAGE);
