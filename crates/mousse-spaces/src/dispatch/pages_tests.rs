@@ -337,6 +337,7 @@ fn role_fixture(n: u8) -> Fixture {
         turns: Default::default(),
         work: Default::default(),
         unbounded: false,
+        parts: true,
     };
     Fixture {
         _dir: dir,
