@@ -36,6 +36,8 @@ mod legacy;
 mod lifecycle;
 #[path = "standalone_roundtrip/live.rs"]
 mod live;
+#[path = "standalone_roundtrip/long_body.rs"]
+mod long_body;
 #[path = "standalone_roundtrip/long_names.rs"]
 mod long_names;
 #[path = "standalone_roundtrip/management.rs"]

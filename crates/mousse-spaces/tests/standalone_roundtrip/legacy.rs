@@ -223,13 +223,13 @@ async fn todays_client_opens_a_server_that_takes_sixteen_names() {
     server.capped.store(true, SeqCst);
     let device = key(3);
     endpoint.open(&device, [5; 16]).await.unwrap();
-    // One hello with every name today's client has, no retry, no reconnect:
-    // the ten from before `hello-names-v1` and every later one, which all
-    // fit a server that takes sixteen.
+    // One hello, no retry, no reconnect: the first sixteen names, which is
+    // today's whole first list. `parts-v1` rides only a second hello, sent
+    // to a server that echoed `hello-names-v1`; this one never asks.
     let every = spaces_client::hello_names().len();
-    assert!(every <= 16);
+    assert_eq!(every, 17);
     assert_eq!(server.hellos(), [NEW.to_vec()]);
-    assert_eq!(*server.names.lock().unwrap(), [every]);
+    assert_eq!(*server.names.lock().unwrap(), [16]);
 }
 
 /// Eighteen names: 16 unknown ones, then `read-sync`, which is echoed in
