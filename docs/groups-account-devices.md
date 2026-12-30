@@ -1,7 +1,9 @@
 # One member per account on standalone servers
 
-Status: approved design. The server and store side is built (see "As built
-on the server" below); the client operations and the Net checks are not yet.
+Status: approved design, built and on. The server, the store, the Net checks
+and the client operations (`docs/groups-account-devices-client.md`) are in
+place, and a server echoes `account-devices` to clients that declare it (see
+"As built on the server" below).
 The linking rule and the freshness decision below are normative. Covers self-hosted (standalone,
 private-server) Groups only. Hosted Groups on Plus already bind every device
 of a Mousse ID to its member through the pass (`person_ref`); that stays as
@@ -906,9 +908,9 @@ Settled by §§1-7; listed here only to size the work.
   checkpoint; every later list is checked for the pinned account. The
   server runs these through `NetVerifier` at the pinned Net revision,
   tested against Net's `spec/vectors/groups.json` (including the positive
-  `groupsDevice` vector) and with a list of 100 computers; it reports itself not
-  ready, so nothing is echoed, until account lists of any size follow the
-  login (#197).
+  `groupsDevice` vector) and with a list of 100 computers. The server echoes
+  `account-devices` only to a client that declared it; any other client sees
+  no echo and the server answers it as before.
 
 ### Compatibility
 
