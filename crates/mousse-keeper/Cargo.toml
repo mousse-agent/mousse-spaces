@@ -27,4 +27,4 @@ sha2.workspace = true
 tempfile.workspace = true
 # S7: the server's own rights store, restored from before a revocation.
 spaces-core.workspace = true
-spaces-store.workspace = true
+spaces-store = { workspace = true, features = ["test-spawn-guard"] }

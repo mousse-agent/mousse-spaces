@@ -31,7 +31,7 @@ winapi-util = "0.1.11"
 # A test names what a trusted host name resolves to.
 spaces-client = { path = "../spaces-client", features = ["test-names"] }
 mousse-spaces = { path = "../mousse-spaces", features = ["test-keeper", "test-legacy-server", "test-verifier"] }
-spaces-store = { workspace = true, features = ["test-verifier"] }
+spaces-store = { workspace = true, features = ["test-verifier", "test-spawn-guard"] }
 tempfile.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 

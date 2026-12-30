@@ -131,6 +131,7 @@ fn lasting_open(port: u16, person: u8, device: &PublicKey) -> Value {
 /// The owner's child, naming on stderr the step and server code of a
 /// failure (`MOUSSE_SPACES_DIAG`, debug builds).
 fn start_diag(dir: &Path) -> Pipe {
+    let starting = spaces_store::starting_children();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"))
         .arg("stdio")
         .current_dir(dir)
@@ -140,6 +141,7 @@ fn start_diag(dir: &Path) -> Pipe {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    drop(starting);
     Pipe(child, 0)
 }
 
