@@ -1527,6 +1527,8 @@ fn served(kind: &str) -> bool {
             | "private.rekey"
             | "private.advance"
             | "private.devices"
+            // Key records by epoch (`private-keys`).
+            | "private.keys"
             | "private.enroll"
             // Device abilities (S1, `sealed-unbounded-v1`).
             | "private.abilities"
