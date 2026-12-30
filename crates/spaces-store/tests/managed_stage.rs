@@ -164,6 +164,20 @@ fn invalid_counters_do_not_reserve_a_job() {
     };
     let receipt = store.stage(frozen).unwrap();
     assert_eq!(store.stage(frozen).unwrap(), receipt);
+    // What Plus signs for a Group without limits.
+    let unlimited = StageRequest {
+        space_id: [9; 16],
+        job_id: [9; 16],
+        limits: GroupLimits {
+            version: 1,
+            max_people: i64::MAX as u64,
+            max_bytes: i64::MAX as u64,
+            read_only: false,
+        },
+        ..req
+    };
+    let receipt = store.stage(unlimited).unwrap();
+    assert_eq!(store.stage(unlimited).unwrap(), receipt);
 }
 
 #[test]

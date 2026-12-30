@@ -36,6 +36,22 @@ fn receipt(issuer: &SoftwareKey, space: Id) -> Vec<u8> {
 }
 
 fn receipt_until(issuer: &SoftwareKey, space: Id, until: u64) -> Vec<u8> {
+    receipt_with(
+        issuer,
+        space,
+        JOB,
+        until,
+        (LIMITS.max_people, LIMITS.max_bytes),
+    )
+}
+
+fn receipt_with(
+    issuer: &SoftwareKey,
+    space: Id,
+    job: Id,
+    until: u64,
+    (max_people, max_bytes): (u64, u64),
+) -> Vec<u8> {
     let record = cbor::encode(&Value::Map(vec![
         (1, Value::Text("mousse-spaces-assignment-v1".into())),
         (
@@ -50,14 +66,14 @@ fn receipt_until(issuer: &SoftwareKey, space: Id, until: u64) -> Vec<u8> {
         (
             8,
             Value::Map(vec![
-                (1, Value::Uint(LIMITS.max_people)),
-                (2, Value::Uint(LIMITS.max_bytes)),
+                (1, Value::Uint(max_people)),
+                (2, Value::Uint(max_bytes)),
             ]),
         ),
         (9, Value::Uint(1)),
         (10, Value::Uint(until)),
         (11, Value::Uint(1)),
-        (12, Value::Bytes(JOB.to_vec())),
+        (12, Value::Bytes(job.to_vec())),
     ]));
     SignedEnvelope::sign(record, issuer).encode()
 }
@@ -1242,6 +1258,35 @@ async fn revoke_endpoint_admin_op_revokes_durably_and_reports_outcomes() {
     let mut rf = Fields::decode(&retry).unwrap();
     assert_eq!(rf.uint(4).unwrap(), 0);
     assert_eq!(rf.uint(5).unwrap(), 1);
+    r.server.abort();
+    r.listener.abort();
+}
+
+/// Limits are stored as Plus signs them, never refused: none at all, the
+/// largest Plus sends for an unlimited Group, and anything between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stage_takes_any_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    let call = |body: Vec<u8>| {
+        let path = r.admin.clone();
+        async move { outcome(&admin_call(&path, &body).await.unwrap()) }
+    };
+    let until = now().unwrap() + 20_000;
+    let unlimited = i64::MAX as u64;
+    for (n, (people, bytes)) in [(0, 0), (0, 1 << 20), (10, 0), (unlimited, unlimited)]
+        .into_iter()
+        .enumerate()
+    {
+        let space = [0x60 + n as u8; 16];
+        let raw = receipt_with(&key(0x11), space, space, until, (people, bytes));
+        assert_eq!(call(stage(space, raw)).await, "staged", "{people} {bytes}");
+    }
+    // The issuer is still checked, whatever the limits.
+    let space = [0x70; 16];
+    let raw = receipt_with(&key(0x22), space, space, until, (0, 0));
+    assert_eq!(call(stage(space, raw)).await, "error:invalid_receipt");
+    assert_eq!(call(status(space)).await, "pending");
     r.server.abort();
     r.listener.abort();
 }

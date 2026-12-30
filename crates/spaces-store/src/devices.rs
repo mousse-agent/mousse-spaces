@@ -155,7 +155,6 @@ impl Service {
                         "INSERT INTO device_requests VALUES(?,?,?,?)",
                         params![id, member, key, expires],
                     )?;
-                    crate::limits::check_growth(&tx)?;
                     (id, expires)
                 }
             };
