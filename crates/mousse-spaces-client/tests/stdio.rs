@@ -10341,3 +10341,89 @@ async fn a_long_role_name_round_trips_only_for_hosts_that_opted_in() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// Send `op` and return its own reply, past any event pushed meanwhile
+/// (each opted-in watch may push `groups.changed` reason `uncapped`).
+fn reply_past_events(p: &mut Pipe, op: &str, input: &Value) -> Value {
+    p.write(op, input);
+    let id = p.1;
+    tokio::task::block_in_place(|| loop {
+        let frame = p.next_frame();
+        if frame["re"] == id {
+            break frame;
+        }
+    })
+}
+
+/// A host that sent a plain `hello` finds `groups.abilities` and
+/// `groups.uncapped` among the capabilities, and declares with the op, all
+/// in one session: the known names it takes (unknown ones dropped) are
+/// announced at the next watch and reported under `uncapped`; malformed
+/// input is refused and changes nothing; an empty list withdraws them at the
+/// next watch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_declares_abilities_with_the_op_and_the_next_watch_announces() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let general = hex::encode(g.general);
+    for marker in ["groups.abilities", "groups.uncapped"] {
+        assert!(
+            mousse_spaces_client::CAPABILITIES.contains(&marker),
+            "{marker}"
+        );
+    }
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watch = json!({"groupId":handle,"channelIds":[general],"uncapped":true});
+    let malformed = [
+        json!({}),
+        json!({"abilities": "bot-text-uncapped"}),
+        json!({"abilities": [1]}),
+        json!({"abilities": ["approvals-uncapped", null]}),
+        json!({"abilities": [], "more": true}),
+        json!(["bot-text-uncapped"]),
+    ];
+    let both = json!({"approvals": true, "botText": true});
+    let none = json!({"approvals": false, "botText": false});
+
+    // Both declared, one unknown name dropped: the next watch announces them.
+    let declared = reply_past_events(
+        &mut p,
+        "groups.abilities",
+        &json!({"abilities": ["bot-text-uncapped", "later-v9", "approvals-uncapped"]}),
+    );
+    assert_eq!(
+        declared["result"],
+        json!({"abilities": ["approvals-uncapped", "bot-text-uncapped"]}),
+        "{declared}"
+    );
+    let watched = reply_past_events(&mut p, "groups.watch", &watch);
+    assert_eq!(watched["result"]["uncapped"], both, "{watched}");
+
+    // Malformed input is refused, and what was declared stays as it was.
+    for bad in &malformed {
+        let refused = reply_past_events(&mut p, "groups.abilities", bad);
+        assert_eq!(refused["error"], "invalid_request", "{bad} {refused}");
+    }
+    let watched = reply_past_events(&mut p, "groups.watch", &watch);
+    assert_eq!(watched["result"]["uncapped"], both, "{watched}");
+
+    // An empty list, in the same session, withdraws both at the next watch.
+    let emptied = reply_past_events(&mut p, "groups.abilities", &json!({"abilities": []}));
+    assert_eq!(emptied["result"], json!({"abilities": []}), "{emptied}");
+    let watched = reply_past_events(&mut p, "groups.watch", &watch);
+    assert_eq!(watched["result"]["uncapped"], none, "{watched}");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
