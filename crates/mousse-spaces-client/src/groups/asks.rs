@@ -83,7 +83,9 @@ pub(crate) fn decode(data: Option<&[u8]>) -> Carried {
         };
         slips.push(raw);
     }
-    if f.finish().is_err() || slips.is_empty() || slips.len() > spaces_core::wire::MAX_MENTIONS {
+    // One slip per mentioned bot, and a reply may mention more than 32 in an
+    // epoch every reader's device declared able to read it (S1): any number.
+    if f.finish().is_err() || slips.is_empty() {
         return Carried::Malformed;
     }
     Carried::Asks(slips)
@@ -380,6 +382,12 @@ mod tests {
         let bad = pack(vec![(1, text(KIND)), (2, Value::Array(vec![text("x")]))]);
         assert_eq!(decode(Some(bad.as_slice())), Carried::Malformed);
         assert_eq!(decode(Some(encode(&[]).as_slice())), Carried::Malformed);
+        // A reply past 32 mentions carries a slip for each: all are taken.
+        let wide_asks = vec![slip(); 33];
+        assert_eq!(
+            decode(Some(encode(&wide_asks).as_slice())),
+            Carried::Asks(wide_asks)
+        );
     }
 
     #[test]

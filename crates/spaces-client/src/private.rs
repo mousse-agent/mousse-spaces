@@ -28,7 +28,9 @@ pub use spaces_seal::{ConversationKey, KeyRecord};
 use std::collections::BTreeMap;
 pub use wp::{Conversation, Replier};
 
-/// The most mentions one private reply carries.
+/// The most mentions this device writes into one private reply. Readers take
+/// any number (S1, `docs/groups-wire-caps.md` 8.1): a newer writer puts more
+/// only into an epoch whose every device declared `sealed-unbounded-v1`.
 const MENTIONS: usize = wire::MAX_MENTIONS;
 /// The longest sealed payload whose base64 still fits one message, with room
 /// for the AEAD tag and nonce.
@@ -154,7 +156,9 @@ fn unpayload(body: &[u8]) -> Result<Unsealed> {
         Some(_) => return Err(Error::Invalid),
     };
     f.finish()?;
-    if mentions.len() > MENTIONS || mentions.windows(2).any(|w| w[0] >= w[1]) {
+    // Any number, sorted and without repeats: the write cap is
+    // [`payload_with`]'s.
+    if mentions.windows(2).any(|w| w[0] >= w[1]) {
         return Err(Error::Invalid);
     }
     Ok((text, mentions, data))
@@ -672,6 +676,36 @@ mod tests {
             unpayload(&body).unwrap(),
             ("hello".into(), vec![[1; 16], [3; 16]], None)
         );
+    }
+
+    /// A payload as a newer writer seals it, with `n` mentions.
+    fn wide(n: u16) -> Vec<u8> {
+        let ids = (0..n)
+            .map(|i| {
+                let mut id = [0u8; 16];
+                id[..2].copy_from_slice(&i.to_be_bytes());
+                Bytes(id.to_vec())
+            })
+            .collect();
+        pack(vec![(1, Text("hi".into())), (2, Array(ids))])
+    }
+
+    #[test]
+    fn a_reply_with_more_mentions_than_this_device_writes_is_read() {
+        // This device still writes at most 32.
+        let many: Vec<Id> = (0..33u8).map(|i| [i; 16]).collect();
+        assert_eq!(payload("hi", many), Err(Error::Invalid));
+        // A newer writer's 33 or 320 are read, in order.
+        for n in [33, 320] {
+            let (_, mentions, _) = unpayload(&wide(n)).unwrap();
+            assert_eq!(mentions.len(), usize::from(n));
+        }
+        // Out of order or repeated is still refused.
+        let mut repeated = Fields::decode(&wide(2)).unwrap();
+        let mut ids = repeated.array(2).unwrap();
+        ids.push(ids[0].clone());
+        let body = pack(vec![(1, Text("hi".into())), (2, Array(ids))]);
+        assert_eq!(unpayload(&body), Err(Error::Invalid));
     }
 
     #[test]
