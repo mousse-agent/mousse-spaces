@@ -330,6 +330,8 @@ struct Plan {
     hold: Option<(usize, std::time::Duration)>,
     /// When it came, in Unix milliseconds.
     held: Option<u64>,
+    /// The answer at which to close a connection instead, counted the same way.
+    cut: Option<usize>,
 }
 
 #[allow(dead_code)]
@@ -367,7 +369,15 @@ impl Relay {
     pub fn hold(&self, answer: usize, time: std::time::Duration) {
         *self.plan.lock().unwrap() = Plan {
             hold: Some((answer, time)),
-            held: None,
+            ..Plan::default()
+        };
+    }
+
+    /// Close the next connection that gets to this answer, before passing it on.
+    pub fn cut(&self, answer: usize) {
+        *self.plan.lock().unwrap() = Plan {
+            cut: Some(answer),
+            ..Plan::default()
         };
     }
 
@@ -418,6 +428,9 @@ async fn pass(
                     answers += usize::from(std::mem::take(&mut asked));
                     let wait = {
                         let mut plan = plan.lock().unwrap();
+                        if plan.cut.take_if(|answer| *answer == answers).is_some() {
+                            return;
+                        }
                         let due = plan.hold.take_if(|(answer, _)| *answer == answers);
                         if due.is_some() {
                             let now = std::time::SystemTime::now();
