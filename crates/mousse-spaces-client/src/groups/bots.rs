@@ -1054,18 +1054,13 @@ fn reply_digest(text: &str, reply_to: Option<&[u8; 16]>, mentions: &[[u8; 16]]) 
     }
 }
 
-/// Bots a reply invokes at most: an annotation's mentions.
-const MAX_REPLY_MENTIONS: usize = 32;
-
-/// A reply's `mentions`: unique bot IDs, at most 32, never `bot` itself.
-/// Sorted, as the signed annotation keeps them.
+/// A reply's `mentions`: unique bot IDs, never `bot` itself, sorted. Any
+/// number: the client splits them between the annotation and the mentions
+/// extension (`Draft::sign`).
 fn reply_mentions(bot: &[u8; 16], mentions: Option<&[String]>) -> Result<Vec<[u8; 16]>> {
     let Some(mentions) = mentions else {
         return Ok(Vec::new());
     };
-    if mentions.len() > MAX_REPLY_MENTIONS {
-        return Err(INVALID);
-    }
     let mut ids = mentions
         .iter()
         .map(|m| fixed::<16>(m))
@@ -1286,6 +1281,16 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         }
         None => {
             let draft = conn.client().prepare_reply(channel, &req.text, mentions)?;
+            // Refused before anything is sent (update_required without
+            // unbounded-v1 for a list that needs the extension, limit for a
+            // frame too large): nothing is kept, so the same opId can be
+            // used again with a shorter list.
+            if let Err(e) = conn
+                .client()
+                .ready_reply(&draft, reply_to, authorization.as_deref())
+            {
+                return Err(conn.fail(e));
+            }
             let saved = Saved {
                 channel,
                 digest: kept,
@@ -1314,8 +1319,13 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         }
         Err(e) => {
             let failure = conn.fail(e);
-            // The server refused this reply: it never committed, so nothing is kept.
-            if matches!(failure.code(), "access_denied" | "invalid_request") {
+            // The server refused this reply, or it was refused here before
+            // it was sent: it never committed, so nothing is kept. Anything
+            // else may have committed, and keeps its row for a status read.
+            if matches!(
+                failure.code(),
+                "access_denied" | "invalid_request" | "update_required" | "limit"
+            ) {
                 db.execute(
                     "DELETE FROM bot_replies WHERE scope=? AND bot=? AND op_id=?",
                     params![req.group_id, bot, req.op_id],
@@ -1510,18 +1520,13 @@ mod tests {
             reply_mentions(&me, Some(ids(&[[2; 16], [1; 16]]).as_slice())),
             Ok(vec![[1; 16], [2; 16]])
         );
-        let max: Vec<[u8; 16]> = (10..10 + MAX_REPLY_MENTIONS as u8)
-            .map(|n| [n; 16])
-            .collect();
+        // Any number: past 32 the client puts the rest in the extension.
+        let many: Vec<[u8; 16]> = (10..=200u8).map(|n| [n; 16]).collect();
         assert_eq!(
-            reply_mentions(&me, Some(ids(&max).as_slice())).map(|v| v.len()),
-            Ok(32)
+            reply_mentions(&me, Some(ids(&many).as_slice())).map(|v| v.len()),
+            Ok(191)
         );
-        let over: Vec<[u8; 16]> = (10..=10 + MAX_REPLY_MENTIONS as u8)
-            .map(|n| [n; 16])
-            .collect();
         for bad in [
-            ids(&over),
             ids(&[me]),
             ids(&[[1; 16], [1; 16]]),
             vec![hex::encode([0xabu8; 16]).to_uppercase()],

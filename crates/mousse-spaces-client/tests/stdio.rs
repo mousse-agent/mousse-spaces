@@ -3258,20 +3258,18 @@ async fn a_bots_reply_invokes_the_bots_it_names_for_a_desktop_that_asks() {
     answer_everyone(&mut p, &handle, &second);
     let asked = mention(&mut p, &handle, &channel, &helper, "ask-1");
 
-    // Mentions are unique bot IDs, at most 32, never the bot itself.
+    // Mentions are unique bot IDs, never the bot itself.
     let reply = |op: &str, mentions: Value| {
         json!({"groupId":handle,"botId":helper,"opId":op,"channelId":channel,
             "text":"Second, over to you","replyTo":asked,"mentions":mentions})
     };
     // Uppercase with letters in it, whatever digits the random IDs have.
     let upper = hex::encode([0xabu8; 16]).to_uppercase();
-    let many: Vec<String> = (0..33u8).map(|n| hex::encode([n; 16])).collect();
     for bad in [
         json!([helper]),
         json!([second, second]),
         json!([upper]),
         json!(["00"]),
-        json!(many),
     ] {
         assert_eq!(
             p.call("groups.bots.reply", &reply("bad", bad.clone()))["error"],
