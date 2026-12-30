@@ -30,6 +30,7 @@ pub(crate) fn respond(
 ) -> Result<Vec<u8>> {
     let (floor_ok, roles_ok, unbounded) = (features.floor, features.roles, features.unbounded);
     let files_ok = features.files;
+    let parts_ok = features.parts;
     Ok(match kind {
         "channel.list" => {
             let (list, after, limit) = List::parse(kind, &r.body)?;
@@ -52,7 +53,7 @@ pub(crate) fn respond(
             let limit = count(&mut f, 3)?;
             f.finish()?;
             let mut page = session.history(channel, before, limit)?;
-            page.rows = fit(page.rows, |r| entry_size(r, unbounded, files_ok));
+            page.rows = fit(page.rows, |r| entry_size(r, unbounded, files_ok, parts_ok));
             // As for people: a client that cannot read a retention gap gets
             // a clear error, and one that can gets the floor.
             if page.floor > 0 && !floor_ok {
@@ -68,7 +69,7 @@ pub(crate) fn respond(
             let rows = page
                 .rows
                 .into_iter()
-                .map(|r| history_row(r, unbounded, files_ok))
+                .map(|r| history_row(r, unbounded, files_ok, parts_ok))
                 .collect();
             result.push((1, Array(rows)));
             pack(result)
@@ -135,6 +136,10 @@ pub(crate) fn respond(
                 .collect();
             result.push((1, Array(rows)));
             pack(result)
+        }
+        // A bot reads the long bodies of messages it can read (`parts-v1`).
+        "body.read" if parts_ok => {
+            crate::body::read(&r.body, |c, m, o| Ok(session.body_read(c, m, o, now)?))?
         }
         // A bot reads the files of a mention of it (`files-v1`), and never uploads.
         "file.read" if files_ok => {
@@ -247,15 +252,17 @@ fn bot_send_body(body: &[u8], unbounded: bool) -> Result<BotSend> {
 /// A person's `send`: the signed message, its annotation, from an
 /// `unbounded-v1` connection the mentions extension, and with `files-v1` the
 /// signed file record (field 3) with its upload IDs in record order (field
-/// 4). Fields 3 and 4 come together or not at all.
+/// 4). Fields 3 and 4 come together or not at all. With `parts-v1`, a long
+/// body's signed record (field 6) and its upload ID (field 7), together.
 type PersonSend = (
     Vec<u8>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<(Vec<u8>, Vec<spaces_core::Id>)>,
+    Option<(Vec<u8>, spaces_core::Id)>,
 );
 
-pub(crate) fn send_body(body: &[u8], unbounded: bool) -> Result<PersonSend> {
+pub(crate) fn send_body(body: &[u8], unbounded: bool, parts: bool) -> Result<PersonSend> {
     let mut f = Fields::decode(body)?;
     let signed = f.bytes(1)?;
     let meta = match f.optional(2) {
@@ -280,8 +287,15 @@ pub(crate) fn send_body(body: &[u8], unbounded: bool) -> Result<PersonSend> {
         _ => return Err(wire::Invalid.into()),
     };
     let extension = extension(&mut f, unbounded)?;
+    let long = match (f.optional(6), f.optional(7)) {
+        (None, None) => None,
+        (Some(Bytes(record)), Some(Bytes(upload))) if parts => {
+            Some((record, upload.try_into().map_err(|_| wire::Invalid)?))
+        }
+        _ => return Err(wire::Invalid.into()),
+    };
     f.finish()?;
-    Ok((signed, meta, extension, files))
+    Ok((signed, meta, extension, files, long))
 }
 
 /// The longest prefix of a page's rows whose signed bytes fit one reply
@@ -304,7 +318,12 @@ pub(crate) fn fit<T>(mut rows: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<T> {
 }
 
 /// Bytes a history row puts in a reply.
-pub(crate) fn entry_size(r: &spaces_store::Entry, unbounded: bool, files_ok: bool) -> usize {
+pub(crate) fn entry_size(
+    r: &spaces_store::Entry,
+    unbounded: bool,
+    files_ok: bool,
+    parts_ok: bool,
+) -> usize {
     r.signed.len()
         + r.meta.as_ref().map_or(0, Vec::len)
         + if unbounded {
@@ -317,12 +336,23 @@ pub(crate) fn entry_size(r: &spaces_store::Entry, unbounded: bool, files_ok: boo
         } else {
             0
         }
+        + if parts_ok {
+            r.body.as_ref().map_or(0, Vec::len)
+        } else {
+            0
+        }
 }
 
 /// One history row. Older clients read fields 1-3 and ignore the annotation;
 /// the mentions extension (field 5) goes only to an `unbounded-v1` reader and
-/// the file record (field 7) only to a connection with `files-v1`.
-pub(crate) fn history_row(r: spaces_store::Entry, unbounded: bool, files_ok: bool) -> wire::Value {
+/// the file record (field 7) only to a connection with `files-v1`, and a long
+/// body's record (field 6) only to one with `parts-v1`.
+pub(crate) fn history_row(
+    r: spaces_store::Entry,
+    unbounded: bool,
+    files_ok: bool,
+    parts_ok: bool,
+) -> wire::Value {
     let mut row = vec![
         (1, Uint(r.seq)),
         (2, Uint(r.committed)),
@@ -333,6 +363,9 @@ pub(crate) fn history_row(r: spaces_store::Entry, unbounded: bool, files_ok: boo
     }
     if let (true, Some(extension)) = (unbounded, r.extension) {
         row.push((5, Bytes(extension)));
+    }
+    if let (true, Some(body)) = (parts_ok, r.body) {
+        row.push((6, Bytes(body)));
     }
     if let (true, Some(files)) = (files_ok, r.files) {
         row.push((7, Bytes(files)));

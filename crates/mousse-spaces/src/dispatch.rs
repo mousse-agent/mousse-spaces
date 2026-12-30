@@ -416,6 +416,10 @@ pub(crate) struct Features {
     /// Files (`files-v1`): `file.*` frames, `send` fields 3 and 4, and the
     /// file record on history and mention rows.
     pub(crate) files: bool,
+    /// Long bodies (`parts-v1`, Stage L): `send` fields 6 and 7, `body.read`,
+    /// and the body record on history (6), live (8) and mention (11) rows.
+    /// Only with files, whose uploads carry the bytes.
+    pub(crate) parts: bool,
     /// The client declared `long-names-v1`: it reads names past the old
     /// limits. Any other gets them [`spaces_core::shortened`].
     pub(crate) long_names: bool,
@@ -1050,6 +1054,13 @@ impl Engine {
                             && names
                                 .iter()
                                 .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
+                        parts: crate::files::offered()
+                            && names
+                                .iter()
+                                .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES))
+                            && names
+                                .iter()
+                                .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PARTS)),
                         reactions: names.iter().any(
                             |n| matches!(n, Text(t) if t == wire::reactions::FEATURE_REACTIONS),
                         ),
@@ -1116,6 +1127,8 @@ impl Engine {
                 // Files, only where the store can raise its format floor.
                 if crate::files::offered() {
                     echoed.push(Text(wire::FEATURE_FILES.into()));
+                    // Long bodies ride files' uploads (Stage L), so only with them.
+                    echoed.push(Text(wire::FEATURE_PARTS.into()));
                 }
                 // Longer names are sent to and taken from this client.
                 if features.long_names {
@@ -1824,34 +1837,60 @@ impl Engine {
                         pack(result)
                     }
                     "send" => {
-                        let (signed, meta, extension, files) =
-                            crate::bot::send_body(&r.body, features.unbounded)?;
-                        let ack = match files {
-                            None => session.send_extended(
-                                &signed,
-                                meta.as_deref(),
-                                extension.as_deref(),
-                                now,
-                            )?,
-                            // Only a connection that negotiated files sends them.
-                            Some(_) if !features.files => {
-                                return Err(spaces_store::Error::Request.into())
+                        let (signed, meta, extension, files, body) =
+                            crate::bot::send_body(&r.body, features.unbounded, features.parts)?;
+                        if files.is_some() && !features.files {
+                            return Err(spaces_store::Error::Request.into());
+                        }
+                        let ack = match (files, body) {
+                            (files, Some((record, upload))) => {
+                                if files
+                                    .as_ref()
+                                    .is_some_and(|(r, _)| r.len() > wire::files::RECORD)
+                                {
+                                    return Err(spaces_store::Error::from(
+                                        spaces_core::Error::Limit,
+                                    )
+                                    .into());
+                                }
+                                session.send_body(
+                                    &signed,
+                                    meta.as_deref(),
+                                    extension.as_deref(),
+                                    files.as_ref().map(|(r, u)| (r.as_slice(), u.as_slice())),
+                                    &record,
+                                    upload,
+                                    now,
+                                )?
                             }
-                            // The format bound, and the only `limit` for files.
-                            Some((record, _)) if record.len() > wire::files::RECORD => {
-                                return Err(
-                                    spaces_store::Error::from(spaces_core::Error::Limit).into()
-                                )
-                            }
+                            (files, None) => match files {
+                                None => session.send_extended(
+                                    &signed,
+                                    meta.as_deref(),
+                                    extension.as_deref(),
+                                    now,
+                                )?,
+                                // Only a connection that negotiated files sends them.
+                                Some(_) if !features.files => {
+                                    return Err(spaces_store::Error::Request.into())
+                                }
+                                // The format bound, and the only `limit` for files.
+                                Some((record, _)) if record.len() > wire::files::RECORD => {
+                                    return Err(spaces_store::Error::from(
+                                        spaces_core::Error::Limit,
+                                    )
+                                    .into())
+                                }
 
-                            Some((record, uploads)) => session.send_files_with(
-                                &signed,
-                                meta.as_deref(),
-                                extension.as_deref(),
-                                &record,
-                                &uploads,
-                                now,
-                            )?,
+                                Some((record, uploads)) => session.send_files_with(
+                                    &signed,
+                                    meta.as_deref(),
+                                    extension.as_deref(),
+                                    &record,
+                                    &uploads,
+                                    now,
+                                )?,
+                            },
                         };
                         pack(vec![
                             (1, bytes(&ack.id)),
@@ -1882,6 +1921,10 @@ impl Engine {
                             body
                         }
                     }
+                    "body.read" if features.parts => {
+                        crate::body::read(&r.body, |c, m, o| Ok(session.body_read(c, m, o, now)?))?
+                    }
+                    "body.read" => return Err(spaces_store::Error::Request.into()),
                     "file.begin" | "file.part" | "file.read" if features.files => {
                         crate::files::respond(&session, kind, &r.body, now)?
                     }
@@ -1900,7 +1943,12 @@ impl Engine {
                         f.finish()?;
                         let mut page = session.history(channel, before, limit)?;
                         page.rows = crate::bot::fit(page.rows, |r| {
-                            crate::bot::entry_size(r, features.unbounded, features.files)
+                            crate::bot::entry_size(
+                                r,
+                                features.unbounded,
+                                features.files,
+                                features.parts,
+                            )
                         });
                         // A client that cannot read a page with a retention gap
                         // gets a clear error, never a page it rejects.
@@ -1917,7 +1965,14 @@ impl Engine {
                         let rows = page
                             .rows
                             .into_iter()
-                            .map(|r| crate::bot::history_row(r, features.unbounded, features.files))
+                            .map(|r| {
+                                crate::bot::history_row(
+                                    r,
+                                    features.unbounded,
+                                    features.files,
+                                    features.parts,
+                                )
+                            })
                             .collect();
                         result.push((1, Array(rows)));
                         pack(result)

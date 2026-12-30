@@ -2,6 +2,7 @@
 //! No cleartext upgrade or browser endpoint.
 mod admin;
 mod approvals;
+mod body;
 mod bot;
 mod dispatch;
 mod files;
@@ -1502,6 +1503,8 @@ fn served(kind: &str) -> bool {
             | "file.begin"
             | "file.part"
             | "file.read"
+            // Long bodies (`parts-v1`).
+            | "body.read"
             | "private.list"
             | "private.start"
             | "private.send"
