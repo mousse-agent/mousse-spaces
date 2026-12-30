@@ -723,6 +723,9 @@ impl super::approvals::Ports for ApprovalIo<'_, '_> {
         }
         Ok(Some(context))
     }
+    async fn uncapped(&mut self) -> bool {
+        super::abilities::uncapped(&mut self.io, super::abilities::APPROVALS_UNCAPPED).await
+    }
     async fn runner(&mut self, bot: &str) -> Result<Option<serde_json::Value>> {
         let Ok(id) = Self::id16(bot) else {
             return Ok(None);

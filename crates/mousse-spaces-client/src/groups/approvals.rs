@@ -1,5 +1,5 @@
 //! `groups.approvals.*`: the approval card, for the bot's owner alone
-//! (permissions plan Â§3 "The approval card", Â§7), matching desktop
+//! (permissions plan §3 "The approval card", §7), matching desktop
 //! `src/shared/groupPermissions.ts` and `src/mms/groups/approvals` at 2742782c.
 //!
 //! Profile-routed: no `groupId`. Every card lives in the owner's own sealed
@@ -35,6 +35,8 @@ pub(crate) const METHODS: [&str; 4] = [
 ];
 
 pub(crate) const DAY: u64 = 86_400_000;
+/// What older desktops read of a card: words and files past these go only
+/// where every device of the owner announced `approvals-uncapped`.
 const MAX_CHARS: usize = 4000;
 const MAX_FILES: usize = 10;
 
@@ -48,7 +50,7 @@ const NOT_AVAILABLE: Failure = Failure("not_available");
 /// or sent.
 const LIMIT: Failure = Failure("limit");
 
-// â€”â€”â€” Records: the sealed plaintext of owner-stream entries (desktop `OwnerRecord`) â€”â€”â€”
+// ——— Records: the sealed plaintext of owner-stream entries (desktop `OwnerRecord`) ———
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -314,6 +316,10 @@ pub(crate) trait Ports {
     /// The owner's personal bot `bot` as this device runs it, for a draft:
     /// its Mousse bot, key and runner. `None`: not run here for this owner.
     async fn runner(&mut self, bot: &str) -> Result<Option<Value>>;
+    /// Whether every device of this owner enrolled now announced
+    /// `approvals-uncapped` (`abilities`): only then may a card pass the old
+    /// caps. Any doubt: no.
+    async fn uncapped(&mut self) -> bool;
     /// Seal the reply under the conversation's epoch key and sign it with the
     /// bot's key: the encoded `wire::approvals::Publication`.
     async fn prepare(&mut self, delivery: &Delivery) -> Result<Vec<u8>>;
@@ -321,7 +327,7 @@ pub(crate) trait Ports {
     async fn publish(&mut self, publication: &[u8]) -> Result<Delivered>;
 }
 
-// â€”â€”â€” Digests: SHA-256 hex of canonical JSON (sorted keys, no spaces) â€”â€”â€”
+// ——— Digests: SHA-256 hex of canonical JSON (sorted keys, no spaces) ———
 
 fn canonical(v: &Value, out: &mut String) {
     match v {
@@ -366,7 +372,7 @@ fn random_id() -> Result<String> {
     ))
 }
 
-// â€”â€”â€” Plain text only â€”â€”â€”
+// ——— Plain text only ———
 
 fn hidden(c: char) -> bool {
     let n = c as u32;
@@ -411,8 +417,13 @@ fn empty(nothing: Nothing) -> Answer {
     }
 }
 
-fn answer_of(text: String, files: Vec<File>) -> Answer {
-    if files.len() > MAX_FILES || text.chars().count() > MAX_CHARS {
+/// Past the old caps unless `uncapped`: "too long".
+fn over_caps(text: &str, files: &[File]) -> bool {
+    files.len() > MAX_FILES || text.chars().count() > MAX_CHARS
+}
+
+fn answer_of(text: String, files: Vec<File>, uncapped: bool) -> Answer {
+    if !uncapped && over_caps(&text, &files) {
         return empty(Nothing::TooLong);
     }
     let named = |f: &File| {
@@ -434,7 +445,7 @@ fn answer_of(text: String, files: Vec<File>) -> Answer {
     }
 }
 
-// â€”â€”â€” Checks â€”â€”â€”
+// ——— Checks ———
 
 /// Every reader bound to exactly one membership; the asker, the owner and
 /// the bot among them.
@@ -733,7 +744,7 @@ fn agreement(raw: &Value) -> Result<Value> {
     Ok(v)
 }
 
-// â€”â€”â€” The engine â€”â€”â€”
+// ——— The engine ———
 
 pub(crate) struct Approvals<'p, P: Ports> {
     ports: &'p mut P,
@@ -1236,9 +1247,10 @@ impl<'p, P: Ports> Approvals<'p, P> {
             (row.answer.clone(), row.draft.clone())
         };
         if let Some(text) = r.text {
+            let over = text.chars().count() > MAX_CHARS;
             if answer.nothing.is_some()
                 || !visible_answer(&text)
-                || text.chars().count() > MAX_CHARS
+                || (over && !self.ports.uncapped().await)
                 || (text.trim().is_empty() && answer.files.is_empty())
             {
                 return Err(VOID);
@@ -1692,7 +1704,9 @@ impl<'p, P: Ports> Approvals<'p, P> {
             _ => return Err(NOT_AVAILABLE),
         }
         let (row, _) = self.live(row).await?;
-        let answer = answer_of(s.text, s.files);
+        // Asked only past the old caps: within them, nothing to check.
+        let uncapped = over_caps(&s.text, &s.files) && self.ports.uncapped().await;
+        let answer = answer_of(s.text, s.files, uncapped);
         let failed = answer.nothing.is_some();
         let mut next = row.clone();
         next.state = if failed { State::Nothing } else { State::Open };
@@ -1951,6 +1965,8 @@ mod tests {
         message: Option<usize>,
         /// Files are not carried (as `approval.publish` today): `limit`.
         no_files: bool,
+        /// Every device of the owner announced `approvals-uncapped`.
+        uncapped: bool,
     }
 
     fn fake() -> Fake {
@@ -2028,6 +2044,9 @@ mod tests {
                 }
             }
             Ok(self.contexts.get(request).cloned())
+        }
+        async fn uncapped(&mut self) -> bool {
+            self.uncapped
         }
         async fn runner(&mut self, bot: &str) -> Result<Option<Value>> {
             Ok(self
