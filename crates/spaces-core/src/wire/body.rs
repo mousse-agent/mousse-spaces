@@ -110,6 +110,22 @@ impl Body {
         Ok(body)
     }
 
+    /// The length and SHA-256 of a body record a server already verified
+    /// and stored, without its message.
+    pub fn stored(raw: &[u8]) -> Result<(u64, Hash)> {
+        let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
+        let mut f = Fields::decode(&env.record)?;
+        ensure(f.text(1)? == DOMAIN && f.uint(2)? == 1)?;
+        for n in 3..=6 {
+            f.bytes(n)?;
+        }
+        public(&mut f, 7)?;
+        let length = f.uint(8)?;
+        let sha256 = f.fixed(9)?;
+        f.finish()?;
+        Ok((length, sha256))
+    }
+
     /// Check the whole body a reader assembled, and that the lead-in it
     /// verified is that body's canonical one.
     pub fn check(&self, lead_in_text: &str, body: &[u8]) -> Result<String> {

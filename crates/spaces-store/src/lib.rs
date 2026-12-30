@@ -34,6 +34,7 @@ mod genesis;
 mod identity;
 mod limits;
 mod managed;
+mod message_body;
 mod message_files;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
 pub use genesis::{Authority as GroupAuthority, StoredGenesis, Transfer as OwnerTransfer};
@@ -42,6 +43,7 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, RosterPart,
     Settlement, StageReceipt, StageRequest,
 };
+pub use message_body::BodyBytes;
 pub use message_files::{files_floor_available, FileBytes, Upload, UPLOAD_TTL};
 pub use visibility::Changes as VisibilityChanges;
 mod owner;

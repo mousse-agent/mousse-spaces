@@ -26,8 +26,11 @@ pub(crate) const FLOOR_W: i64 = 1;
 /// Readers of files in channel messages (`files-v1`), the format that shipped
 /// after W: raised with the first stored file record.
 pub(crate) const FLOOR_FILES: i64 = 2;
+/// Readers of long message bodies (Stage L, `parts-v1`), the format that
+/// shipped after files: raised with the first stored body record.
+pub(crate) const FLOOR_L: i64 = 3;
 /// The highest floor this build reads.
-pub(crate) const READS: i64 = FLOOR_FILES;
+pub(crate) const READS: i64 = FLOOR_L;
 
 /// The file's base (with the rights mark) and floor.
 pub(crate) fn read(db: &Connection) -> Result<(i64, i64)> {
@@ -111,12 +114,14 @@ mod tests {
 
     #[test]
     fn this_build_reads_floors_up_to_its_own() {
-        // Floors 0 (legacy), 1 (W) and 2 (files), each on bases 1..=5.
-        for v in [1, 2, 3, 4, 5, 17, 18, 19, 20, 21, 33, 34, 35, 36, 37] {
+        // Floors 0 (legacy), 1 (W), 2 (files) and 3 (L), each on bases 1..=5.
+        for v in [
+            1, 2, 3, 4, 5, 17, 18, 19, 20, 21, 33, 34, 35, 36, 37, 49, 50, 51, 52, 53,
+        ] {
             assert!(readable(v), "{v}");
         }
-        // Bad bases, and floor 3 and up: formats that ship after files.
-        for v in [0, 6, 15, 16, 22, 32, 38, 49, 50, -1] {
+        // Bad bases, and floor 4 and up: formats that ship after L.
+        for v in [0, 6, 15, 16, 22, 32, 38, 48, 54, 65, 66, -1] {
             assert!(!readable(v), "{v}");
         }
         assert!(raise(&db(3), READS + 1).is_err());
