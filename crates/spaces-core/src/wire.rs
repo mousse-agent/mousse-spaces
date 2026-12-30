@@ -140,6 +140,10 @@ pub const FEATURE_BOT_ASKS: &str = "bot-asks-v1";
 /// ([`roles::RolePage`]); clients do not declare it. A client asks for pages
 /// only where it was echoed, and asks the whole list in one reply elsewhere.
 pub const FEATURE_ROLE_PAGES: &str = "role-pages";
+/// Echoed by every server that reads `private.devices` in pages
+/// ([`private::DevicesPage`]); clients do not declare it. A client asks for
+/// pages only where it was echoed, and for the whole list elsewhere.
+pub const FEATURE_PRIVATE_PAGES: &str = "private-pages";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
