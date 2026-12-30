@@ -659,6 +659,40 @@ fn a_retry_must_carry_the_same_annotation() {
     assert_eq!(build.mentions(0, 12).unwrap().len(), 1);
 }
 
+/// Owner decision 10 (`docs/groups-wire-caps.md`, Stage W): purging drops a
+/// person's annotation, so after retention an exact retry without it resolves
+/// to the original receipt and a byte-identical annotated retry is
+/// `id_conflict`, as before message identities.
+#[test]
+fn purged_annotated_retries_keep_todays_rules() {
+    let a = atlas();
+    let jo = a.person(JO);
+    let conflict = |r: spaces_store::Result<spaces_store::Ack>| matches!(r, Err(Policy(Conflict)));
+    let (raw, meta) = a.signed(a.message(JO, a.general, 1), JO, vec![a.build], None);
+    let ack = jo.send_with(&raw, meta.as_deref(), 1).unwrap();
+    let later = 3 * 86_400_000;
+    a.by(
+        MINA,
+        40,
+        SetRetention {
+            days: 1,
+            now: later,
+        },
+    )
+    .unwrap();
+    // The next write purges the message and its annotation.
+    let next = Message {
+        created: later,
+        ..a.message(JO, a.general, 2)
+    };
+    jo.send(&next.signed(&key(JO)).unwrap(), later).unwrap();
+    let page = jo.history_at(a.general, None, 12, later).unwrap();
+    assert_eq!((page.rows.len(), page.floor), (1, 1));
+    assert_eq!(jo.send_with(&raw, None, later).unwrap(), ack);
+    assert!(conflict(jo.send_with(&raw, meta.as_deref(), later)));
+    assert_eq!(jo.history_at(a.general, None, 12, later).unwrap().head, 2);
+}
+
 #[test]
 fn mention_cursors_are_never_reused_after_a_purge() {
     let a = atlas();
@@ -737,37 +771,28 @@ fn the_mention_head_separates_catch_up_from_live_mentions() {
 }
 
 #[test]
-fn storage_admission_counts_annotations_mentions_and_receipts() {
+fn usage_counts_annotations_mentions_and_receipts_past_any_budget() {
     use spaces_store::GroupLimits;
     let a = atlas();
     let build = a
         .store
         .bot(&proof(a.group, &key(BUILD), Login::Bot))
         .unwrap();
-    let limits = |version, max_bytes| GroupLimits {
-        version,
-        max_people: 10,
-        max_bytes,
-        read_only: false,
-    };
     let used = || a.store.usage(a.group).unwrap().logical_bytes;
     a.grant(a.build, 30);
     let start = used();
     let (raw, meta) = a.signed(a.message(JO, a.general, 1), JO, vec![a.build], None);
     let meta = meta.unwrap();
     let base = 169 + raw.len() as u64;
-    // The base message alone fits, but not with its annotation and mention.
-    a.store
-        .set_limits(a.group, limits(1, start + base))
-        .unwrap();
-    assert!(matches!(
-        a.person(JO).send_with(&raw, Some(&meta), 1),
-        Err(Policy(Limit))
-    ));
-    assert_eq!(a.person(MINA).history(a.general, None, 12).unwrap().head, 0);
-    assert_eq!(used(), start);
-
-    a.store.set_limits(a.group, limits(2, 1 << 20)).unwrap();
+    // A budget of only the base message, frozen: the annotated message and
+    // the bot's reply are still kept, and counted in full.
+    let tiny = GroupLimits {
+        version: 1,
+        max_people: 1,
+        max_bytes: start + base,
+        read_only: true,
+    };
+    a.store.set_limits(a.group, tiny).unwrap();
     a.person(JO).send_with(&raw, Some(&meta), 1).unwrap();
     // Message, annotation (message and bot IDs plus its bytes) and one mention.
     let annotated = start + base + 32 + meta.len() as u64 + 40;
@@ -778,6 +803,7 @@ fn storage_admission_counts_annotations_mentions_and_receipts() {
     let cost = 169 + reply.len() as u64 + 32 + reply_meta.len() as u64 + 80;
     build.send(&reply, &reply_meta, Some([1; 16]), 1).unwrap();
     assert_eq!(used(), annotated + cost);
+    assert_eq!(a.store.limits(a.group).unwrap(), Some(tiny));
 }
 
 // ---- Roles and the `answer` right (permissions plan, stage 3) ----------------
@@ -1712,4 +1738,72 @@ fn in_a_keeper_named_group_both_people_must_be_confirmed() {
     notes
         .send_answered(&raw, &meta, Some([2; 16]), Some(&mut all()), 1)
         .unwrap();
+}
+
+#[test]
+fn a_bot_reads_the_files_of_the_message_that_mentions_it_and_no_others() {
+    use sha2::{Digest, Sha256};
+    use spaces_core::wire::files::{File, MessageFiles};
+    let a = atlas();
+    let jo = a.person(JO);
+    let bytes = b"build log".to_vec();
+    let sha: [u8; 32] = Sha256::digest(&bytes).into();
+    let with_file = |id: u8, mentions: Vec<Id>| {
+        let up = jo
+            .file_begin(
+                a.design,
+                "log.txt",
+                "text/plain",
+                bytes.len() as u64,
+                sha,
+                1,
+            )
+            .unwrap();
+        jo.file_part(up.id, 0, &bytes, 1).unwrap();
+        let (raw, meta) = a.signed(a.message(JO, a.design, id), JO, mentions, None);
+        let file = File {
+            name: "log.txt".into(),
+            r#type: "text/plain".into(),
+            size: bytes.len() as u64,
+            sha256: sha,
+        };
+        let record = MessageFiles::for_message(&raw, vec![file], false)
+            .unwrap()
+            .signed_with(&key(JO))
+            .unwrap();
+        jo.send_files(&raw, meta.as_deref(), &record, &[up.id], 1)
+            .unwrap();
+        record
+    };
+    let asked = with_file(20, vec![a.build]);
+    with_file(21, vec![]);
+    let build = a
+        .store
+        .bot(&proof(a.group, &key(BUILD), Login::Bot))
+        .unwrap();
+    let rows = build.mentions(0, 12).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].files.as_deref(), Some(&asked[..]));
+    let now = 2;
+    let read = build.file_read(a.design, [20; 16], 0, 0, now).unwrap();
+    assert_eq!((read.data, read.more), (bytes.clone(), false));
+    // The message that did not ask it stays closed, though Build reads the
+    // channel's history.
+    assert!(denied(build.file_read(a.design, [21; 16], 0, 0, now)));
+    // In its history too, only the message that asked it carries its file
+    // record; the other one's file metadata stays hidden.
+    let seen = build.history(a.design, None, 12).unwrap();
+    let records: Vec<bool> = seen.rows.iter().map(|r| r.files.is_some()).collect();
+    assert_eq!(records.len(), 2);
+    let asked_row = seen
+        .rows
+        .iter()
+        .find(|r| r.files.is_some())
+        .expect("the mention's record");
+    assert_eq!(asked_row.files.as_deref(), Some(&asked[..]));
+    assert_eq!(records.iter().filter(|r| **r).count(), 1);
+    // History rows carry each record; a person reads both files.
+    let page = jo.history(a.design, None, 12).unwrap();
+    assert!(page.rows.iter().all(|r| r.files.is_some()));
+    assert!(jo.file_read(a.design, [21; 16], 0, 0, now).is_ok());
 }

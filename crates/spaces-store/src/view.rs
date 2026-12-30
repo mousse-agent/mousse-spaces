@@ -70,36 +70,109 @@ pub(super) fn revision(db: &Connection) -> Result<u64> {
     Ok(db.query_row("SELECT revision FROM space", [], |r| read_revision(r, 0))?)
 }
 
+/// Channels a person or bot can see: `general`, and those they are in.
+/// Both membership tables are keyed by channel first, so this is a lookup
+/// per channel.
+const VISIBLE: &str = "(c.is_general
+    OR EXISTS(SELECT 1 FROM channel_members WHERE channel_id=c.id AND member_id=?1)
+    OR EXISTS(SELECT 1 FROM channel_bots WHERE channel_id=c.id AND bot_id=?2))";
+
+/// A page of channels other than `general`, by name. The first page and
+/// the next ones are separate statements: a cursor that may be NULL would
+/// make SQLite read the name index from its start on every page.
+fn page_sql(continued: bool) -> String {
+    let from = if continued { "AND c.name>?3" } else { "" };
+    format!(
+        "SELECT c.id,c.name,c.is_general,c.creator FROM channels c
+         WHERE NOT c.is_general {from} AND {VISIBLE}
+         ORDER BY c.name LIMIT ?4"
+    )
+}
+
+fn one_sql() -> String {
+    format!(
+        "SELECT c.id,c.name,c.is_general,c.creator FROM channels c
+         WHERE c.id=?3 AND {VISIBLE}"
+    )
+}
+
 impl Principal {
-    pub(super) fn channels(&self, db: &Connection) -> Result<Vec<Channel>> {
-        let (member, bot, moderator) = match self {
+    fn ids(&self) -> (Option<Id>, Option<Id>, bool) {
+        match self {
             Self::Person { id, role, .. } => (Some(*id), None, role == "owner" || role == "admin"),
             Self::Bot(id) => (None, Some(*id), false),
-        };
+        }
+    }
+
+    fn row(&self, r: &Row<'_>) -> rusqlite::Result<Channel> {
+        let (member, _, moderator) = self.ids();
+        let general: bool = r.get(2)?;
+        let creator: Option<Id> = r.get(3)?;
+        Ok(Channel {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            general,
+            can_manage: !general && (moderator || (member.is_some() && member == creator)),
+        })
+    }
+
+    /// Every visible channel, `general` first and then by name.
+    pub(super) fn channels(&self, db: &Connection) -> Result<Vec<Channel>> {
+        let (member, bot, _) = self.ids();
         rows(
             db,
-            "SELECT id,name,is_general,creator FROM channels
-             WHERE is_general OR id IN (SELECT channel_id FROM channel_members WHERE member_id=?)
-                              OR id IN (SELECT channel_id FROM channel_bots WHERE bot_id=?)
-             ORDER BY is_general DESC,name",
+            &format!(
+                "SELECT c.id,c.name,c.is_general,c.creator FROM channels c WHERE {VISIBLE}
+                 ORDER BY c.is_general DESC,c.name"
+            ),
             params![member, bot],
-            |r| {
-                let general: bool = r.get(2)?;
-                let creator: Option<Id> = r.get(3)?;
-                Ok(Channel {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    general,
-                    can_manage: !general && (moderator || (member.is_some() && member == creator)),
-                })
-            },
+            |r| self.row(r),
         )
     }
 
+    /// Up to `take` visible channels after `after`, in the order of
+    /// [`Self::channels`]. It reads on from the cursor's name in the name
+    /// index, so paging to the end reads each channel once.
+    pub(super) fn channels_after(
+        &self,
+        db: &Connection,
+        after: Option<&Channel>,
+        take: usize,
+    ) -> Result<Vec<Channel>> {
+        let (member, bot, _) = self.ids();
+        let take = i64::try_from(take).map_err(|_| crate::Error::Invalid)?;
+        let mut out = Vec::new();
+        if after.is_none() {
+            out.extend(rows(
+                db,
+                "SELECT c.id,c.name,c.is_general,c.creator FROM channels c WHERE c.is_general",
+                [],
+                |r| self.row(r),
+            )?);
+        }
+        let left = take - out.len() as i64;
+        out.extend(match after.filter(|c| !c.general) {
+            Some(c) => rows(
+                db,
+                &page_sql(true),
+                params![member, bot, c.name, left],
+                |r| self.row(r),
+            )?,
+            None => rows(
+                db,
+                &page_sql(false).replace("?4", "?3"),
+                params![member, bot, left],
+                |r| self.row(r),
+            )?,
+        });
+        Ok(out)
+    }
+
+    /// One channel, if this principal can see it.
     pub(super) fn channel(&self, db: &Connection, id: Id) -> Result<Channel> {
-        self.channels(db)?
-            .into_iter()
-            .find(|c| c.id == id)
+        let (member, bot, _) = self.ids();
+        db.query_row(&one_sql(), params![member, bot, id], |r| self.row(r))
+            .optional()?
             .ok_or(Denied.into())
     }
 }
@@ -254,4 +327,49 @@ pub(super) fn selection(
         |r| r.get(0),
     )?;
     Ok((members, bots))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Service, SoftwareKey};
+
+    /// A page reads on from its cursor in the name index, and one channel is
+    /// found by its key: neither reads every channel or sorts them.
+    #[test]
+    fn a_page_and_one_channel_use_indexes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Service::open(root.path()).unwrap();
+        let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let g = store.create(&key, [1; 16], "Atlas", "Mina").unwrap();
+        let plan = |sql: &str| {
+            store
+                .with(g.group, |db| {
+                    let mut q = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let rows = q.query_map(params![g.owner, None::<Id>, "m", 24], |r| {
+                        r.get::<_, String>(3)
+                    })?;
+                    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+                .unwrap()
+        };
+        // A next page starts at its cursor: a range search, never a scan.
+        let next = plan(&page_sql(true));
+        assert!(
+            next.iter()
+                .any(|p| p.starts_with("SEARCH c USING INDEX") && p.contains("name>?")),
+            "{next:?}"
+        );
+        assert!(!next.iter().any(|p| p.starts_with("SCAN c")), "{next:?}");
+        assert!(!next.iter().any(|p| p.contains("TEMP B-TREE")), "{next:?}");
+        // The first page reads the index from its start, without sorting.
+        let first = plan(&page_sql(false));
+        assert!(first.iter().any(|p| p.contains("INDEX")), "{first:?}");
+        assert!(
+            !first.iter().any(|p| p.contains("TEMP B-TREE")),
+            "{first:?}"
+        );
+        let one = plan(&one_sql().replace("?3", "?4"));
+        assert!(one.iter().any(|p| p.starts_with("SEARCH c")), "{one:?}");
+    }
 }

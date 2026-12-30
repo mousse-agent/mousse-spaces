@@ -8,8 +8,20 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use spaces_core::{
     Command::{self, *},
     Error::*,
-    PublicKey, Selection, MAX_CHANNELS,
+    PublicKey, Selection,
 };
+
+/// The name rules a writer's commands get, by what names it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameRule {
+    /// The local operator, or a writer with `long-names-v1`: names are taken
+    /// as sent, of any length a name may have ([`spaces_core::read_label`]).
+    Whole,
+    /// A writer the server sends names shortened (no `long-names-v1`):
+    /// within the writer limits, and the shortened form of a longer Group,
+    /// channel or role name sent back keeps the whole name.
+    Shortened,
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Receipt {
@@ -20,8 +32,21 @@ pub struct Receipt {
 
 impl Session<'_> {
     pub fn apply(&self, op: Id, expected: u64, command: Command) -> Result<Receipt> {
-        // A rejected or stale decision must not undo observed expiry. The
-        // command below still rechecks authority and records its own receipt.
+        self.apply_named(op, expected, command, NameRule::Whole)
+    }
+
+    /// [`Self::apply`] under the name rules of `names`.
+    pub(crate) fn apply_named(
+        &self,
+        op: Id,
+        expected: u64,
+        command: Command,
+        names: NameRule,
+    ) -> Result<Receipt> {
+        // A rejected or stale decision must not undo observed expiry. Only
+        // what expired goes here, by index; the command below still
+        // rechecks authority, cleans up after the key it binds and records
+        // its own receipt.
         if let Issue { now, .. } | Decide { now, .. } = &command {
             self.transaction(TransactionBehavior::Immediate, |db, actor| {
                 if matches!(command, Decide { .. }) {
@@ -29,10 +54,10 @@ impl Session<'_> {
                 } else if !can_invite(db, &actor)? {
                     return Err(Denied.into());
                 }
-                prune(db, *now)
+                crate::exchange::prune_expired(db, *now, None)
             })?;
         }
-        self.resolve(op, expected, command, false)
+        self.resolve(op, expected, command, false, names)
     }
 
     pub(super) fn resolve(
@@ -41,6 +66,7 @@ impl Session<'_> {
         expected: u64,
         mut command: Command,
         receipt_only: bool,
+        names: NameRule,
     ) -> Result<Receipt> {
         let mode = if receipt_only {
             TransactionBehavior::Deferred
@@ -131,6 +157,10 @@ impl Session<'_> {
                 return Err(Denied.into());
             }
 
+            if names == NameRule::Shortened {
+                command.within_name_limits()?;
+                keep_long_names(db, &mut command)?;
+            }
             let intent = command.intent(expected)?;
             let member_intent = command.member_invite_intent(intent);
             let key = self.key.as_bytes().as_slice();
@@ -196,14 +226,25 @@ impl Session<'_> {
             }
             let next = expected.checked_add(1).ok_or(Limit)?;
             let stored_revision = i64::try_from(next).map_err(|_| Limit)?;
-            let limits = crate::limits::command_limits(db, &actor, &command)?;
 
+            // A command that binds a key cleans up only that key's requests;
+            // one that ends invitations or access sweeps them all.
+            let bound = match &command {
+                Admit { key, .. }
+                | RegisterBot { key, .. }
+                | RegisterBotFor { key, .. }
+                | RegisterPersonalBot { key, .. }
+                | ApproveBotWithKey { key, .. } => Some(*key),
+                ApproveDevice { applicant, .. } | Decide { applicant, approve: true, .. } => {
+                    Some(*applicant)
+                }
+                _ => None,
+            };
             let invalidates_enrollment = matches!(
                 command,
-                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | RegisterPersonalBot { .. } | WithdrawPersonalBot(_) | ApproveBot(_) | ApproveBotWithKey { .. } | RemoveMember(_) | RevokeDevice(_)
-                    | ApproveDevice { .. }
+                WithdrawPersonalBot(_) | ApproveBot(_) | RemoveMember(_) | RevokeDevice(_)
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
-                    | Decide { approve: true, .. } | DeleteGroup
+                    | DeleteGroup
             );
             // Ownership moves: the owner's term starts at this revision, and
             // the authenticated transfer is recorded with it (`genesis`).
@@ -312,6 +353,7 @@ impl Session<'_> {
                     db.execute("DELETE FROM channel_members WHERE member_id=?", [target])?;
                     db.execute("UPDATE channels SET creator=NULL WHERE creator=?", [target])?;
                     db.execute("UPDATE devices SET revoked=1 WHERE member_id=?", [target])?;
+                    crate::channel_prefs::forget_signer(db, "member_id=?", target)?;
                     // Their pending bots are withdrawn and stop counting toward the limit.
                     pending_table(db)?;
                     db.execute(
@@ -328,11 +370,13 @@ impl Session<'_> {
                         db.execute("DELETE FROM person_refs WHERE member_id=?", [target])?;
                     }
                     crate::read_state::clear(db, Some(target))?;
+                    crate::reactions::forget_member(db, target)?;
                     crate::rights::forget_member(db, target)?;
                     crate::private::forget_member(db, target)?;
                     crate::requests::forget_member(db, target)?;
                     crate::approvals::forget_member(db, target)?;
                     crate::owner::forget_member(db, target)?;
+                    crate::account::forget_member(db, target)?;
                     target
                 }
                 WithdrawPersonalBot(bot) => {
@@ -436,6 +480,7 @@ impl Session<'_> {
                         record_approval(db, id, applicant)?;
                         record_person(db, id, member)?;
                         crate::managed::record_invite_endpoint(db, id, member, dev_id, now)?;
+                        crate::exchange::forget_invite(db, invite)?;
                         member
                     } else {
                         changed(db.execute("UPDATE pending SET denied=1,display='' WHERE id=?", [id])?)?;
@@ -460,6 +505,8 @@ impl Session<'_> {
                     crate::devices::drop_requests_of(db, target)?;
                     crate::managed::record_device_revoked(db, target)?;
                     crate::private::forget_device(db, target)?;
+                    crate::account::device_revoked(db, target)?;
+                    crate::channel_prefs::forget_signer(db, "id=?", target)?;
                     target
                 }
                 SetAdmin { member, admin } => {
@@ -516,6 +563,8 @@ impl Session<'_> {
                     db.execute("DELETE FROM pending_bots", [])?;
                     // Bot reply receipts count toward usage; the replies are gone.
                     crate::bots::forget_receipts(db)?;
+                    // Uploads not yet sent; attached files went with their messages.
+                    crate::message_files::forget(db)?;
                     // A hosted roster lists no one, not even the structural
                     // owner row; its delete trigger bumps the roster sequence.
                     let tracked: bool = db.query_row(
@@ -528,6 +577,7 @@ impl Session<'_> {
                         db.execute("UPDATE stage SET state='deleted',purge_ms=(SELECT until FROM departures WHERE actor=?)", [self.key.as_bytes().as_slice()])?;
                     }
                     crate::read_state::clear(db, None)?;
+                    crate::account::forget_all(db)?;
                     self.group
                 }
                 SetRetention { days, now } => {
@@ -560,13 +610,23 @@ impl Session<'_> {
                     bot
                 }
                 Create(spec) => save_channel(db, id, None, spec)?,
-                Update(channel, spec) => save_channel(db, id, Some(channel), spec)?,
+                Update(channel, spec) => {
+                    // Whoever is taken out loses their reactions there.
+                    let before = crate::reactions::channel_readers(db, channel)?;
+                    let saved = save_channel(db, id, Some(channel), spec)?;
+                    crate::reactions::forget_left_channel(db, channel, &before)?;
+                    saved
+                }
             };
+            if let Some(key) = bound {
+                crate::exchange::forget_applicant(db, key.as_bytes().as_slice())?;
+            }
             if invalidates_enrollment {
                 prune(db, 0)?;
                 crate::devices::prune(db, 0)?;
             }
             db.execute("UPDATE space SET revision=?", [stored_revision])?;
+            crate::visibility::prune(db, next)?;
             if owner_moved {
                 crate::genesis::set_owner_term(db, next)?;
                 let (previous, successor, acceptance, accepting) = transfer.ok_or(Denied)?;
@@ -587,9 +647,6 @@ impl Session<'_> {
                 "INSERT INTO receipts VALUES(?,?,?,?,?)",
                 params![key, op, intent, result, stored_revision],
             )?;
-            if let Some(limits) = limits {
-                limits.check(db)?;
-            }
             Ok(Receipt {
                 group: self.group,
                 id: result,
@@ -685,14 +742,6 @@ pub(crate) fn disable_orphans(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn capacity(db: &Connection, query: &str, max: usize) -> Result<()> {
-    let count: i64 = db.query_row(query, [], |r| r.get(0))?;
-    if usize::try_from(count).map_err(|_| crate::Error::Invalid)? >= max {
-        return Err(Limit.into());
-    }
-    Ok(())
-}
-
 pub(super) fn new_key(db: &Connection, key: PublicKey) -> Result<()> {
     let used: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM devices WHERE pub=?1
@@ -728,7 +777,6 @@ fn save_channel(db: &Connection, actor: Id, current: Option<Id>, spec: Selection
         db.execute("DELETE FROM channel_bots WHERE channel_id=?", [channel])?;
         channel
     } else {
-        capacity(db, "SELECT count(*) FROM channels", MAX_CHANNELS)?;
         let channel = random_id()?;
         db.execute(
             "INSERT INTO channels(id,name,is_general,creator) VALUES(?,?,0,?)",
@@ -847,4 +895,45 @@ impl Session<'_> {
             Ok((rows.collect::<rusqlite::Result<_>>()?, revision))
         })
     }
+}
+
+/// A writer that reads names shortened (no `long-names-v1`) sends back the
+/// shortened form of a longer name when it edits something else about a
+/// Group, channel or role: keep the whole name. Any other name it sends is
+/// taken as it is.
+fn keep_long_names(db: &Connection, command: &mut Command) -> Result<()> {
+    use spaces_core::{read_label, rights::MAX_ROLE_NAME, shortened, MAX_LABEL_CHARS};
+    let (sent, current, limit) = match command {
+        Rename(name) => {
+            let current = db
+                .query_row("SELECT name FROM space", [], |r| r.get::<_, String>(0))
+                .optional()?;
+            (name, current, MAX_LABEL_CHARS)
+        }
+        Update(channel, selection) => {
+            let current = db
+                .query_row("SELECT name FROM channels WHERE id=?", [&*channel], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            (&mut selection.name, current, MAX_LABEL_CHARS)
+        }
+        SaveRole { role, name, .. } if crate::rights::marked(db)? => {
+            let current = db
+                .query_row("SELECT name FROM roles WHERE id=?", [&*role], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            (name, current, MAX_ROLE_NAME)
+        }
+        _ => return Ok(()),
+    };
+    if let Some(current) = current {
+        if current.chars().count() > limit
+            && read_label(sent).is_ok_and(|s| s == shortened(&current, limit))
+        {
+            *sent = current;
+        }
+    }
+    Ok(())
 }

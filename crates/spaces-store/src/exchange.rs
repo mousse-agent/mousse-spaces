@@ -1,19 +1,32 @@
 //! The listener owns challenges and creator provisioning. No remote path
 //! accepts an acting member id, a local key file, or an arbitrary store command.
 use crate::{
-    apply::{capacity, new_key},
-    files, random_id, Connection, Created, Error, Id, Principal, Receipt, Result, Service, Session,
+    apply::new_key, files, random_id, Connection, Created, Error, Id, NameRule, Principal, Receipt,
+    Result, Service, Session,
 };
 use rusqlite::{
     params, OptionalExtension,
     TransactionBehavior::{Deferred, Immediate},
 };
 use spaces_core::{
-    wire::{directory, Action, Login, Message, Mutation, Pending, PendingState, Proof, MAX},
+    wire::{
+        directory, identity::Records, Action, Login, Message, Mutation, Pending, PendingState,
+        Proof, MAX,
+    },
     Command,
     Error::*,
     PublicKey, Selection,
 };
+
+/// Signed records a send carries besides its lead-in and v1 annotation.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Extra<'a> {
+    /// `mousse-spaces-message-mentions-v1`.
+    pub extension: Option<&'a [u8]>,
+    /// Always refused: a `mousse-spaces-message-files-v1` record comes with its
+    /// uploads through `Session::send_files`, which fills the identity's slot.
+    pub files: Option<&'a [u8]>,
+}
 
 fn integer(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| Limit.into())
@@ -90,6 +103,85 @@ pub(super) fn set_permissions(db: &Connection, channels: bool, invites: bool) ->
     )?;
     // Delete dependent requests and invitations before authority can return.
     prune(db, 0)
+}
+
+/// What a request or a page cleans up: requests and invitations that have
+/// expired, by the expiry index, and the caller's own requests once its key
+/// is bound. Each costs what it removes. The rest of [`prune`] runs at the
+/// commands that end an invitation or bind a key, and reads skip what it
+/// would remove until then.
+pub(super) fn prune_expired(db: &Connection, now: u64, applicant: Option<&[u8]>) -> Result<()> {
+    if !supports_enrollment(db)? {
+        return Ok(());
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS invites_by_expiry ON invites(expires);
+         CREATE INDEX IF NOT EXISTS pending_by_applicant ON pending(applicant);",
+    )?;
+    let doomed = "SELECT p.id FROM pending p JOIN invites i ON i.id=p.invite WHERE i.expires<=?1
+        UNION ALL SELECT id FROM pending WHERE applicant=?2
+            AND (EXISTS(SELECT 1 FROM devices WHERE pub=?2) OR EXISTS(SELECT 1 FROM bots WHERE pub=?2))";
+    let args = params![integer(now)?, applicant];
+    for refs in ["pending_person_refs", "pending_endpoint_refs"] {
+        if crate::bots::has_table(db, refs)? {
+            db.execute(
+                &format!("DELETE FROM {refs} WHERE pending IN ({doomed})"),
+                args,
+            )?;
+        }
+    }
+    db.execute(&format!("DELETE FROM pending WHERE id IN ({doomed})"), args)?;
+    db.execute("DELETE FROM invites WHERE expires<=?", [integer(now)?])?;
+    Ok(())
+}
+
+/// A page of open join requests by ID. A next page is its own statement:
+/// with a cursor that may be NULL, SQLite would read the pages before it
+/// again.
+pub(crate) fn pending_page_sql(continued: bool) -> String {
+    let from = if continued { "AND p.id>?3" } else { "" };
+    format!(
+        "SELECT p.id,p.applicant,p.display,i.expires FROM pending p
+        JOIN live_invites i ON p.invite=i.id WHERE NOT p.denied AND i.expires>?1
+        AND NOT EXISTS(SELECT 1 FROM devices WHERE pub=p.applicant)
+        AND NOT EXISTS(SELECT 1 FROM bots WHERE pub=p.applicant)
+        {from} ORDER BY p.id LIMIT ?2"
+    )
+}
+
+/// A key was just bound to a device or bot: its join and device requests go,
+/// by the applicant indexes, instead of a sweep of every request.
+pub(crate) fn forget_applicant(db: &Connection, key: &[u8]) -> Result<()> {
+    if supports_enrollment(db)? {
+        db.execute_batch("CREATE INDEX IF NOT EXISTS pending_by_applicant ON pending(applicant);")?;
+        forget_pending(db, "applicant=?", key)?;
+    }
+    if crate::bots::has_table(db, "device_requests")? {
+        db.execute("DELETE FROM device_requests WHERE applicant=?", [key])?;
+    }
+    Ok(())
+}
+
+/// An invitation was used up: it goes with its requests and denials.
+pub(crate) fn forget_invite(db: &Connection, invite: Id) -> Result<()> {
+    forget_pending(db, "invite=?", &invite)?;
+    db.execute("DELETE FROM invites WHERE id=?", [invite])?;
+    Ok(())
+}
+
+fn forget_pending(db: &Connection, which: &str, arg: &[u8]) -> Result<()> {
+    for refs in ["pending_person_refs", "pending_endpoint_refs"] {
+        if crate::bots::has_table(db, refs)? {
+            db.execute(
+                &format!(
+                    "DELETE FROM {refs} WHERE pending IN (SELECT id FROM pending WHERE {which})"
+                ),
+                [arg],
+            )?;
+        }
+    }
+    db.execute(&format!("DELETE FROM pending WHERE {which}"), [arg])?;
+    Ok(())
 }
 
 // Call inside a write transaction. Registered keys can never apply again,
@@ -291,6 +383,19 @@ impl Service {
         signed: &[u8],
         now: u64,
     ) -> Result<Created> {
+        self.create_signed_as(proof, creator, signed, now, NameRule::Whole)
+    }
+
+    /// [`Self::create_signed`] under the name rules of `names`: a
+    /// [`NameRule::Shortened`] creator stays within the writer limits.
+    pub fn create_signed_as(
+        &self,
+        proof: &Proof,
+        creator: PublicKey,
+        signed: &[u8],
+        now: u64,
+        names: NameRule,
+    ) -> Result<Created> {
         if !matches!(proof.login(), Login::Creator) || proof.actor() != creator {
             return Err(Denied.into());
         }
@@ -298,6 +403,10 @@ impl Service {
         let Action::Create(owner) = mutation.action else {
             return Err(Denied.into());
         };
+        let over = |n: &str| n.chars().count() > spaces_core::MAX_LABEL_CHARS;
+        if names == NameRule::Shortened && (over(&owner.name) || over(&owner.display)) {
+            return Err(spaces_core::Error::InvalidName.into());
+        }
         self.bootstrap(
             (creator, owner.device, Some(owner.intent(mutation.op))),
             mutation.op,
@@ -386,7 +495,12 @@ impl Service {
     /// }
     /// ```
     pub fn remote(&self, proof: &Proof) -> Result<RemoteSession<'_>> {
-        if !matches!(proof.login(), Login::Open) {
+        // A redeemed device ticket opens a session like `Login::Open`; every
+        // request still looks its device up again.
+        if !matches!(
+            proof.login(),
+            Login::Open | Login::DeviceTicket(_) | Login::AccountOpen(_)
+        ) {
             return Err(Denied.into());
         }
         let group = proof.group().ok_or(Denied)?;
@@ -445,7 +559,7 @@ impl Service {
             let first = lookup(db, invite, key)?;
             if first != Lookup::None && !matches!(first, Lookup::Unknown) {
                 let tx = db.transaction_with_behavior(Immediate)?;
-                prune(&tx, now)?;
+                prune_expired(&tx, now, Some(key))?;
                 let found = lookup(&tx, invite, key)?;
                 tx.commit()?;
                 return Ok(found);
@@ -480,8 +594,8 @@ pub(crate) fn pending_request(
         // Check the caller's authority before any write; on failure the
         // transaction rolls back with nothing changed.
         live()?;
-        prune(&tx, now)?;
         let key = applicant.as_bytes().as_slice();
+        prune_expired(&tx, now, Some(key))?;
         let row: Option<(bool, Id)> = tx
             .query_row(
                 "SELECT denied,invite FROM pending WHERE id=? AND applicant=?",
@@ -586,7 +700,7 @@ pub(crate) fn request_join(
         let cleanup = db.transaction_with_behavior(Immediate)?;
         // Not even the prune runs once the caller's authority has ended.
         live()?;
-        prune(&cleanup, now)?;
+        prune_expired(&cleanup, now, Some(applicant.as_bytes().as_slice()))?;
         // The lease can end while pruning; then nothing is committed.
         live()?;
         cleanup.commit()?;
@@ -624,15 +738,11 @@ pub(crate) fn request_join(
             Some((id, prior, false)) if prior == display => id,
             Some(_) => return Err(Denied.into()),
             None => {
-                capacity(&tx, "SELECT count(*) FROM pending WHERE NOT denied", 4096)?;
-                // Never evict a denial to make room for another applicant.
-                capacity(&tx, "SELECT count(*) FROM pending", 8192)?;
                 let id = random_id()?;
                 tx.execute(
                     "INSERT INTO pending(id,invite,applicant,display) VALUES(?,?,?,?)",
                     params![id, invite, key, display],
                 )?;
-                crate::limits::check_growth(&tx)?;
                 id
             }
         };
@@ -677,6 +787,10 @@ pub struct Entry {
     pub signed: Vec<u8>,
     /// The signed mentions and bot annotation, if the author sent one.
     pub meta: Option<Vec<u8>>,
+    /// The signed mentions extension (`wire::mentions`), if the author sent one.
+    pub extension: Option<Vec<u8>>,
+    /// The signed file record (`files-v1`), if the message has files.
+    pub files: Option<Vec<u8>>,
 }
 pub struct Page {
     /// Sequences up to this one are purged or hidden by retention.
@@ -690,6 +804,60 @@ pub struct Page {
 pub struct RemoteSession<'a>(pub(crate) Session<'a>);
 
 impl RemoteSession<'_> {
+    /// Files (`files-v1`): see [`Session::file_begin`].
+    pub fn file_begin(
+        &self,
+        channel: Id,
+        name: &str,
+        r#type: &str,
+        size: u64,
+        sha256: spaces_core::wire::Hash,
+        now: u64,
+    ) -> Result<crate::Upload> {
+        self.0.file_begin(channel, name, r#type, size, sha256, now)
+    }
+    pub fn file_part(
+        &self,
+        upload: Id,
+        offset: u64,
+        data: &[u8],
+        now: u64,
+    ) -> Result<crate::Upload> {
+        self.0.file_part(upload, offset, data, now)
+    }
+    pub fn file_read(
+        &self,
+        channel: Id,
+        message: Id,
+        index: u64,
+        offset: u64,
+        now: u64,
+    ) -> Result<crate::FileBytes> {
+        self.0.file_read(channel, message, index, offset, now)
+    }
+    pub fn send_files(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        self.0.send_files(signed, meta, record, uploads, now)
+    }
+    pub fn send_files_with(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        self.0
+            .send_files_with(signed, meta, extension, record, uploads, now)
+    }
+
     /// See [`Session::private_marks`].
     pub fn private_marks(&self) -> Result<Vec<crate::PrivateMark>> {
         self.0.private_marks()
@@ -865,7 +1033,17 @@ impl RemoteSession<'_> {
     }
 
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
-        self.0.apply_signed(signed, now)
+        self.0.signed_command(signed, Some(now), NameRule::Whole)
+    }
+
+    /// [`Self::apply_signed`] under the name rules of `names`.
+    pub fn apply_signed_as(
+        &self,
+        signed: &[u8],
+        now: u64,
+        names: NameRule,
+    ) -> Result<(Receipt, Action)> {
+        self.0.signed_command(signed, Some(now), names)
     }
 
     /// How many people and bots the Group has or had: no selection it ever
@@ -884,11 +1062,64 @@ impl RemoteSession<'_> {
     }
 
     pub fn command_status(&self, signed: &[u8]) -> Result<(Receipt, Action)> {
-        self.0.signed_command(signed, None)
+        self.0.signed_command(signed, None, NameRule::Whole)
+    }
+
+    /// [`Self::command_status`] under the name rules of `names`.
+    pub fn command_status_as(&self, signed: &[u8], names: NameRule) -> Result<(Receipt, Action)> {
+        self.0.signed_command(signed, None, names)
     }
 
     pub fn send(&self, signed: &[u8], now: u64) -> Result<Ack> {
         self.0.send(signed, now)
+    }
+
+    /// See [`Session::reactions`].
+    pub fn reactions(
+        &self,
+        channel: Id,
+        messages: &[Id],
+        now: u64,
+    ) -> Result<Vec<crate::Reactions>> {
+        self.0.reactions(channel, messages, now)
+    }
+
+    /// See [`Session::react`].
+    pub fn react(
+        &self,
+        channel: Id,
+        message: Id,
+        emoji: Option<&str>,
+        now: u64,
+    ) -> Result<Option<crate::Reactions>> {
+        self.0.react(channel, message, emoji, now)
+    }
+
+    /// See [`Session::reaction_rows`].
+    pub fn reaction_rows(
+        &self,
+        channel: Id,
+        message: Id,
+        skip: u64,
+        take: u64,
+        now: u64,
+    ) -> Result<Option<crate::ReactionRows>> {
+        self.0.reaction_rows(channel, message, skip, take, now)
+    }
+
+    /// See [`Session::reaction_head`].
+    pub fn reaction_head(&self) -> Result<u64> {
+        self.0.reaction_head()
+    }
+
+    /// See [`Session::reaction_changes`].
+    pub fn reaction_changes(
+        &self,
+        channels: &[Id],
+        after: u64,
+        limit: u64,
+    ) -> Result<Vec<crate::ReactionChange>> {
+        self.0.reaction_changes(channels, after, limit)
     }
 
     /// Messages after `after` in ascending order, for live delivery. Access
@@ -903,14 +1134,40 @@ impl RemoteSession<'_> {
             .transaction(Deferred, |db, _| crate::view::revision(db))
     }
 
-    /// Every channel ID currently visible to this session, sorted.
-    pub fn visible_channel_ids(&self) -> Result<Vec<Id>> {
-        self.0.visible_channel_ids()
+    /// The channel IDs visible to this session, sorted, or `None` past `most`.
+    pub fn visible_channel_ids(&self, most: usize) -> Result<Option<Vec<Id>>> {
+        self.0.visible_channel_ids(most)
+    }
+
+    /// See [`Session::visibility_floor`].
+    pub fn visibility_floor(&self) -> Result<u64> {
+        self.0.visibility_floor()
+    }
+
+    /// See [`Session::visibility_changes`].
+    pub fn visibility_changes(
+        &self,
+        since: u64,
+        upto: Option<u64>,
+        after: Option<Id>,
+    ) -> Result<Option<crate::VisibilityChanges>> {
+        self.0.visibility_changes(since, upto, after)
     }
 
     /// Send with a signed annotation carrying bot mentions.
     pub fn send_with(&self, signed: &[u8], meta: Option<&[u8]>, now: u64) -> Result<Ack> {
         self.0.send_with(signed, meta, now)
+    }
+
+    /// Send with the annotation and the mentions extension (Stage W).
+    pub fn send_extended(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.0.send_extended(signed, meta, extension, now)
     }
 
     /// Look up a message this device already sent, by ID. Never sends.
@@ -943,13 +1200,13 @@ impl Session<'_> {
         }
         self.transaction(Immediate, |db, actor| {
             moderator(actor)?;
-            prune(db, now)?;
-            let mut query = db.prepare(
-                "SELECT p.id,p.applicant,p.display,i.expires FROM pending p
-                JOIN live_invites i ON p.invite=i.id WHERE NOT p.denied AND i.expires>?1
-                AND (?2 IS NULL OR p.id>?2) ORDER BY p.id LIMIT ?3",
-            )?;
-            let mut rows = query.query(params![integer(now)?, after, integer(limit)?])?;
+            prune_expired(db, now, None)?;
+            // A key bound since it asked is no longer waiting.
+            let mut query = db.prepare(&pending_page_sql(after.is_some()))?;
+            let mut rows = match after {
+                Some(after) => query.query(params![integer(now)?, integer(limit)?, after])?,
+                None => query.query(params![integer(now)?, integer(limit)?])?,
+            };
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 out.push(Pending {
@@ -965,10 +1222,15 @@ impl Session<'_> {
     }
 
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
-        self.signed_command(signed, Some(now))
+        self.signed_command(signed, Some(now), NameRule::Whole)
     }
 
-    fn signed_command(&self, signed: &[u8], execute_at: Option<u64>) -> Result<(Receipt, Action)> {
+    pub(crate) fn signed_command(
+        &self,
+        signed: &[u8],
+        execute_at: Option<u64>,
+        names: NameRule,
+    ) -> Result<(Receipt, Action)> {
         let member = self.transaction(Deferred, |_, actor| match actor {
             Principal::Person { id, .. } => Ok(id),
             _ => Err(Denied.into()),
@@ -1090,8 +1352,8 @@ impl Session<'_> {
         };
         let expected = m.revision.ok_or(Denied)?;
         let receipt = match execute_at {
-            Some(_) => self.apply(m.op, expected, command)?,
-            None => self.resolve(m.op, expected, command, true)?,
+            Some(_) => self.apply_named(m.op, expected, command, names)?,
+            None => self.resolve(m.op, expected, command, true, names)?,
         };
         Ok((receipt, m.action))
     }
@@ -1158,14 +1420,137 @@ impl Session<'_> {
         authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
+        self.send_records(
+            signed,
+            meta,
+            Extra::default(),
+            reply_to,
+            answers,
+            authorization,
+            now,
+        )
+    }
+
+    /// A send with the mentions extension (`wire::mentions`, Stage W): the
+    /// mentions beyond the annotation's, bound to it. The server accepts one
+    /// only from a connection that declared `unbounded-v1`.
+    pub fn send_extended(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        let extra = Extra {
+            extension,
+            files: None,
+        };
+        self.send_records(signed, meta, extra, None, None, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_records(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extra: Extra<'_>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_full(
+            signed,
+            meta,
+            extra,
+            None,
+            reply_to,
+            answers,
+            authorization,
+            now,
+        )
+    }
+
+    /// A person's send with files (`files-v1`): the signed file record and
+    /// the upload IDs in record order. The message commits only when every
+    /// upload is complete and matches its entry; else nothing does. A retry
+    /// with the same message and the same record answers the first receipt;
+    /// with another record (or none) it is `id_conflict`.
+    pub fn send_files(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_files_with(signed, meta, None, record, uploads, now)
+    }
+
+    /// [`Self::send_files`] with the mentions extension (Stage W) too.
+    pub fn send_files_with(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        let extra = Extra {
+            extension,
+            files: None,
+        };
+        let files = Some((record, uploads));
+        self.send_full(signed, meta, extra, files, None, None, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_full(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extra: Extra<'_>,
+        files: Option<(&[u8], &[Id])>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        // A files record comes only with its uploads, through `send_files`.
+        if extra.files.is_some() {
+            return Err(Denied.into());
+        }
+        // The files record fills the identity's files slot (`files-v1`).
+        let record = files.map(|(record, _)| record);
+        let records = Records::of(meta, extra.extension, None, record).map_err(|_| Denied)?;
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
         if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
         }
+        let files = files
+            .map(|(record, uploads)| {
+                crate::message_files::Attach::verify(record, uploads, &m, digest)
+            })
+            .transpose()?;
+        let files_digest = files
+            .as_ref()
+            .map(|f| spaces_core::wire::files::MessageFiles::digest(f.signed))
+            .transpose()
+            .map_err(|_| Error::Request)?;
         let annotation = meta
             .map(|raw| spaces_core::wire::legacy::meta(raw, &m, digest))
             .transpose()
             .map_err(|_| Denied)?;
+        // An extension extends an annotation and never repeats its mentions.
+        let extension = match (extra.extension, meta, &annotation) {
+            (None, ..) => None,
+            (Some(raw), Some(meta), Some(a)) => Some(
+                spaces_core::wire::mentions::Mentions::verify(raw, &m, digest, meta, a)
+                    .map_err(|_| Denied)?,
+            ),
+            _ => return Err(Denied.into()),
+        };
         let bot = annotation.as_ref().and_then(|a| a.bot);
         self.transaction(Immediate, |db, actor| {
             let stored_author = crate::bots::stored_author(db, &actor, self.key, m.member, bot)?;
@@ -1177,7 +1562,9 @@ impl Session<'_> {
             // twice. Check it before the tombstone, which has no annotation.
             if let Principal::Bot(me) = actor {
                 if let Some((hash, ack)) = crate::bots::receipt(db, me, m.id)? {
-                    if hash != digest {
+                    if !crate::identity::retry_matches(db, m.id, &digest, &records, || {
+                        Ok(hash == digest)
+                    })? {
                         return Err(Conflict.into());
                     }
                     return Ok(ack);
@@ -1209,8 +1596,15 @@ impl Session<'_> {
                     return Err(Denied.into());
                 }
                 // The annotation is part of the message's identity: a retry
-                // that adds, drops or changes it never commits silently.
-                if hash != digest || crate::bots::stored_meta(db, &m, digest)? != annotation {
+                // that adds, drops or changes it never commits silently. An
+                // extended message compares its full identity instead.
+                if !crate::identity::retry_matches(db, m.id, &digest, &records, || {
+                    Ok(hash == digest && crate::bots::stored_meta(db, &m, digest)? == annotation)
+                })? {
+                    return Err(Conflict.into());
+                }
+                // So is the file record. D5: joins #152's identity as slot(files).
+                if crate::message_files::stored_digest(db, m.id)? != files_digest {
                     return Err(Conflict.into());
                 }
                 return Ok(Ack {
@@ -1240,14 +1634,16 @@ impl Session<'_> {
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;
             }
+            if let Some(x) = &extension {
+                crate::bots::check_mentions(db, m.channel, &x.mentions)?;
+            }
             // A backward clock adjustment cannot invalidate an authorized retry.
             if m.created > now.saturating_add(120_000) {
                 return Err(Denied.into());
             }
-            // Only a host policy bounds retained messages, by their signed
-            // bytes and metadata. Expired messages free room first.
+            // Retention is what bounds retained messages: expired ones go
+            // with each send.
             crate::retention::purge(db, now)?;
-            let policy = crate::limits::current(db)?;
             let seq = crate::retention::head(db, m.channel)?
                 .checked_add(1)
                 .ok_or(Limit)?;
@@ -1268,8 +1664,12 @@ impl Session<'_> {
             if let (Some(a), Some(raw)) = (&annotation, meta) {
                 crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?, root)?;
             }
-            if let Some(policy) = policy {
-                policy.check(db)?;
+            if let (Some(x), Some(raw)) = (&extension, extra.extension) {
+                crate::bots::record_extension(db, x, raw, &actor)?;
+            }
+            crate::identity::record(db, m.id, &digest, &records)?;
+            if let Some(files) = &files {
+                crate::message_files::attach(db, &actor, &m, files, now)?;
             }
             Ok(Ack {
                 id: m.id,
@@ -1301,9 +1701,11 @@ impl Session<'_> {
             // them. The floor is a prefix, shared with live delivery.
             let floor = crate::retention::floor(db, channel, now)?;
             let mut q = db.prepare(&format!(
-                "SELECT seq,committed,signed,{} FROM messages
+                "SELECT seq,committed,signed,{},{},{} FROM messages
                 WHERE channel=? AND seq<? AND seq>? ORDER BY seq DESC LIMIT ?",
-                crate::bots::meta_column(db)?
+                crate::bots::meta_column(db)?,
+                crate::bots::extension_column(db)?,
+                crate::message_files::record_column_for(db, "messages", &actor)?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1318,6 +1720,8 @@ impl Session<'_> {
                     committed: counter(r.get(1)?)?,
                     signed: r.get(2)?,
                     meta: r.get(3)?,
+                    extension: r.get(4)?,
+                    files: r.get(5)?,
                 });
             }
             Ok(Page {
@@ -1339,9 +1743,11 @@ impl Session<'_> {
             // Never deliver a message that retention purged or hides.
             let floor = crate::retention::floor(db, channel, now)?;
             let mut q = db.prepare(&format!(
-                "SELECT seq,committed,signed,{} FROM messages
+                "SELECT seq,committed,signed,{},{},{} FROM messages
                 WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
-                crate::bots::meta_column(db)?
+                crate::bots::meta_column(db)?,
+                crate::bots::extension_column(db)?,
+                crate::message_files::record_column_for(db, "messages", &actor)?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1355,6 +1761,8 @@ impl Session<'_> {
                     committed: counter(r.get(1)?)?,
                     signed: r.get(2)?,
                     meta: r.get(3)?,
+                    extension: r.get(4)?,
+                    files: r.get(5)?,
                 });
             }
             Ok(Page {

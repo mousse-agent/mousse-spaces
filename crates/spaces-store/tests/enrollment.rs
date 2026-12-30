@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 use spaces_core::{
     wire::{Action, Challenge, Frame, Login, Mutation, Pending, PendingState, Proof},
     Command,
-    Error::{Denied, Limit},
+    Error::Denied,
     Id,
 };
 use spaces_store::{Error::Policy, Lookup, Service, SoftwareKey};
@@ -367,7 +367,7 @@ fn permission_receipts_bind_both_flags_and_cannot_restore_member_invites() {
     assert_eq!(local.view().unwrap().revision, 6);
 }
 
-// Reach the open application limit and one below the combined limit in nine statements.
+// 5,120 open requests and 4,095 denials over 1,024 invites, in ten statements.
 fn fill(db: &mut Connection, keep: Id) {
     let tx = db.transaction().unwrap();
     tx.execute_batch(
@@ -376,15 +376,15 @@ fn fill(db: &mut Connection, keep: Id) {
          SELECT randomblob(16),(SELECT issuer FROM invites LIMIT 1),80 FROM seq;",
     )
     .unwrap();
-    for byte in 2..=9 {
-        let denied = byte >= 6;
+    for byte in 40..=48 {
+        let denied = byte >= 45;
         tx.execute(
             "INSERT INTO pending(id,invite,applicant,display,denied)
              SELECT randomblob(16),id,?1,'Jo',?2 FROM invites WHERE ?3 OR id<>?4",
             params![
                 key(byte).public_key().as_bytes().as_slice(),
                 denied,
-                byte != 9,
+                byte != 48,
                 keep
             ],
         )
@@ -394,7 +394,7 @@ fn fill(db: &mut Connection, keep: Id) {
 }
 
 #[test]
-fn live_limits_preserve_pending_retries_denials_and_signed_receipts() {
+fn any_number_of_requests_wait_and_go_with_their_invites() {
     let root = tempfile::tempdir().unwrap();
     let mut service = Service::open(root.path()).unwrap();
     let owner = key(1);
@@ -420,13 +420,14 @@ fn live_limits_preserve_pending_retries_denials_and_signed_receipts() {
     let invite = issued.id;
     drop(service);
     fill(&mut offline(root.path(), group), invite);
-    assert_eq!(enrollment_rows(root.path(), group), (1024, 8191));
+    // Past the old limits of 4,096 open and 8,192 in all.
+    assert_eq!(enrollment_rows(root.path(), group), (1024, 9215));
 
     let service = Service::open(root.path()).unwrap();
     let remote = service.remote(&open()).unwrap();
     assert_eq!(remote.apply_signed(&first, 2).unwrap().0, issued);
     let next = join(group, &key(10), invite);
-    assert!(matches!(service.request_join(&next, 2), Err(Policy(Limit))));
+    let accepted = service.request_join(&next, 2).unwrap();
     let jo = join(group, &key(2), invite);
     let pending = service.request_join(&jo, 2).unwrap();
     assert_eq!(service.request_join(&jo, 3).unwrap().id, pending.id);
@@ -436,16 +437,19 @@ fn live_limits_preserve_pending_retries_denials_and_signed_receipts() {
         remote.apply_signed(&decision(3, pending, true), 3),
         Err(Policy(Denied))
     ));
-    let accepted = service.request_join(&next, 3).unwrap();
+    assert_eq!(service.request_join(&next, 3).unwrap().id, accepted.id);
     let second = service
         .request_join(&join(group, &key(3), invite), 3)
         .unwrap();
     remote.apply_signed(&decision(3, second, false), 3).unwrap();
-    // 4,095 open and 4,097 denied. Do not evict a denial for a new key.
+    // 5,121 open and 4,097 denied, and a new key still asks.
     let other = join(group, &key(11), invite);
+    let asked = service.request_join(&other, 4).unwrap();
+    // An invite nobody issued is still refused.
+    let stranger = join(group, &key(12), [9; 16]);
     assert!(matches!(
-        service.request_join(&other, 4),
-        Err(Policy(Limit))
+        service.request_join(&stranger, 4),
+        Err(Policy(Denied))
     ));
     drop(service);
 
@@ -453,11 +457,13 @@ fn live_limits_preserve_pending_retries_denials_and_signed_receipts() {
     let remote = service.remote(&open()).unwrap();
     assert!(matches!(service.request_join(&jo, 5), Err(Policy(Denied))));
     assert_eq!(service.request_join(&next, 5).unwrap().id, accepted.id);
-    // The other 1,023 invites expire exactly at 80, freeing both budgets.
+    // The other 1,023 invites expire exactly at 80, and their requests and
+    // denials with them.
     remote
         .apply_signed(&sign(4, Action::Invite(120)), 80)
         .unwrap();
     let sibling = service.request_join(&other, 80).unwrap();
+    assert_eq!(sibling.id, asked.id);
     let decide = decision(5, accepted, true);
     let approved = remote.apply_signed(&decide, 80).unwrap().0;
     drop(service);

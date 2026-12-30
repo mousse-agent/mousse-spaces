@@ -22,6 +22,8 @@ mod channel_selections;
 mod devices;
 #[path = "standalone_roundtrip/directory.rs"]
 mod directory;
+#[path = "standalone_roundtrip/files.rs"]
+mod files;
 #[path = "standalone_roundtrip/interrupted.rs"]
 mod interrupted;
 #[path = "standalone_roundtrip/large_rosters.rs"]
@@ -34,14 +36,22 @@ mod legacy;
 mod lifecycle;
 #[path = "standalone_roundtrip/live.rs"]
 mod live;
+#[path = "standalone_roundtrip/long_names.rs"]
+mod long_names;
 #[path = "standalone_roundtrip/management.rs"]
 mod management;
 #[path = "standalone_roundtrip/many_devices.rs"]
 mod many_devices;
+#[path = "standalone_roundtrip/no_caps.rs"]
+mod no_caps;
 #[path = "standalone_roundtrip/public.rs"]
 mod public;
+#[path = "standalone_roundtrip/reactions.rs"]
+mod reactions;
 #[path = "standalone_roundtrip/side_by_side.rs"]
 mod side_by_side;
+#[path = "standalone_roundtrip/unbounded.rs"]
+mod unbounded;
 
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
@@ -90,11 +100,32 @@ impl Keys {
         self.serve(addr, root, Default::default()).await
     }
 
+    /// A server from before Stage W: no `unbounded-v1` echo (tests only).
+    async fn start_legacy(&self, root: &Path) -> Running {
+        self.serve_with(
+            "127.0.0.1:0".parse().unwrap(),
+            root,
+            Default::default(),
+            true,
+        )
+        .await
+    }
+
     async fn serve(
         &self,
         addr: SocketAddr,
         root: &Path,
         live: mousse_spaces::LiveLimits,
+    ) -> Running {
+        self.serve_with(addr, root, live, false).await
+    }
+
+    async fn serve_with(
+        &self,
+        addr: SocketAddr,
+        root: &Path,
+        live: mousse_spaces::LiveLimits,
+        legacy: bool,
     ) -> Running {
         let signing = key(1);
         let server = Server::bind(
@@ -108,6 +139,11 @@ impl Keys {
         .await
         .unwrap()
         .with_live_limits(live);
+        let server = if legacy {
+            server.without_unbounded_echo()
+        } else {
+            server
+        };
         let endpoint = Endpoint::pinned(
             server.address().unwrap(),
             self.ca.clone(),

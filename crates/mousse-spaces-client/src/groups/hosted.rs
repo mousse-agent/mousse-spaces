@@ -169,7 +169,7 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
         return Err(Failure("unsupported"));
     }
     let op: Id = fixed(&req.op_id)?;
-    let label = |s: &str| !s.trim().is_empty() && s.len() <= 256;
+    let label = |s: &str| !s.trim().is_empty() && s.len() <= spaces_core::MAX_LABEL_BYTES;
     if !label(&req.name) || !label(&req.display_name) {
         return Err(INVALID);
     }

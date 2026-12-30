@@ -110,7 +110,7 @@ pub(super) fn empty(db: &Connection) -> Result<bool> {
 pub(super) fn format(db: &Connection, app: i64) -> Result<()> {
     let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
     if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != app
-        || !(version == 1 || (app == 0x4d535043 && matches!(version, 2..=5)))
+        || !(version == 1 || (app == 0x4d535043 && crate::version::readable(version)))
     {
         return Err(Error::Invalid);
     }
@@ -122,6 +122,13 @@ fn verify_catalog(db: &Connection) -> Result<()> {
     db.prepare("SELECT id,actor,op,intent,ready FROM groups")?;
     Ok(())
 }
+
+/// Tests only: a test that starts child processes holds this for writing
+/// while they run. Until a child calls `exec`, it holds a copy of every open
+/// file, the service lock's too, so a lock taken in that window by another
+/// test of this binary would find it held. Taking a lock waits for it.
+#[cfg(test)]
+pub(crate) static SPAWNING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 pub(super) fn lock(root: &Path) -> Result<File> {
     if !check(root, true)? || check(&root.join("space.sqlite"), false)? {
@@ -135,6 +142,8 @@ pub(super) fn lock(root: &Path) -> Result<File> {
         .read(true)
         .write(true)
         .open(path)?;
+    #[cfg(test)]
+    let _spawning = SPAWNING.read().unwrap_or_else(|e| e.into_inner());
     lock.try_lock().map_err(|_| Error::Busy)?;
     Ok(lock)
 }

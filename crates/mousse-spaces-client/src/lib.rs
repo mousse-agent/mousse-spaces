@@ -41,6 +41,7 @@ impl From<Error> for Failure {
             Error::Trust => Self("trust_failed"),
             Error::Limit => FULL,
             Error::Stale => Self("stale_revision"),
+            Error::InvalidName => Self("invalid_name"),
             Error::Busy => Self("busy"),
             Error::Conflict => Self("id_conflict"),
             Error::Pairing => Self("pairing_failed"),
@@ -49,7 +50,13 @@ impl From<Error> for Failure {
             Error::ReadersNotReady => Self("readers_not_ready"),
             Error::ReadersChanged => Self("readers_changed"),
             Error::Blocked => Self("blocked_address"),
+            Error::Request => INVALID,
+            Error::Gone => Self("gone"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
+            // Named refusals reach only `groups.account`, which keeps them
+            // (`groups::account`); every other operation answers as before.
+            Error::Account(_) => DENIED,
+            Error::Unsupported => Self("unsupported"),
             _ => Self("unavailable"),
         }
     }
@@ -215,6 +222,13 @@ pub enum Operation {
     Open,
     #[serde(rename = "groups.send")]
     Send,
+    /// Files in channel messages (`files-v1`).
+    #[serde(rename = "groups.files.begin")]
+    FilesBegin,
+    #[serde(rename = "groups.files.part")]
+    FilesPart,
+    #[serde(rename = "groups.files.read")]
+    FilesRead,
     #[serde(rename = "groups.invite")]
     Invite,
     #[serde(rename = "groups.pending.list")]
@@ -227,6 +241,10 @@ pub enum Operation {
     ChannelCreate,
     #[serde(rename = "groups.channels.update")]
     ChannelUpdate,
+    #[serde(rename = "groups.reactions")]
+    Reactions,
+    #[serde(rename = "groups.react")]
+    React,
     #[serde(rename = "groups.history")]
     History,
     #[serde(rename = "groups.permissions")]
@@ -265,8 +283,14 @@ pub enum Operation {
     PassSupply,
     #[serde(rename = "groups.issuers.set")]
     IssuersSet,
+    /// The host reads names past the old limits (`long-names-v1`).
+    #[serde(rename = "groups.names")]
+    Names,
     #[serde(rename = "groups.devices")]
     Devices,
+    /// Account devices: registration, tickets and sign-out.
+    #[serde(rename = "groups.account")]
+    Account,
     /// The private servers a person added from links: list and remove.
     #[serde(rename = "groups.servers.list")]
     ServersList,
@@ -336,7 +360,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 121] = [
+pub const CAPABILITIES: [&str; 129] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -394,6 +418,10 @@ pub const CAPABILITIES: [&str; 121] = [
     "groups.send",
     "groups.send.mentions",
     "groups.send.recoverable",
+    // Files (`files-v1`); `groups.features` lists them per Group.
+    "groups.files.begin",
+    "groups.files.part",
+    "groups.files.read",
     "groups.invite",
     "groups.pending.list",
     "groups.pending.decide",
@@ -401,6 +429,9 @@ pub const CAPABILITIES: [&str; 121] = [
     "groups.channels.create",
     "groups.channels.update",
     "groups.history",
+    // Per Group only where its server echoed `reactions-v1` (`groups.features`).
+    "groups.reactions",
+    "groups.react",
     "groups.permissions",
     "groups.join.preview",
     "groups.join",
@@ -415,6 +446,7 @@ pub const CAPABILITIES: [&str; 121] = [
     "groups.watch.resume",
     "groups.unwatch",
     "groups.devices",
+    "groups.account",
     "groups.servers.list",
     "groups.servers.remove",
     "groups.server.review",
@@ -448,6 +480,13 @@ pub const CAPABILITIES: [&str; 121] = [
     "groups.hosted.sync",
     "groups.hosted.clear",
     "groups.reply.parts",
+    // Every `groups.watch` reply carries `limits: {unbounded, longBody}`, and a
+    // send past the old caps goes where that connection's server allows it
+    // (docs/groups-wire-caps.md 9.3). One name for Stages W and L.
+    "groups.limits",
+    // `groups.names {"long":true}`: the host reads names of any length, and
+    // connections opened from then on declare `long-names-v1`.
+    "groups.names",
     "groups.request.parts",
     "groups.owner.publication.lookup",
     "groups.owner.publication.commit",
@@ -500,6 +539,12 @@ impl Profile {
         let _ = tokio::time::timeout(Duration::from_secs(20), all).await;
     }
 
+    /// The Group handle a watch of `handle` runs under: a discovered hosted
+    /// Group's listed handle names its binding once this device enrolled.
+    pub fn watched_handle(&self, handle: &str) -> String {
+        groups::bound_handle(self, handle)
+    }
+
     /// Start a `groups.watch`: subscribe to channels of one Group from their
     /// current heads. Drive the returned [`Watch`] for `groups.changed` events.
     pub async fn watch(&mut self, input: &str) -> Result<(Value, Watch)> {
@@ -542,6 +587,10 @@ pub fn runner_asked(input: &str) -> bool {
         .is_some_and(|v| v.get("includeRunner").is_some())
 }
 
+/// Desktops refuse a capability list longer than this.
+const MAX_CAPABILITIES: usize = 128;
+const _: () = assert!(CAPABILITIES.len() <= MAX_CAPABILITIES);
+
 #[cfg(test)]
 mod runner_tests {
     #[test]
@@ -553,5 +602,61 @@ mod runner_tests {
             r#"{"groupId":"g","botId":"b","includeRunner":false}"#
         ));
         assert!(!super::runner_asked(r#"{"groupId":"g","botId":"b"}"#));
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::CAPABILITIES;
+
+    /// The joined list with files and reactions, as a desktop without the
+    /// raised limit reads it at startup: the exact count, still within 128.
+    #[test]
+    fn files_and_reactions_together_still_fit_every_desktop() {
+        for name in [
+            "groups.files.begin",
+            "groups.files.part",
+            "groups.files.read",
+            "groups.reactions",
+            "groups.react",
+        ] {
+            let found = CAPABILITIES.iter().filter(|n| **n == name).count();
+            assert_eq!(found, 1, "{name}");
+        }
+        assert_eq!(CAPABILITIES.len(), 128);
+        assert!(CAPABILITIES.len() <= super::MAX_CAPABILITIES);
+    }
+
+    /// docs/groups-wire-caps.md 9.3-9.4: one name for both stages, in the
+    /// format every desktop accepts, and within the 128 names older desktops
+    /// take, files and reactions included.
+    #[test]
+    fn groups_limits_is_one_name_within_the_desktop_budget() {
+        let limits = CAPABILITIES.iter().filter(|c| **c == "groups.limits");
+        assert_eq!(limits.count(), 1);
+        assert!(!CAPABILITIES
+            .iter()
+            .any(|c| c.contains("unbounded") || c.contains("long") || c.contains('-')));
+        assert!(CAPABILITIES.len() <= 128, "{}", CAPABILITIES.len());
+        let mut unique = CAPABILITIES.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), CAPABILITIES.len());
+        for c in CAPABILITIES {
+            let mut parts = c.split('.');
+            assert_eq!(parts.next(), Some("groups"), "{c}");
+            assert!(c.len() <= 64, "{c}");
+            for part in parts {
+                let mut chars = part.chars();
+                assert!(
+                    chars.next().is_some_and(|ch| ch.is_ascii_lowercase()),
+                    "{c}"
+                );
+                assert!(
+                    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'),
+                    "{c}"
+                );
+            }
+        }
     }
 }

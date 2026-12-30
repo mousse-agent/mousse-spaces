@@ -1,6 +1,13 @@
 //! Local, synchronous service. The caller controls a private data root.
 //! A local session requires a private key. Remote sessions require a verified
 //! socket proof and current membership in the selected Group.
+mod account;
+#[cfg(any(test, feature = "test-verifier"))]
+pub use account::testing;
+pub use account::{
+    AccountVerifier, Endpoint, Last, Linked, ListEvidence, ListRefusal, NetVerifier, Redemption,
+    Refusal as AccountRefusal, Revoked, Unavailable, CHALLENGE_LIFETIME, COMPUTER, GRACE,
+};
 mod apply;
 mod approvals;
 pub use approvals::{Release, Releaser};
@@ -20,38 +27,56 @@ pub use private::{
 mod departure;
 pub use departure::Departed;
 mod channel_prefs;
+mod clock;
 mod exchange;
 mod files;
 mod genesis;
+mod identity;
 mod limits;
 mod managed;
+mod message_files;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
 pub use genesis::{Authority as GroupAuthority, StoredGenesis, Transfer as OwnerTransfer};
 pub use limits::{GroupLimits, GroupUsage};
 pub use managed::{
-    Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
-    StageReceipt, StageRequest,
+    Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, RosterPart,
+    Settlement, StageReceipt, StageRequest,
 };
+pub use message_files::{files_floor_available, FileBytes, Upload, UPLOAD_TTL};
+pub use visibility::Changes as VisibilityChanges;
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
 mod private;
+mod reactions;
+pub use reactions::{
+    group_rows as group_reaction_rows, Change as ReactionChange, Reactions, RowPage as ReactionRows,
+};
 mod read_state;
 mod recovery;
 mod retention;
 mod rights;
 pub use rights::Answers;
 #[cfg(test)]
+mod disk_full_tests;
+#[cfg(test)]
+mod long_names_tests;
+#[cfg(test)]
+mod prune_tests;
+#[cfg(test)]
 mod side_by_side;
+mod unread;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
 mod usage;
+mod version;
 mod view;
+mod visibility;
 
-pub use apply::{PendingBot, Receipt};
+pub use apply::{NameRule, PendingBot, Receipt};
 pub use view::{Bot, Channel, Info, Person, Roster, View};
 
 pub use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use spaces_core::{bootstrap_hash, label, Error::*, Id, PublicKey};
+use spaces_core::{bootstrap_hash, read_label, Error::*, Id, PublicKey};
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -80,8 +105,82 @@ pub enum Error {
     /// nothing was stored. It may be retried with the same bytes.
     #[error("unconfirmed")]
     Unconfirmed,
+    /// An account-device action or login refused by name; nothing was stored.
+    #[error(transparent)]
+    Account(account::Refusal),
+    /// A file request the caller can fix: a bad name, type, size or offset,
+    /// a hash mismatch, or a send naming an upload that is not complete.
+    /// Nothing was stored.
+    #[error("invalid_request")]
+    Request,
+    /// The upload expired, or the message (and so its files) is gone.
+    #[error("gone")]
+    Gone,
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// A full disk or a failing one: SQLite's `SQLITE_FULL` or `SQLITE_IOERR`,
+    /// or a file operation that failed with a disk-full, quota, or I/O error.
+    /// A failure inside a transaction rolls back; one during a post-commit
+    /// flush or sync leaves the outcome unknown, so retry the same operation.
+    pub fn is_disk_fault(&self) -> bool {
+        use rusqlite::ErrorCode::{DiskFull, SystemIoFailure};
+        match self {
+            Self::Storage(rusqlite::Error::SqliteFailure(e, _)) => {
+                matches!(e.code, DiskFull | SystemIoFailure)
+            }
+            Self::Io(e) => is_disk_io(e),
+            _ => false,
+        }
+    }
+}
+
+fn is_disk_io(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // EIO, ENOSPC, EDQUOT.
+        matches!(code, 5 | 28 | 122)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        // EIO, ENOSPC, EDQUOT.
+        matches!(code, 5 | 28 | 69)
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL, ERROR_IO_DEVICE.
+        matches!(code, 39 | 112 | 1117)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        windows,
+    )))]
+    {
+        let _ = code;
+        false
+    }
+}
 
 pub fn random_id() -> Result<Id> {
     let mut id = [0; 16];
@@ -144,6 +243,13 @@ impl Session<'_> {
             )
             .optional()?;
         if let Some(person) = person {
+            // F3: an account device past its `fresh until` is suspended and
+            // opens no ordinary session (`Login::AccountOpen` recovers it).
+            if let Principal::Person { device, .. } = &person {
+                if account::suspended(db, *device, clock::now())? {
+                    return Err(Denied.into());
+                }
+            }
             return Ok(person);
         }
         db.query_row("SELECT id FROM active_bots WHERE pub=?", [key], |r| {
@@ -295,8 +401,8 @@ impl Service {
         limits: Option<GroupLimits>,
         mut sync_directory: impl FnMut(&Path) -> Result<()>,
     ) -> Result<Created> {
-        let name = label(name)?;
-        let display = label(display)?;
+        let name = read_label(name)?;
+        let display = read_label(display)?;
         let hash = match limits {
             Some(policy) => spaces_core::limited_bootstrap_hash(
                 &name,
@@ -322,15 +428,10 @@ impl Service {
             Some((group, intent)) if intent == hash => group,
             Some(_) => return Err(Conflict.into()),
             None => {
+                // Never reserve an unpublished catalog slot for a policy
+                // the file cannot store.
                 if let Some(policy) = limits {
-                    policy.check_initial(&name, &display)?;
-                }
-                if intent.is_some()
-                    && catalog
-                        .query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?
-                        >= 64
-                {
-                    return Err(Limit.into());
+                    policy.validate()?;
                 }
                 let id = random_id()?;
                 catalog.execute(
@@ -377,7 +478,6 @@ impl Service {
                 seed(&tx, group, actor, op, hash, &name, &display)?;
                 if let Some(policy) = limits {
                     policy.install(&tx)?;
-                    policy.check(&tx)?;
                 }
                 tx.commit()?;
             }

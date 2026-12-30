@@ -70,9 +70,13 @@ struct Group {
     group_id: String,
 }
 
+/// Any length a name may have; past the old 120 characters only where the
+/// server echoes `long-names-v1` (spaces-client checks that).
 fn bot_name(name: &str) -> bool {
-    let chars = name.chars().count();
-    (1..=120).contains(&chars) && name.trim() == name && !name.chars().any(char::is_control)
+    !name.is_empty()
+        && name.len() <= spaces_core::MAX_LABEL_BYTES
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
 }
 
 /// A fresh bot key. Kept only together with the journal entry of the
@@ -899,11 +903,23 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         Err(e) => return Err(conn.fail(e)),
     };
     conn.finish().await;
-    // A personal bot's owner authorizes its answer to a bot's mention for
-    // the root's author, kept here from the verified feed.
+    // The signed hashes of its mentions' files, for `groups.files.read`, and
+    // the root's author of each bot's mention, for a personal bot's
+    // authorization, both kept from the verified feed.
     for m in &page.rows {
+        if let Some(record) = &m.row.files {
+            profile
+                .file_checks
+                .remember(&req.group_id, m.row.message.id, record);
+        }
         if let Some(ask) = &m.ask {
-            keep_ask(db, &req.group_id, &bot, &m.row.message.id, &ask.root.member)?;
+            keep_ask(
+                &profile.db,
+                &req.group_id,
+                &bot,
+                &m.row.message.id,
+                &ask.root.member,
+            )?;
         }
     }
     let mut rows: Vec<Value> = page
@@ -913,6 +929,8 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
             let mut row = json!({"cursor":m.cursor.to_string(),"channelId":hex::encode(m.row.message.channel),
                 "messageId":hex::encode(m.row.message.id),"memberId":hex::encode(m.row.message.member),
                 "sequence":m.row.seq.to_string(),"text":m.row.message.text});
+            // The files of the message that asked this bot (`files-v1`).
+            super::files::annotate(&mut row, m.row.files.as_ref());
             // A bot's mention: the calling bot and the root's author.
             if let Some(ask) = &m.ask {
                 row["botId"] = json!(hex::encode(ask.caller));
@@ -985,10 +1003,9 @@ fn truncate(row: &mut Value, fits: impl Fn(&Value) -> Result<bool>) -> Result<()
 }
 
 /// Final reply receipts kept for retries and status reads; older ones are
-/// dropped. A reply still in flight is never dropped.
+/// dropped. A reply still in flight is never dropped, and any number of
+/// replies may be in flight at once.
 const RECEIPTS: i64 = 1024;
-/// Replies in flight, each with its outline.
-const IN_FLIGHT: i64 = 4096;
 
 /// One reply's journal row: its outline (never its text) while in flight, and
 /// only a small receipt once it has a final outcome.
@@ -1128,6 +1145,30 @@ fn saved(
         .optional()?)
 }
 
+/// Journal a reply before it is first sent: its outline, never its text.
+fn hold(
+    db: &rusqlite::Connection,
+    scope: &str,
+    bot: &[u8; 16],
+    op: &str,
+    saved: &Saved,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
+         VALUES(?,?,?,?,?,?,?)",
+        params![
+            scope,
+            bot,
+            op,
+            saved.channel,
+            saved.digest,
+            saved.message,
+            saved.draft
+        ],
+    )?;
+    Ok(())
+}
+
 /// Keep only the receipt of a reply with a final outcome, and prune the
 /// oldest final receipts.
 fn finish(
@@ -1245,23 +1286,15 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         }
         None => {
             let draft = conn.client().prepare_reply(channel, &req.text, mentions)?;
-            let inserted = db.execute(
-                "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
-                 SELECT ?,?,?,?,?,?,? WHERE (SELECT count(*) FROM bot_replies WHERE draft IS NOT NULL)<?",
-                params![
-                    req.group_id,
-                    bot,
-                    req.op_id,
-                    channel,
-                    kept,
-                    draft.id(),
-                    draft.outline().encode(),
-                    IN_FLIGHT
-                ],
-            )?;
-            if inserted != 1 {
-                return Err(crate::FULL);
-            }
+            let saved = Saved {
+                channel,
+                digest: kept,
+                message: draft.id(),
+                draft: Some(draft.outline().encode()),
+                seq: None,
+                purged: false,
+            };
+            hold(db, &req.group_id, &bot, &req.op_id, &saved)?;
             draft
         }
     };
@@ -1332,6 +1365,116 @@ pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<V
             json!({"state":"purged","messageId":id,"sequence":ack.seq.to_string()})
         }
     })
+}
+
+/// Bytes of a file for a bot this profile runs, read with the bot's own key:
+/// the server serves only the files of a message that mentions the bot, in a
+/// channel it reads now (`groups.files.read` with `botId`).
+pub(super) async fn file_read(
+    profile: &mut Profile,
+    scope: &str,
+    bot: [u8; 16],
+    channel: [u8; 16],
+    message: [u8; 16],
+    index: u64,
+    offset: u64,
+) -> Result<spaces_client::FileBytes> {
+    let key = run_key(profile, scope, &bot)?;
+    let groups = &profile.groups;
+    let mut conn = BotConn::open(groups, scope, &key).await?;
+    let out = match conn
+        .client()
+        .file_read(channel, message, index, offset)
+        .await
+    {
+        Ok(out) => out,
+        Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
+            drop(conn);
+            conn = BotConn::open(groups, scope, &key).await?;
+            match conn
+                .client()
+                .file_read(channel, message, index, offset)
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => return Err(conn.fail(e)),
+            }
+        }
+        Err(e) => return Err(conn.fail(e)),
+    };
+    conn.finish().await;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    fn in_flight(db: &rusqlite::Connection) -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM bot_replies WHERE draft IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn replies_past_the_old_in_flight_cap_are_all_held_and_finish() {
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let profile = Profile::open_hosted(root.path(), [9; 16]).unwrap();
+        let db = &profile.db;
+        let bot = [4; 16];
+        // The old journal refused the 4,097th reply in flight.
+        let n = 5_000u32;
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        for i in 0..n {
+            let mut message = [0; 16];
+            message[12..].copy_from_slice(&i.to_be_bytes());
+            let saved = Saved {
+                channel: [5; 16],
+                digest: [6; 32],
+                message,
+                draft: Some(vec![1; 64]),
+                seq: None,
+                purged: false,
+            };
+            hold(db, "g", &bot, &format!("op{i}"), &saved).unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(in_flight(db), i64::from(n));
+        // The same opId again is still one reply, never a second.
+        let again = saved(db, "g", &bot, "op0").unwrap().unwrap();
+        assert!(hold(db, "g", &bot, "op0", &again).is_err());
+        // Every one finishes; only the newest final receipts are kept.
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        for i in 0..n {
+            let mut id = [0; 16];
+            id[12..].copy_from_slice(&i.to_be_bytes());
+            let ack = spaces_client::Ack {
+                id,
+                seq: u64::from(i) + 1,
+                committed: 1,
+            };
+            finish(db, "g", &bot, &format!("op{i}"), &ack, false).unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(in_flight(db), 0);
+        let kept: i64 = db
+            .query_row("SELECT count(*) FROM bot_replies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, RECEIPTS);
+        assert!(saved(db, "g", &bot, &format!("op{}", n - 1))
+            .unwrap()
+            .is_some());
+    }
 }
 
 #[cfg(test)]

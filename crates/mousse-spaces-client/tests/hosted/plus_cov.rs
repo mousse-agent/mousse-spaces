@@ -52,14 +52,27 @@ fn write_profile(dir: &Path, root: &[u8], id: u8) {
 
 /// What the parent supplies for a pass Plus signed for `person`.
 fn supplied(port: u16, purpose: &str, person: u8, device: &PublicKey, extra: Value) -> Value {
-    let mut claim = claims(&issuer(), &key(1).public_key(), 1, device, purpose, 120_000);
-    claim.person_ref = [person; 32];
     // The owner's passes name the endpoint the other hosted tests use.
-    claim.endpoint_ref = if person == 7 {
+    let endpoint = if person == 7 {
         [0xe0; 32]
     } else {
         [person; 32]
     };
+    supplied_at(port, purpose, person, endpoint, device, extra)
+}
+
+/// [`supplied`] for a device of `person` linked as `endpoint`.
+fn supplied_at(
+    port: u16,
+    purpose: &str,
+    person: u8,
+    endpoint: [u8; 32],
+    device: &PublicKey,
+    extra: Value,
+) -> Value {
+    let mut claim = claims(&issuer(), &key(1).public_key(), 1, device, purpose, 120_000);
+    claim.person_ref = [person; 32];
+    claim.endpoint_ref = endpoint;
     if let Some(invite) = extra.get("inviteId").and_then(Value::as_str) {
         claim.invite_id = Some(hex::decode(invite).unwrap().try_into().unwrap());
     }
@@ -140,11 +153,27 @@ fn watch(p: &mut Pipe, group: &str, channel: &str) {
 /// an open pass, the first list (which sends the local genesis), a watch,
 /// and this device's seal key announced.
 async fn hosted() -> Hosted {
+    let mut h = created().await;
+    let (_, listed) = h.p.call("groups.list", &json!({}));
+    assert_eq!(
+        listed["result"]["groups"][0]["groupId"], h.group,
+        "{listed}"
+    );
+    watch(&mut h.p, &h.group, &h.channel);
+    let (_, enrolled) =
+        h.p.call("groups.private.channels", &json!({"groupId":h.group}));
+    assert!(enrolled["result"].is_object(), "{enrolled}");
+    h
+}
+
+/// Creates the Group through Plus and supplies the owner's open pass; no
+/// list yet, so the server holds no genesis.
+async fn created() -> Hosted {
     let data = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     protect(data.path(), 0o700);
     stage_node(&data.path().join("managed"), SPACE);
-    let (port, root, stop, node) = serve_node(&data.path().join("managed"), SPACE, false).await;
+    let (port, root, stop, node) = serve_node(&data.path().join("managed"), SPACE).await;
     let dir = tempfile::tempdir().unwrap();
     write_profile(dir.path(), &root, 9);
     let mut p = start_diag(dir.path());
@@ -174,15 +203,6 @@ async fn hosted() -> Hosted {
     };
     let open = open_pass(&h);
     assert_eq!(h.p.call("groups.pass.supply", &open).1["result"], json!({}));
-    let (_, listed) = h.p.call("groups.list", &json!({}));
-    assert_eq!(
-        listed["result"]["groups"][0]["groupId"], h.group,
-        "{listed}"
-    );
-    watch(&mut h.p, &h.group, &h.channel);
-    let (_, enrolled) =
-        h.p.call("groups.private.channels", &json!({"groupId":h.group}));
-    assert!(enrolled["result"].is_object(), "{enrolled}");
     h
 }
 
@@ -398,6 +418,54 @@ async fn hosted_private_conversations_refuse_non_readers_and_removed_readers() {
     for m in [jo.p, sam.p, h.p] {
         kill(m);
     }
+    let _ = h.stop.send(());
+}
+
+/// Right after a hosted create the server holds no genesis: the first list
+/// sends it. A watch begun before then offers nothing private, and features
+/// never says `private: true` without the private methods; once the list has
+/// stored the genesis, the same watch verifies and features offers them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_begun_before_the_hosted_genesis_offers_private_once_it_is_stored() {
+    const PRIVATE: [&str; 9] = [
+        "groups.private.channels",
+        "groups.private.list",
+        "groups.private.start",
+        "groups.private.open",
+        "groups.private.history",
+        "groups.private.send",
+        "groups.private.people",
+        "groups.private.preview",
+        "groups.private.status",
+    ];
+    let mut h = created().await;
+    let group = h.group.clone();
+    let (_, watched) = h.p.call(
+        "groups.watch",
+        &json!({"groupId":group,"channelIds":[h.channel]}),
+    );
+    assert!(watched["result"].is_object(), "{watched}");
+    assert_eq!(watched["result"]["private"], Value::Null, "{watched}");
+    let (_, before) = h.p.call("groups.features", &json!({"groupId":group}));
+    let listed_before = before["result"]["methods"].as_array().unwrap();
+    assert!(
+        !listed_before.iter().any(|m| m == "groups.private.start"),
+        "no genesis yet: {before}"
+    );
+    assert_ne!(before["result"]["private"], json!(true), "{before}");
+
+    let (_, listed) = h.p.call("groups.list", &json!({}));
+    assert_eq!(listed["result"]["groups"][0]["groupId"], group, "{listed}");
+    let (_, after) = h.p.call("groups.features", &json!({"groupId":group}));
+    assert_eq!(after["result"]["private"], json!(true), "{after}");
+    let offered = methods(&mut h.p, &group);
+    for m in PRIVATE {
+        assert!(has(&offered, m), "{m}: {offered:?}");
+    }
+    let (_, channels) =
+        h.p.call("groups.private.channels", &json!({"groupId":group}));
+    assert!(channels["result"].is_object(), "{channels}");
+    kill(h.p);
     let _ = h.stop.send(());
 }
 
@@ -1806,7 +1874,7 @@ async fn hosted_bot_keys_are_discovered_across_members_and_end_with_removal_or_r
     let stop = std::mem::replace(&mut h.stop, tokio::sync::oneshot::channel().0);
     let _ = stop.send(());
     (&mut h.node).await.unwrap();
-    let (port, ca, stop, node) = serve_node(&h._data.path().join("managed"), SPACE, false).await;
+    let (port, ca, stop, node) = serve_node(&h._data.path().join("managed"), SPACE).await;
     h.stop = stop;
     h.node = node;
     let (restarted, _) = owner_book(&owner, port, &ca).await;
@@ -2465,5 +2533,141 @@ async fn a_cold_hello_asks_for_nothing_and_a_live_member_pass_announces_the_wait
     assert!(draft_needed(&events).is_empty(), "once: {events:?}");
     kill(jo.p);
     kill(h.p);
+    let _ = h.stop.send(());
+}
+
+/// Revoking one of the owner's devices (Plus's per-Space `revoke_endpoint`,
+/// no `deny`) moves her private conversation to a new epoch. Her other
+/// device's open watch is told, and it reseals and sends: the record for the
+/// new epoch leaves out the revoked device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_a_device_reseals_private_conversations_for_the_other_devices() {
+    let mut h = hosted().await;
+    let jo = join(&mut h, 0x21, "Jo");
+    let (group, channel) = (h.group.clone(), h.channel.clone());
+
+    // The owner's second computer: same Mousse ID, its own endpoint.
+    const EP_SECOND: [u8; 32] = [0xe7; 32];
+    let second_dir = tempfile::tempdir().unwrap();
+    write_profile(
+        second_dir.path(),
+        &fs::read(h.dir.path().join("hosted.der")).unwrap(),
+        0x31,
+    );
+    let mut second = Pipe::start(second_dir.path());
+    second.call("hello", &json!({"version":2}));
+    let sync = json!({"spaces":[{"spaceId":hex::encode(SPACE),"state":"active","epoch":1,
+        "owned":true,"name":"Team"}],"complete":true});
+    let (_, synced) = second.call("groups.hosted.sync", &sync);
+    assert!(synced["result"].is_object(), "{synced}");
+    let (_, listed) = second.call("groups.list", &json!({}));
+    let found = listed["result"]["groups"][0]["groupId"].clone();
+    let (events, refused) = second.call("groups.info", &json!({"groupId":found}));
+    assert_eq!(refused["error"], "pass_required", "{refused}");
+    let device = PublicKey::from_sec1(
+        &hex::decode(needs(&events)[0]["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let open = supplied_at(h.port, "open", 7, EP_SECOND, &device, json!({}));
+    assert_eq!(
+        second.call("groups.pass.supply", &open).1["result"],
+        json!({})
+    );
+    let (_, info) = second.call("groups.info", &json!({"groupId":found}));
+    let second_group = info["result"]["groupId"].as_str().unwrap().to_owned();
+    watch(&mut second, &second_group, &channel);
+    let (_, enrolled) = second.call("groups.private.channels", &json!({"groupId":second_group}));
+    assert!(enrolled["result"].is_object(), "{enrolled}");
+
+    // The owner starts a conversation with Jo, sealed to all their devices.
+    let (_, preview) = h.p.call(
+        "groups.private.preview",
+        &json!({"groupId":group,"channelId":channel,"memberIds":[jo.id],"botIds":[]}),
+    );
+    let version = preview["result"]["version"].clone();
+    let start = json!({"groupId":group,"channelId":channel,"memberIds":[jo.id],"botIds":[],
+        "clientMessageId":"start-1","text":"Between us","mentions":[],"audienceVersion":version});
+    let (_, started) = h.p.call("groups.private.start", &start);
+    let conversation = started["result"]["conversationId"].clone();
+    assert!(conversation.is_string(), "{started}");
+    let path = h
+        ._data
+        .path()
+        .join("managed")
+        .join("spaces")
+        .join(hex::encode(SPACE))
+        .join("space.sqlite");
+    let conv: Vec<u8> = hex::decode(conversation.as_str().unwrap()).unwrap();
+    let epoch = || -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT epoch FROM private_conversations WHERE id=?",
+                [&conv],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let before = epoch();
+    // Let the start's own notices pass.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    h.p.call("groups.info", &json!({"groupId":group}));
+
+    let body = mousse_net_core::cbor::encode(&mousse_net_core::cbor::Value::Map(vec![
+        (
+            1,
+            mousse_net_core::cbor::Value::Text("revoke_endpoint".into()),
+        ),
+        (2, mousse_net_core::cbor::Value::Bytes(SPACE.to_vec())),
+        (3, mousse_net_core::cbor::Value::Bytes(EP_SECOND.to_vec())),
+    ]));
+    let reply = mousse_spaces::admin_call(&admin_of(&h._data.path().join("managed")), &body)
+        .await
+        .unwrap();
+    let mut f = mousse_net_core::cbor::Fields::decode(&reply).unwrap();
+    assert_eq!(f.text(1).unwrap(), "revoked");
+    assert_eq!(f.uint(4).unwrap(), 1);
+    assert_eq!(epoch(), before + 1, "the revocation starts a new epoch");
+
+    // The owner's surviving device is told on its open watch.
+    let told = (0..40).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let (events, _) = h.p.call("groups.info", &json!({"groupId":group}));
+        events
+            .iter()
+            .any(|e| e["what"] == "private" && e["conversationId"] == conversation)
+    });
+    assert!(told, "the surviving device was not told of the new epoch");
+
+    // It reseals for the new epoch and sends.
+    let send = json!({"groupId":group,"conversationId":conversation,
+        "clientMessageId":"after-1","text":"After the revoke","mentions":[],
+        "audienceVersion":version});
+    let (_, sent) = h.p.call("groups.private.send", &send);
+    assert_eq!(sent["result"]["receipt"]["sequence"], "2", "{sent}");
+    let resealed: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM private_keys WHERE conversation=? AND epoch=?",
+            rusqlite::params![&conv, epoch()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resealed, 1, "a record for the new epoch is stored");
+    // The store accepts a record only when it is sealed to exactly the
+    // current devices, and the revoked one has none left.
+    let kept: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM private_seal_keys WHERE device IN
+             (SELECT id FROM devices WHERE endpoint_ref=?)",
+            [EP_SECOND],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 0);
+
+    kill(second);
+    kill(jo.p);
     let _ = h.stop.send(());
 }

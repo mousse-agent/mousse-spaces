@@ -42,8 +42,6 @@ use spaces_core::{
 pub const STREAM: &str = "requests";
 /// Action journal streams: `named_stream(group, JOURNAL + id)`.
 pub const JOURNAL: &str = "action:";
-/// Entries read from one stream.
-const MAX_ENTRIES: usize = 4096;
 const MAX_TOKEN: usize = 256;
 
 const APPROVAL_VOID: Failure = Failure("approval_void");
@@ -700,7 +698,8 @@ pub async fn record_asked<S: OwnerStreams>(s: &mut S, group: &str, stored: Store
         if s.lookup(group, &intent).await?.is_some() {
             return Ok(());
         }
-        let (head, _) = s.load(group, STREAM).await?;
+        // Only the head: the stream is checked as it is read, nothing kept.
+        let head = s.fold(group, STREAM, &mut |_| Ok(())).await?;
         match s.append(group, STREAM, &head, &intent, &plain, false).await {
             Appended::Recorded => {
                 s.changed(group);
@@ -719,22 +718,41 @@ pub async fn record_asked<S: OwnerStreams>(s: &mut S, group: &str, stored: Store
 
 /// Fold entries: the latest version of every request.
 pub fn fold(entries: &[Entry]) -> Result<Vec<Stored>> {
-    let mut out: Vec<Stored> = Vec::new();
+    let mut f = Folder::default();
     for e in entries {
+        f.push(e)?;
+    }
+    Ok(f.finish())
+}
+
+/// [`fold`] one entry at a time, as a stream is read: only the latest
+/// version of each request is kept, never the entries.
+#[derive(Default)]
+pub struct Folder {
+    out: Vec<Stored>,
+    at: std::collections::HashMap<String, usize>,
+}
+
+impl Folder {
+    pub fn push(&mut self, e: &Entry) -> Result<()> {
         for s in &e.records {
             checked(s)?;
-            match out
-                .iter_mut()
-                .find(|o| o.record.request_id == s.record.request_id)
-            {
+            match self.at.get(&s.record.request_id).map(|i| &mut self.out[*i]) {
                 Some(o) if s.record.version > o.record.version => *o = s.clone(),
                 Some(o) if s.record.version == o.record.version && *o != *s => return fail(),
                 Some(_) => {}
-                None => out.push(s.clone()),
+                None => {
+                    self.at.insert(s.record.request_id.clone(), self.out.len());
+                    self.out.push(s.clone());
+                }
             }
         }
+        Ok(())
     }
-    Ok(out)
+
+    pub fn finish(self) -> Vec<Stored> {
+        self.out
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -997,6 +1015,20 @@ pub trait OwnerStreams {
     async fn actor(&mut self, group: &str) -> Result<(Actor, Id)>;
     /// The head and every entry of a named stream, opened, oldest first.
     async fn load(&mut self, group: &str, name: &str) -> Result<(Hash, Vec<Vec<u8>>)>;
+    /// Every opened entry of a stream, oldest first, handed to `f` as it is
+    /// read, and the stream's head once all of it was checked.
+    async fn fold(
+        &mut self,
+        group: &str,
+        name: &str,
+        f: &mut (dyn FnMut(&[u8]) -> Result<()> + Send),
+    ) -> Result<Hash> {
+        let (head, raw) = self.load(group, name).await?;
+        for r in &raw {
+            f(r)?;
+        }
+        Ok(head)
+    }
     /// The opened entry under `intent`, in any stream, if any.
     async fn lookup(&mut self, group: &str, intent: &Hash) -> Result<Option<Vec<u8>>>;
     /// Seal `plain` and append it at exactly `expected`.
@@ -1028,15 +1060,14 @@ async fn snapshot<S: OwnerStreams>(
     if !actor_ok(&actor) {
         return fail();
     }
-    let (head, raw) = s.load(group, STREAM).await?;
-    if raw.len() > MAX_ENTRIES {
-        return fail();
-    }
-    let entries = raw
-        .iter()
-        .map(|r| decode_entry(r))
-        .collect::<Result<Vec<_>>>()?;
-    let records = fold(&entries)?
+    // However long the stream is: every entry is folded as it is read, and
+    // the result is used only once the whole stream was checked.
+    let mut folder = Folder::default();
+    let head = s
+        .fold(group, STREAM, &mut |raw| folder.push(&decode_entry(raw)?))
+        .await?;
+    let records = folder
+        .finish()
         .into_iter()
         .filter(|r| r.record.group_id == group)
         .collect();
@@ -1567,12 +1598,11 @@ pub(crate) async fn local_chain(
         general,
         super::authority::Authority::Unknown,
     );
-    let (_, raw) = io.read(STREAM).await?;
-    let entries = raw
-        .iter()
-        .map(|r| decode_entry(r))
-        .collect::<Result<Vec<_>>>()?;
-    let stored = fold(&entries)?
+    let mut folder = Folder::default();
+    io.fold(group, STREAM, &mut |raw| folder.push(&decode_entry(raw)?))
+        .await?;
+    let stored = folder
+        .finish()
         .into_iter()
         .find(|s| request_of(s) == Some(request))
         .ok_or(Failure("not_available"))?;
@@ -1643,9 +1673,16 @@ async fn journal_last<S: OwnerStreams>(
     if !is_digest(id) {
         return Err(crate::INVALID);
     }
-    let (head, raw) = s.load(group, &format!("{JOURNAL}{id}")).await?;
-    let last = match raw.last() {
-        Some(r) => Some(serde_json::from_slice(r).map_err(|_| CANNOT_CHECK)?),
+    // Only the last record is kept as the journal is read.
+    let mut raw: Option<Vec<u8>> = None;
+    let head = s
+        .fold(group, &format!("{JOURNAL}{id}"), &mut |r| {
+            raw = Some(r.to_vec());
+            Ok(())
+        })
+        .await?;
+    let last = match raw {
+        Some(r) => Some(serde_json::from_slice(&r).map_err(|_| CANNOT_CHECK)?),
         None => None,
     };
     Ok((head, last))
@@ -2162,6 +2199,26 @@ mod stream_tests {
         assert_eq!(commit(&mut f, "g", id, &snap, &write, 10).await, Ok(None));
         assert_eq!(f.writes(), 0);
         assert_eq!(f.events, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stream_past_the_old_entry_cap_is_read_completely() {
+        // The old reader refused a stream of more than 4,096 entries.
+        let mut f = Fake::default();
+        for _ in 0..5_000 {
+            f.seed(vec![]);
+        }
+        f.seed(vec![waiting()]);
+        // Someone else still may not cancel the asker's request.
+        f.actor = Some(Actor {
+            member_id: "0000000000000000000000000000aa02".into(),
+            stay: "0000000000000000000000000000bb02".into(),
+        });
+        assert!(cancel(&mut f, CANCEL, 10).await.is_err());
+        assert_eq!(f.writes(), 0);
+        f.actor = None;
+        assert_eq!(cancel(&mut f, CANCEL, 10).await, Ok(json!({})));
+        assert_eq!(f.writes(), 1);
     }
 
     #[tokio::test]

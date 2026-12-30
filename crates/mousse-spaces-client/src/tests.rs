@@ -126,6 +126,35 @@ fn queue_merges_updates_and_never_ends_with_limit() {
         .collect();
     assert_eq!(reads, vec![json!("15")]);
 
+    // Reactions keep the highest version per message, and never merge
+    // across messages or with message notices.
+    let reaction = |message: &str, version: &str| {
+        json!({"ev":"groups.changed","groupId":"g1","channelId":"c1","reason":"reaction",
+            "messageId":message,"version":version,"watchId":"1"})
+    };
+    for (message, version) in [
+        ("m1", "3"),
+        ("m2", "1"),
+        ("m1", "2"),
+        ("m1", "7"),
+        ("m2", "4"),
+    ] {
+        assert!(q.push(1, reaction(message, version)));
+    }
+    let told: Vec<_> = q
+        .lock()
+        .items
+        .iter()
+        .filter(|(_, v)| v["reason"] == "reaction")
+        .map(|(_, v)| (v["messageId"].clone(), v["version"].clone()))
+        .collect();
+    assert_eq!(
+        told,
+        vec![(json!("m1"), json!("7")), (json!("m2"), json!("4"))]
+    );
+    assert_eq!(q.lock().items[0].1["head"], "500");
+    q.lock().items.retain(|(_, v)| v["reason"] != "reaction");
+
     // Floor reset drops stale queued messages <= floor and keeps highest floor.
     assert!(q.push(
         1,

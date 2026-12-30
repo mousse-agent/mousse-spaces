@@ -5,7 +5,7 @@ use crate::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use spaces_core::{
-    label,
+    read_label,
     Error::{Conflict, Denied, Stale},
     PublicKey,
 };
@@ -112,8 +112,10 @@ impl ManagedStore {
         })
     }
 
-    /// Bind the original owner and general channel in the staged file. The
-    /// same operation can be retried after either process loses its reply.
+    /// Bind the original owner and general channel in the staged file. A
+    /// failure after commit (during checkpoint, flush, or directory sync)
+    /// returns an error whose outcome is unknown: retry the same operation to
+    /// recover the original receipt and repeat every durability barrier.
     pub fn initialize(
         &self,
         grant: ManagedGrant,
@@ -121,9 +123,28 @@ impl ManagedStore {
         name: &str,
         display: &str,
     ) -> Result<Created> {
+        self.initialize_with_barriers(
+            grant,
+            op,
+            name,
+            display,
+            files::flush_group,
+            files::sync_directory,
+        )
+    }
+
+    pub(super) fn initialize_with_barriers(
+        &self,
+        grant: ManagedGrant,
+        op: Id,
+        name: &str,
+        display: &str,
+        flush_group: impl FnOnce(Connection, &std::path::Path) -> Result<()>,
+        sync_directory: impl FnOnce(&std::path::Path) -> Result<()>,
+    ) -> Result<Created> {
         let group = grant.receipt.space_id;
-        let name = label(name)?;
-        let display = label(display)?;
+        let name = read_label(name)?;
+        let display = read_label(display)?;
         let actor = grant.device.as_bytes().as_slice();
         let hash = spaces_core::bootstrap_hash(&name, &display);
         self.opened.hold(group, |held| {
@@ -148,7 +169,7 @@ impl ManagedStore {
             .optional()?
             .ok_or(Conflict)?
         } else {
-            grant.limits.check_initial(&name, &display)?;
+            grant.limits.validate()?;
             let created = seed(&tx, group, actor, op, hash, &name, &display)?;
             tx.execute(
                 "INSERT INTO person_refs VALUES(?,?)",
@@ -156,17 +177,19 @@ impl ManagedStore {
             )?;
             binding::record_init_endpoint(&tx, created.owner, actor, grant.endpoint_ref, now_ms())?;
             tx.execute("UPDATE stage SET state='active',initialized_ms=round(unixepoch('subsec')*1000) WHERE state='staged'", [])?;
-            grant.limits.check(&tx)?;
             created
         };
         grant.current()?;
         tx.commit()?;
         Ok(result)
         })?;
+        // Already committed: any error below leaves the outcome unknown.
+        // Retrying the same initialize recovers the original receipt and
+        // repeats the flush and directory sync.
         let db = held.take().ok_or(Error::Invalid)?;
         let dir = files::slot(&self.spaces, group, false)?;
-        files::flush_group(db, &dir)?;
-        files::sync_directory(&dir)?;
+        flush_group(db, &dir)?;
+        sync_directory(&dir)?;
         grant.current()?;
         Ok(result)
         })
@@ -220,23 +243,24 @@ impl ManagedStore {
     }
 
     /// Open only an enrolled device. Every read and write rechecks the grant
-    /// and the current membership inside the assigned database.
+    /// and the current membership inside the assigned database. A key that
+    /// is not enrolled yet is refused here; only `open` binds one.
     pub fn authorized(&self, grant: ManagedGrant) -> Result<RemoteSession<'_>> {
-        self.open_or_bind(grant, false, now_ms())
+        self.open_with(grant, false, now_ms())
     }
 
-    /// Open an enrolled device, backfilling legacy `NULL` `endpoint_ref` rows
-    /// and (only when `auto_bind` is true) binding a fresh device key to the
-    /// single active member owning `grant.person_ref`.
-    pub fn open_or_bind(
-        &self,
-        grant: ManagedGrant,
-        auto_bind: bool,
-        now_ms: u64,
-    ) -> Result<RemoteSession<'_>> {
+    /// Open a device of the pass's Mousse ID. Membership belongs to the
+    /// account, so a fresh device key whose pass names the `person_ref` of
+    /// exactly one active member joins that member here, with no join request
+    /// or approval. Legacy `NULL` `endpoint_ref` rows are backfilled.
+    pub fn open_or_bind(&self, grant: ManagedGrant, now_ms: u64) -> Result<RemoteSession<'_>> {
+        self.open_with(grant, true, now_ms)
+    }
+
+    fn open_with(&self, grant: ManagedGrant, bind: bool, now_ms: u64) -> Result<RemoteSession<'_>> {
         // A bot key never gets a member session, whatever pass it holds.
         let principal = self.assigned(grant, |db| {
-            binding::open_or_bind_tx(db, grant, auto_bind, now_ms)
+            binding::open_or_bind_tx(db, grant, bind, now_ms)
         })?;
         if !matches!(principal, crate::Principal::Person { .. }) {
             return Err(spaces_core::Error::Denied.into());

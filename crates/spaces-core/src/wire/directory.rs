@@ -1,6 +1,6 @@
 //! Member-facing reads. Requests are closed maps, responses allow extensions.
 use super::{
-    bytes, count, ensure, flag, name, optional_id, pack, read_ids, text, Fields, Invalid, Result,
+    bytes, count, ensure, flag, optional_id, pack, read_ids, shown, text, Fields, Invalid, Result,
     Value, Value::*,
 };
 use crate::{ids, Id};
@@ -84,6 +84,33 @@ pub trait Item: Sized {
     fn decode(fields: Fields) -> Result<Self>;
 }
 
+/// What a page's fields besides its rows take at most, encoded: the map,
+/// the array header, the revision and the cursor.
+const PAGE_FIELDS: usize = 64;
+
+impl<T: Item + Clone> Page<T> {
+    /// Keep only as many rows as fit `budget` bytes encoded (at least one).
+    /// When rows are left out the page ends at its last row, which a
+    /// reader with `long-names-v1` takes as a short page with a cursor.
+    pub fn fit(&mut self, budget: usize) {
+        let sizes: Vec<usize> = self
+            .items
+            .iter()
+            .map(|item| mousse_net_core::cbor::encode(&item.clone().encode()).len())
+            .collect();
+        let mut keep = sizes.len();
+        let mut total = PAGE_FIELDS + sizes.iter().sum::<usize>();
+        while keep > 1 && total > budget {
+            keep -= 1;
+            total -= sizes[keep];
+        }
+        if keep < self.items.len() {
+            self.items.truncate(keep);
+            self.next = self.items.last().map(T::id);
+        }
+    }
+}
+
 impl<T: Item> Page<T> {
     pub fn encode(self) -> Vec<u8> {
         let mut fields = vec![
@@ -112,8 +139,10 @@ impl<T: Item> Page<T> {
             }
             items.push(item);
         }
+        // A page with more after it ends at its cursor. It may hold fewer than
+        // `limit` rows: a server fills a page only as far as its frame allows.
         if let Some(id) = next {
-            ensure(items.len() as u64 == limit && items.last().map(T::id) == Some(id))?;
+            ensure(items.last().map(T::id) == Some(id))?;
         }
         Ok(Self {
             items,
@@ -123,7 +152,7 @@ impl<T: Item> Page<T> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelSummary {
     pub id: Id,
     pub name: String,
@@ -157,7 +186,7 @@ impl Item for ChannelSummary {
         Map(fields)
     }
     fn decode(mut f: Fields) -> Result<Self> {
-        let name = name(&mut f, 2)?;
+        let name = shown(&mut f, 2)?;
         let is_general = flag(&mut f, 3)?;
         ensure(is_general == name.eq_ignore_ascii_case("general"))?;
         Ok(Self {
@@ -179,7 +208,7 @@ impl Item for ChannelSummary {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub id: Id,
     pub name: String,
@@ -202,13 +231,13 @@ impl Item for Member {
         ensure(matches!(role.as_str(), "owner" | "admin" | "member"))?;
         Ok(Self {
             id: f.fixed(1)?,
-            name: name(&mut f, 2)?,
+            name: shown(&mut f, 2)?,
             role,
         })
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bot {
     pub id: Id,
     pub name: String,
@@ -268,7 +297,7 @@ impl Item for Bot {
         };
         Ok(Self {
             id: f.fixed(1)?,
-            name: name(&mut f, 2)?,
+            name: shown(&mut f, 2)?,
             owner_member_id: f.fixed(3)?,
             online,
             look,

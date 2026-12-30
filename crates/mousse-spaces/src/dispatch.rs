@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod account_tests;
 mod live;
 use crate::turns::{Turn, Turns, Work};
 pub(crate) use live::Subscription;
@@ -35,6 +37,9 @@ pub(crate) struct Engine {
     pub hooks: crate::hooks::Hooks,
     pub turns: Turns,
     pub work: Work,
+    /// Echo `unbounded-v1` (Stage W). On for every server; only tests turn it
+    /// off, to act as a server from before it.
+    pub unbounded: bool,
 }
 pub(crate) enum Backend {
     /// Self-hosted: a provisioned or paired creator key; never accepts a
@@ -44,6 +49,8 @@ pub(crate) enum Backend {
         store: Service,
         creator: OnceLock<PublicKey>,
         pairing: Mutex<Code>,
+        /// The Net checks behind account devices (`NetVerifier`).
+        account: Box<dyn spaces_store::AccountVerifier>,
     },
     /// Hosted by Mousse Plus: every session needs a pass from a pinned issuer.
     Managed(Managed),
@@ -224,9 +231,6 @@ pub struct Managed {
     pub assignments: Assignments,
     pub node_id: [u8; 32],
     pub boot_id: Id,
-    /// Server-side feature flag gating automatic device binding on managed
-    /// `open`. Defaults to `false` until migration and revocation are ready.
-    pub auto_bind_devices: bool,
 }
 impl Managed {
     /// Turn a verified pass into a store grant bound to the proving device.
@@ -304,7 +308,7 @@ pub(crate) struct Live {
     pass_deadline: Instant,
     history_days: u64,
     endpoint_ref: [u8; 32],
-    /// The denial sequence when this session was admitted.
+    /// The denial sequence when this session was admitted or last renewed.
     denial_seq: u64,
     /// The admitting pass's purpose and expiry (Unix milliseconds).
     purpose: &'static str,
@@ -382,6 +386,10 @@ pub(crate) struct Features {
     pub(crate) live_annotations: bool,
     /// The client accepts optional `addedAt` timestamps on `device.list` items.
     pub(crate) device_added_at: bool,
+    /// The client pages `device.list` requests (cursor field 3, next field 4).
+    pub(crate) device_request_pages: bool,
+    /// The client reads paged visibility changes (`changed` field 9).
+    pub(crate) watch_changes: bool,
     /// Mutual read-sync negotiation (`read.advance`, `maxRead`, `"read"` event).
     pub(crate) read_sync: bool,
     /// The client accepts inactive bot entries (`inactive` field 6) in `group.roster`.
@@ -398,6 +406,52 @@ pub(crate) struct Features {
     pub(crate) personal: bool,
     /// The client reads the `private` live event (`private-v0`).
     pub(crate) private: bool,
+    /// The client reads the `reaction` live event (`reactions-v1`).
+    pub(crate) reactions: bool,
+    /// The client uses the account-device actions and logins.
+    pub(crate) account_devices: bool,
+    /// The client declared `unbounded-v1` and this server echoed it: it may
+    /// send and is served the mentions extension (Stage W).
+    pub(crate) unbounded: bool,
+    /// Files (`files-v1`): `file.*` frames, `send` fields 3 and 4, and the
+    /// file record on history and mention rows.
+    pub(crate) files: bool,
+    /// The client declared `long-names-v1`: it reads names past the old
+    /// limits. Any other gets them [`spaces_core::shortened`].
+    pub(crate) long_names: bool,
+}
+
+impl Features {
+    /// Shorten `name` for a client without `long-names-v1`.
+    pub(crate) fn shown(&self, name: &mut String) {
+        if !self.long_names {
+            *name = spaces_core::shortened(name, spaces_core::MAX_LABEL_CHARS);
+        }
+    }
+
+    /// The store's name rules for this client's writes: whole names with
+    /// `long-names-v1`, otherwise within the old limits, keeping longer
+    /// names it sends back shortened.
+    pub(crate) fn name_rule(&self) -> spaces_store::NameRule {
+        if self.long_names {
+            spaces_store::NameRule::Whole
+        } else {
+            spaces_store::NameRule::Shortened
+        }
+    }
+
+    /// For a `long-names-v1` client, fill `page` only as far as a reply
+    /// limited to `frame` holds. Any other client reads only full pages, and
+    /// its shortened names keep them within the old bound.
+    pub(crate) fn fit<T>(&self, page: &mut wire::directory::Page<T>, frame: usize)
+    where
+        T: wire::directory::Item + Clone,
+    {
+        if self.long_names {
+            // Room for the reply's framing, as `role.list` keeps.
+            page.fit(frame - 1024);
+        }
+    }
 }
 
 pub(crate) enum State {
@@ -417,6 +471,14 @@ pub(crate) enum State {
         /// The parts so far of a command too large for one frame.
         upload: Option<Upload>,
     },
+    /// A verified account-device login whose list follows in `list.part`
+    /// frames, until the hello challenge's expiry.
+    Listing {
+        proof: Proof,
+        features: Features,
+        list: Vec<u8>,
+        expires: u64,
+    },
     /// A device revoked by its own leave or Group deletion: status only.
     /// A hosted one keeps the pass it was admitted under.
     Departed(Proof, Option<Box<Live>>),
@@ -432,6 +494,10 @@ impl State {
             State::Active { read_member, .. } => *read_member,
             _ => None,
         }
+    }
+    /// Whether this signed-in session negotiated `files-v1`.
+    pub fn files(&self) -> bool {
+        matches!(self, State::Active { features, .. } if features.files)
     }
     /// Whether this session negotiated `reauth` on subscribed sockets.
     pub fn live_reauth(&self) -> bool {
@@ -586,6 +652,94 @@ impl std::fmt::Display for UpdateRequired {
 }
 impl std::error::Error for UpdateRequired {}
 
+/// The message is gone: expired, deleted or never in that channel.
+#[derive(Debug)]
+pub(crate) struct Gone;
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("gone")
+    }
+}
+impl std::error::Error for Gone {}
+
+/// Encoded bytes of one `reactions` or `react` reply body, leaving room for
+/// the frame around it.
+const REACTION_PAGE: usize = wire::FRAME - 2048;
+
+/// As many whole messages as fit `budget` bytes, in the order asked, then
+/// the start of the next one by its rows, with where to go on. Each message
+/// is read in one transaction; the client checks its version across pages.
+pub(crate) fn reaction_page(
+    session: &spaces_store::RemoteSession<'_>,
+    read: &wire::reactions::Read,
+    budget: usize,
+    now: u64,
+) -> Result<wire::reactions::Page> {
+    use wire::reactions::{Entry, Page, EMOJI_BYTES, ENTRY_BYTES, PAGE_BYTES, ROW_BYTES};
+    let mut used = PAGE_BYTES;
+    let mut entries = Vec::new();
+    for (i, &message) in read.messages.iter().enumerate() {
+        let skip = if i == 0 { read.skip } else { 0 };
+        let room = budget.saturating_sub(used + ENTRY_BYTES);
+        if room < EMOJI_BYTES + ROW_BYTES {
+            return Ok(Page {
+                entries,
+                next: Some((message, skip)),
+            });
+        }
+        let take = u64::try_from(room / ROW_BYTES).unwrap_or(u64::MAX);
+        let Some(page) = session.reaction_rows(read.channel, message, skip, take, now)? else {
+            continue;
+        };
+        used += ENTRY_BYTES;
+        let mut taken = 0;
+        let mut last: Option<&str> = None;
+        for (emoji, _) in &page.rows {
+            let cost = ROW_BYTES + if last == Some(emoji) { 0 } else { EMOJI_BYTES };
+            if used + cost > budget {
+                break;
+            }
+            used += cost;
+            last = Some(emoji);
+            taken += 1;
+        }
+        let whole = taken == page.rows.len() && !page.more;
+        // A later message with no row that fits starts the next page.
+        if !whole && taken == 0 && skip == 0 {
+            return Ok(Page {
+                entries,
+                next: Some((message, 0)),
+            });
+        }
+        let mut rows = page.rows;
+        rows.truncate(taken);
+        entries.push(Entry {
+            message,
+            version: page.version,
+            reactions: spaces_store::group_reaction_rows(rows),
+        });
+        if !whole {
+            let given = skip + u64::try_from(taken).unwrap_or(u64::MAX);
+            return Ok(Page {
+                entries,
+                next: Some((message, given)),
+            });
+        }
+    }
+    Ok(Page {
+        entries,
+        next: None,
+    })
+}
+
+fn reaction_entry(r: spaces_store::Reactions) -> wire::reactions::Entry {
+    wire::reactions::Entry {
+        message: r.message,
+        version: r.version,
+        reactions: r.reactions,
+    }
+}
+
 /// The frames served only to a session that declared `private-v0`.
 fn private_kind(kind: &str) -> bool {
     kind.starts_with("private.") || matches!(kind, "bot.bind" | "bot.keys")
@@ -622,9 +776,16 @@ fn failure(
         Some(Error::ReadersChanged) => ("readers_changed", 0),
         // Not released by the keeper to every reader; nothing was stored.
         Some(Error::Unconfirmed) => ("unconfirmed", 1),
+        // Account devices answer each refusal by name; nothing was stored.
+        Some(Error::Account(refusal)) => (refusal.code(), 0),
+        // Files (`files-v1`): a request to fix, or an upload or message gone.
+        Some(Error::Request) => ("invalid_request", 0),
+        Some(Error::Gone) => ("gone", 0),
         // Preserve policy outcomes such as a valid invite reaching capacity.
-        // Storage conditions are private until the session is established.
-        // A lookup must never read a storage fault as proof of absence.
+        // Storage conditions (including disk faults) are private until the
+        // session is established so a fault cannot reveal whether a Group
+        // exists. A lookup must never read a storage fault as proof of
+        // absence.
         _ if !established && !find => ("access_denied", 0),
         Some(Error::Busy) => ("busy", 1),
         Some(Error::Storage(_) | Error::Io(_) | Error::Invalid | Error::Random) => {
@@ -640,6 +801,31 @@ impl Backend {
             store,
             creator: creator.map_or_else(OnceLock::new, OnceLock::from),
             pairing: Default::default(),
+            account: Box::new(spaces_store::NetVerifier),
+        }
+    }
+    /// Use `verifier` for account devices instead of `NetVerifier` (tests).
+    #[cfg(test)]
+    pub fn with_account_verifier(
+        mut self,
+        verifier: Box<dyn spaces_store::AccountVerifier>,
+    ) -> Self {
+        self.set_account_verifier(verifier);
+        self
+    }
+    #[cfg(any(test, feature = "test-verifier"))]
+    pub(crate) fn set_account_verifier(
+        &mut self,
+        verifier: Box<dyn spaces_store::AccountVerifier>,
+    ) {
+        if let Self::Standalone { account, .. } = self {
+            *account = verifier;
+        }
+    }
+    fn account(&self) -> Result<&dyn spaces_store::AccountVerifier> {
+        match self {
+            Self::Standalone { account, .. } => Ok(account.as_ref()),
+            Self::Managed(_) => Err(wire::Invalid.into()),
         }
     }
     /// The creator code slot of a standalone server with no creator yet. The
@@ -753,6 +939,8 @@ impl Engine {
                     ("update_required", 0)
                 } else if err.is::<ResetRequired>() {
                     ("reset_required", 0)
+                } else if err.is::<Gone>() {
+                    ("gone", 0)
                 } else if err.is::<crate::private::InvalidRecord>() {
                     ("invalid_record", 0)
                 } else {
@@ -761,7 +949,9 @@ impl Engine {
                 // A stale continuation can restart at page one on this socket.
                 // So can a private send after the readers changed.
                 let recoverable = (request.kind == "channel.list" && code == "stale_revision")
-                    || (request.kind == "private.send" && code == "readers_changed");
+                    || (request.kind == "private.send" && code == "readers_changed")
+                    // A reaction to a message that just expired.
+                    || (request.kind == "react" && code == "gone");
                 if !(established && recoverable) {
                     *state = State::Closed;
                 }
@@ -814,10 +1004,12 @@ impl Engine {
                 let mut f = Fields::decode(&r.body)?;
                 let client = f.fixed(1)?;
                 ensure(f.array(2)? == [Uint(1)])?;
-                // Optional feature names; unknown ones are ignored.
+                // Optional feature names, as many as a `CONTROL` frame holds;
+                // unknown ones are ignored.
+                ensure(r.body.len() <= wire::CONTROL)?;
                 let features = match f.optional(3) {
                     None => Features::default(),
-                    Some(Array(names)) if names.len() <= 16 => Features {
+                    Some(Array(names)) => Features {
                         floor: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_RETENTION_FLOOR)),
@@ -827,6 +1019,12 @@ impl Engine {
                         device_added_at: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_ADDED_AT)),
+                        device_request_pages: names.iter().any(
+                            |n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_REQUEST_PAGES),
+                        ),
+                        watch_changes: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_WATCH_CHANGES)),
                         read_sync: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_READ_SYNC)),
@@ -848,6 +1046,23 @@ impl Engine {
                         private: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
+                        files: crate::files::offered()
+                            && names
+                                .iter()
+                                .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
+                        reactions: names.iter().any(
+                            |n| matches!(n, Text(t) if t == wire::reactions::FEATURE_REACTIONS),
+                        ),
+                        account_devices: names.iter().any(
+                            |n| matches!(n, Text(t) if t == wire::account::FEATURE_ACCOUNT_DEVICES),
+                        ),
+                        unbounded: self.unbounded
+                            && names
+                                .iter()
+                                .any(|n| matches!(n, Text(t) if t == wire::FEATURE_UNBOUNDED)),
+                        long_names: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LONG_NAMES)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -865,12 +1080,23 @@ impl Engine {
                     Text(wire::FEATURE_LARGE_COMMANDS.into()),
                     Text(wire::FEATURE_ROLES.into()),
                     Text(wire::FEATURE_PERSONAL.into()),
+                    Text(wire::FEATURE_UNREAD.into()),
+                    Text(wire::FEATURE_HELLO_NAMES.into()),
+                    // `reactions` and `react` are served to every session;
+                    // the live event only to one that declared the feature.
+                    Text(wire::reactions::FEATURE_REACTIONS.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
                 }
                 if features.watch_resume {
                     echoed.push(Text(wire::FEATURE_WATCH_RESUME.into()));
+                }
+                if features.device_request_pages {
+                    echoed.push(Text(wire::FEATURE_DEVICE_REQUEST_PAGES.into()));
+                }
+                if features.watch_resume && features.watch_changes {
+                    echoed.push(Text(wire::FEATURE_WATCH_CHANGES.into()));
                 }
                 // Offered by every server now: a Group whose owner chose
                 // local authority uses them on this server alone, and a
@@ -879,6 +1105,22 @@ impl Engine {
                 // verified genesis gets none of them.
                 echoed.push(Text(wire::FEATURE_PRIVATE.into()));
                 echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
+                // Account devices: only to a client that declared them, on a
+                // standalone server whose account checks are ready.
+                if features.account_devices && self.backend.account().is_ok_and(|v| v.available()) {
+                    echoed.push(Text(wire::account::FEATURE_ACCOUNT_DEVICES.into()));
+                }
+                if self.unbounded {
+                    echoed.push(Text(wire::FEATURE_UNBOUNDED.into()));
+                }
+                // Files, only where the store can raise its format floor.
+                if crate::files::offered() {
+                    echoed.push(Text(wire::FEATURE_FILES.into()));
+                }
+                // Longer names are sent to and taken from this client.
+                if features.long_names {
+                    echoed.push(Text(wire::FEATURE_LONG_NAMES.into()));
+                }
                 // Always: only a bot that opts in per request gets bots' mentions.
                 echoed.push(Text(wire::FEATURE_BOT_ASKS.into()));
                 let body = pack(vec![
@@ -895,122 +1137,56 @@ impl Engine {
                 let State::Challenged(c, features) = std::mem::replace(state, State::Closed) else {
                     unreachable!()
                 };
+                let expires = c.expires;
                 let proof = Proof::verify(r, c, now)?;
                 ensure(proof.actor() != self.signing.public_key())?;
-                let (store, creator) = match &self.backend {
-                    Backend::Managed(m) => {
-                        let (body, grant) = managed_auth(m, &proof, now)?;
-                        if let (Login::Initialize { .. }, Some(space)) =
-                            (proof.login(), proof.group())
-                        {
-                            self.hooks.changed(space);
-                        }
-                        let kind = match proof.login() {
-                            Login::ManagedJoin { .. } => "pending",
-                            _ => "ok",
-                        };
-                        *state = match grant {
-                            Admitted::Session(grant) => State::Active {
-                                proof,
-                                grant: Some(grant),
-                                channel_cursor: None,
-                                features,
-                                read_member: None,
-                                upload: None,
-                            },
-                            Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
-                            Admitted::Departed(live) => State::Departed(proof, Some(live)),
-                        };
-                        return Ok((kind, body));
-                    }
-                    Backend::Standalone { store, creator, .. } => (store, creator.get().copied()),
-                };
-                let body = match proof.login() {
-                    // A standalone server never accepts a hosted pass.
-                    Login::ManagedOpen { .. }
-                    | Login::ManagedBot { .. }
-                    | Login::Initialize { .. }
-                    | Login::ManagedJoin { .. }
-                    | Login::ManagedPending { .. } => return Err(wire::Invalid.into()),
-                    Login::Creator => {
-                        ensure(Some(proof.actor()) == creator)?;
-                        pack(vec![(7, text("creator"))])
-                    }
-                    Login::Join { .. } => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        let p = store.request_join(&proof, now)?;
-                        return Ok((
-                            "pending",
-                            pack(vec![(1, bytes(&p.id)), (2, Uint(p.expires))]),
-                        ));
-                    }
-                    Login::AddDevice { .. } => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        let request = store.request_device(&proof, now)?;
-                        // The new key gets no session until another device approves it.
-                        return Ok((
-                            "ok",
-                            pack(vec![(1, bytes(&request.id)), (2, Uint(request.expires))]),
-                        ));
-                    }
-                    Login::PendingStatus(id) | Login::PendingCancel(id) => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        let outcome = match store.pending_request(&proof, now)? {
-                            PendingState::Pending => "pending",
-                            PendingState::Closed => "closed",
-                            PendingState::Approved => "approved",
-                        };
-                        // Consume the challenge and close without a member session.
-                        return Ok(("ok", pack(vec![(1, bytes(id)), (2, text(outcome))])));
-                    }
-                    Login::PendingFind(_) => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        // An explicit answer: only "none" proves there is no request.
-                        let body = match store.find_pending(&proof, now)? {
-                            Lookup::None => pack(vec![(2, text("none"))]),
-                            Lookup::Unknown => pack(vec![(2, text("unknown"))]),
-                            Lookup::Request(id, state, expires) => {
-                                let outcome = match state {
-                                    PendingState::Pending => "pending",
-                                    PendingState::Closed => "closed",
-                                    PendingState::Approved => "approved",
-                                };
-                                let mut body = vec![(1, bytes(&id)), (2, text(outcome))];
-                                if let Some(expires) = expires {
-                                    body.push((3, Uint(expires)));
-                                }
-                                pack(body)
-                            }
-                        };
-                        return Ok(("ok", body));
-                    }
-                    Login::Open => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        match store.remote(&proof) {
-                            Ok(session) => opened(&session, "standalone")?,
-                            Err(denied) => {
-                                let Ok(d) = store.departed(&proof) else {
-                                    return Err(denied.into());
-                                };
-                                *state = State::Departed(proof, None);
-                                return Ok(("ok", departed_body(&d, "standalone")));
-                            }
-                        }
-                    }
-                    Login::Bot => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        crate::bot::opened(&store.bot(&proof)?)?
-                    }
-                };
-                *state = State::Active {
+                // Longer names only from a client that reads them.
+                if !features.long_names {
+                    proof.login().within_name_limits()?;
+                }
+                // An account list too large for this frame follows in
+                // `list.part` frames, before the login runs.
+                if proof.login().list_digest().is_some() {
+                    ensure(features.account_devices && self.backend.account().is_ok())?;
+                    *state = State::Listing {
+                        proof,
+                        features,
+                        list: Vec::new(),
+                        expires,
+                    };
+                    return Ok(("ok", pack(vec![(1, text("list"))])));
+                }
+                self.admit(state, proof, features, now)
+            }
+            // The parts of an account list, in order; the last one runs the
+            // login it belongs to, with the whole list.
+            (
+                "list.part",
+                State::Listing {
                     proof,
-                    grant: None,
-                    channel_cursor: None,
+                    list,
+                    expires,
+                    ..
+                },
+            ) if proof.group() == r.group => {
+                ensure(now < *expires)?;
+                let part = wire::account::ListPart::decode(&r.body)?;
+                ensure(part.offset == u64::try_from(list.len())?)?;
+                list.extend_from_slice(&part.bytes);
+                if !part.last {
+                    return Ok(("ok", pack(vec![(1, Uint(u64::try_from(list.len())?))])));
+                }
+                let State::Listing {
+                    mut proof,
                     features,
-                    read_member: None,
-                    upload: None,
+                    list,
+                    ..
+                } = std::mem::replace(state, State::Closed)
+                else {
+                    unreachable!()
                 };
-                Ok(("ok", body))
+                proof.attach_list(list)?;
+                self.admit(state, proof, features, now)
             }
             ("status", State::Departed(proof, live)) if proof.group() == r.group => {
                 self.departed_status(proof, live.as_deref(), &r.body, now)
@@ -1027,6 +1203,8 @@ impl Engine {
                 let Backend::Managed(m) = &self.backend else {
                     return Err(wire::Invalid.into());
                 };
+                // Read before any check, so no denial slips between.
+                let denial_seq = m.denials.seq();
                 // A session whose endpoint was denied since admission never renews.
                 ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
                 let raw = single(&r.body)?;
@@ -1044,6 +1222,10 @@ impl Engine {
                 )?;
                 let current_deadline = live.effective_grant(&assigned, now, now_inst).deadline;
                 let end = live.renew(&pass, fresh, end, current_deadline, now, now_inst)?;
+                // No denial up to that sequence names this endpoint: the
+                // session now only needs to hear of later ones, so denial
+                // history older than a pass lifetime is never needed.
+                live.denial_seq = denial_seq;
                 Ok(("ok", pack(vec![(1, Uint(end))])))
             }
             (
@@ -1061,6 +1243,12 @@ impl Engine {
                 // only for a session that declared `private-v0`; any other
                 // is refused as for a frame this server does not know.
                 if !features.private && private_kind(kind) {
+                    return Err(wire::Invalid.into());
+                }
+                // Account devices likewise, and only on a standalone server.
+                if kind.starts_with("account.")
+                    && (!features.account_devices || self.backend.account().is_err())
+                {
                     return Err(wire::Invalid.into());
                 }
                 let session = match (&self.backend, grant.as_deref().copied()) {
@@ -1088,14 +1276,8 @@ impl Engine {
                             return Ok(("ok", body));
                         }
                         if live.purpose == "bot" {
-                            let body = crate::bot::respond(
-                                m.store.bot(grant)?,
-                                kind,
-                                r,
-                                now,
-                                features.floor,
-                                features.roles,
-                            )?;
+                            let body =
+                                crate::bot::respond(m.store.bot(grant)?, kind, r, now, features)?;
                             return Ok(("ok", body));
                         }
                         m.store.authorized(grant)?
@@ -1118,24 +1300,25 @@ impl Engine {
                     (Backend::Standalone { store, .. }, None)
                         if matches!(proof.login(), Login::Bot) =>
                     {
-                        let body = crate::bot::respond(
-                            store.bot(proof)?,
-                            kind,
-                            r,
-                            now,
-                            features.floor,
-                            features.roles,
-                        )?;
+                        let body = crate::bot::respond(store.bot(proof)?, kind, r, now, features)?;
                         return Ok(("ok", body));
                     }
                     (Backend::Standalone { store, creator, .. }, None) => {
                         if !matches!(proof.login(), Login::Creator) {
-                            store.remote(proof)?
+                            store
+                                .remote(proof)
+                                .map_err(|e| standing(store, proof, *features, now, e))?
                         } else {
                             let signed = single(&r.body)?;
                             let creator = *creator.get().ok_or(wire::Invalid)?;
                             let created = match kind {
-                                "command" => store.create_signed(proof, creator, &signed, now)?,
+                                "command" => store.create_signed_as(
+                                    proof,
+                                    creator,
+                                    &signed,
+                                    now,
+                                    features.name_rule(),
+                                )?,
                                 // A lookup never creates; absence is an empty reply.
                                 "status" => match store.creation_status(proof, creator, &signed)? {
                                     Some(created) => created,
@@ -1196,10 +1379,21 @@ impl Engine {
                                         item.max_read = None;
                                     }
                                 }
+                                for item in &mut page.items {
+                                    features.shown(&mut item.name);
+                                }
+                                features.fit(&mut page, wire::CONTROL);
                                 *channel_cursor = page.next.map(|id| (id, page.revision));
                                 page.encode()
                             }
-                            List::Members => session.members(after, limit)?.encode(),
+                            List::Members => {
+                                let mut page = session.members(after, limit)?;
+                                for member in &mut page.items {
+                                    features.shown(&mut member.name);
+                                }
+                                features.fit(&mut page, wire::FRAME);
+                                page.encode()
+                            }
                             List::Bots => {
                                 let mut page = session.bots_with_inactive(
                                     after,
@@ -1212,6 +1406,10 @@ impl Engine {
                                         bot.personal = false;
                                     }
                                 }
+                                for bot in &mut page.items {
+                                    features.shown(&mut bot.name);
+                                }
+                                features.fit(&mut page, wire::FRAME);
                                 page.encode()
                             }
                         }
@@ -1226,6 +1424,7 @@ impl Engine {
                         if !features.read_sync {
                             info.summary.max_read = None;
                         }
+                        features.shown(&mut info.summary.name);
                         info.encode(lists)
                     }
                     "role.list" => {
@@ -1235,6 +1434,14 @@ impl Engine {
                         if !features.personal {
                             for role in &mut list.roles {
                                 role.joined.clear();
+                            }
+                        }
+                        if !features.long_names {
+                            for role in &mut list.roles {
+                                role.name = spaces_core::shortened(
+                                    &role.name,
+                                    spaces_core::rights::MAX_ROLE_NAME,
+                                );
                             }
                         }
                         let body = list.encode();
@@ -1354,6 +1561,10 @@ impl Engine {
                             .channel_roster(channel, list, after, limit)?
                             .encode()
                     }
+                    wire::unread::KIND => {
+                        let asked = wire::unread::parse(&r.body)?;
+                        wire::unread::reply(&session.unread_counts(&asked)?)
+                    }
                     "read.advance" => {
                         let mut f = Fields::decode(&r.body)?;
                         let channel = f.fixed(1)?;
@@ -1366,7 +1577,8 @@ impl Engine {
                     "group.info" => {
                         Fields::decode(&r.body)?.finish()?;
                         let view = session.view()?;
-                        let people = view.people.ok_or(wire::Invalid)?;
+                        let mut people = view.people.ok_or(wire::Invalid)?;
+                        features.shown(&mut people.name);
                         let mut info = vec![
                             (1, Text(people.name)),
                             (2, Uint(view.revision)),
@@ -1391,10 +1603,12 @@ impl Engine {
                     }
                     "command" | "status" => {
                         let signed = Upload::signed(upload, &r.body)?;
+                        // A writer sent names shortened keeps longer ones it sends back.
+                        let names = features.name_rule();
                         let (receipt, action) = if kind == "status" {
-                            session.command_status(&signed)?
+                            session.command_status_as(&signed, names)?
                         } else {
-                            session.apply_signed(&signed, now)?
+                            session.apply_signed_as(&signed, now, names)?
                         };
                         // The store forgot the member's private state as it
                         // applied the removal; the gate refuses them too
@@ -1455,6 +1669,47 @@ impl Engine {
                             _ => pack(vec![(1, rev)]),
                         }
                     }
+                    "account.register" => {
+                        let request = wire::account::Register::decode(&r.body)?;
+                        session.register_account_device(&request)?;
+                        pack(vec![])
+                    }
+                    "account.ticket" => {
+                        let request = wire::account::Issue::decode(&r.body)?;
+                        session.issue_device_ticket(&request, now)?;
+                        pack(vec![])
+                    }
+                    "account.refresh" => {
+                        let request = wire::account::Refresh::decode(&r.body)?;
+                        // A list too large for this frame goes by `account.open`.
+                        ensure(request.list_digest.is_none())?;
+                        session.refresh_account_device(
+                            self.backend.account()?,
+                            &request.list,
+                            &request.chain,
+                            now,
+                        )?;
+                        match session.account_fresh_until()? {
+                            Some(until) => pack(vec![(1, Uint(until))]),
+                            None => pack(vec![]),
+                        }
+                    }
+                    "account.remove" => {
+                        let request = wire::account::Remove::decode(&r.body)?;
+                        // The gate refuses the revoked device at once, as for
+                        // `RevokeDevice`.
+                        if let Some(device) = session.remove_account_device(request.tag)? {
+                            if let Some((member, key)) = session.device_key(device)? {
+                                crate::gate::device_pending(
+                                    r.group.ok_or(wire::Invalid)?,
+                                    member,
+                                    key.fingerprint(),
+                                    false,
+                                );
+                            }
+                        }
+                        pack(vec![])
+                    }
                     "device.list" => {
                         let mut f = Fields::decode(&r.body)?;
                         let after = optional_id(&mut f, 1)?;
@@ -1463,8 +1718,14 @@ impl Engine {
                             Some(Uint(1)) => true,
                             _ => return Err(wire::Invalid.into()),
                         };
+                        // Paged requests only for a client that asked for them.
+                        let requests = if features.device_request_pages {
+                            Some(optional_id(&mut f, 3)?)
+                        } else {
+                            None
+                        };
                         f.finish()?;
-                        let list = session.devices(now, after, revoked)?;
+                        let list = session.devices_with(now, after, revoked, requests)?;
                         let devices = list
                             .devices
                             .into_iter()
@@ -1497,6 +1758,9 @@ impl Engine {
                         if let Some(next) = list.next {
                             out.push((3, bytes(&next)));
                         }
+                        if let Some(next) = list.requests_next {
+                            out.push((4, bytes(&next)));
+                        }
                         pack(out)
                     }
                     "bot.pending" => {
@@ -1521,7 +1785,8 @@ impl Engine {
                         let next = pending.last().filter(|_| more).map(|b| b.id);
                         let rows = pending
                             .into_iter()
-                            .map(|b| {
+                            .map(|mut b| {
+                                features.shown(&mut b.name);
                                 Map(vec![
                                     (1, bytes(&b.id)),
                                     (2, Text(b.name)),
@@ -1546,7 +1811,8 @@ impl Engine {
                         }
                         let rows = pending
                             .into_iter()
-                            .map(|p| {
+                            .map(|mut p| {
+                                features.shown(&mut p.display);
                                 Map(vec![
                                     (1, bytes(&p.id)),
                                     (2, text("join")),
@@ -1560,14 +1826,69 @@ impl Engine {
                         pack(result)
                     }
                     "send" => {
-                        let (signed, meta) = crate::bot::send_body(&r.body)?;
-                        let ack = session.send_with(&signed, meta.as_deref(), now)?;
+                        let (signed, meta, extension, files) =
+                            crate::bot::send_body(&r.body, features.unbounded)?;
+                        let ack = match files {
+                            None => session.send_extended(
+                                &signed,
+                                meta.as_deref(),
+                                extension.as_deref(),
+                                now,
+                            )?,
+                            // Only a connection that negotiated files sends them.
+                            Some(_) if !features.files => {
+                                return Err(spaces_store::Error::Request.into())
+                            }
+                            // The format bound, and the only `limit` for files.
+                            Some((record, _)) if record.len() > wire::files::RECORD => {
+                                return Err(
+                                    spaces_store::Error::from(spaces_core::Error::Limit).into()
+                                )
+                            }
+
+                            Some((record, uploads)) => session.send_files_with(
+                                &signed,
+                                meta.as_deref(),
+                                extension.as_deref(),
+                                &record,
+                                &uploads,
+                                now,
+                            )?,
+                        };
                         pack(vec![
                             (1, bytes(&ack.id)),
                             (2, Uint(ack.seq)),
                             (3, Uint(ack.seq)),
                             (4, Uint(ack.committed)),
                         ])
+                    }
+                    "reactions" => {
+                        let read = wire::reactions::Read::decode(&r.body)?;
+                        reaction_page(&session, &read, REACTION_PAGE, now)?.encode()
+                    }
+                    "react" => {
+                        let react = wire::reactions::React::decode(&r.body)?;
+                        let found = session.react(
+                            react.channel,
+                            react.message,
+                            react.emoji.as_deref(),
+                            now,
+                        )?;
+                        let entry = reaction_entry(found.ok_or(Gone)?);
+                        let body = entry.encode();
+                        // Too many people for one frame: the client reads
+                        // them by `reactions`, which pages.
+                        if body.len() > REACTION_PAGE {
+                            entry.encode_react(true)
+                        } else {
+                            body
+                        }
+                    }
+                    "file.begin" | "file.part" | "file.read" if features.files => {
+                        crate::files::respond(&session, kind, &r.body, now)?
+                    }
+                    "file.begin" | "file.part" | "file.read" => {
+                        return Err(spaces_store::Error::Request.into())
                     }
                     "history" => {
                         let mut f = Fields::decode(&r.body)?;
@@ -1579,7 +1900,10 @@ impl Engine {
                         };
                         let limit = count(&mut f, 3)?;
                         f.finish()?;
-                        let page = session.history(channel, before, limit)?;
+                        let mut page = session.history(channel, before, limit)?;
+                        page.rows = crate::bot::fit(page.rows, |r| {
+                            crate::bot::entry_size(r, features.unbounded, features.files)
+                        });
                         // A client that cannot read a page with a retention gap
                         // gets a clear error, never a page it rejects.
                         if page.floor > 0 && !features.floor {
@@ -1592,7 +1916,11 @@ impl Engine {
                         if let Some(row) = page.rows.last().filter(|r| r.seq > page.floor + 1) {
                             result.push((2, Uint(row.seq)))
                         }
-                        let rows = page.rows.into_iter().map(crate::bot::history_row).collect();
+                        let rows = page
+                            .rows
+                            .into_iter()
+                            .map(|r| crate::bot::history_row(r, features.unbounded, features.files))
+                            .collect();
                         result.push((1, Array(rows)));
                         pack(result)
                     }
@@ -1606,6 +1934,198 @@ impl Engine {
 }
 
 /// The creator and operation ID of a signed create, or a question about one.
+impl Engine {
+    /// Run a verified login on a standalone or managed server.
+    fn admit(
+        &self,
+        state: &mut State,
+        proof: Proof,
+        features: Features,
+        now: u64,
+    ) -> Result<(&'static str, Vec<u8>)> {
+        let (store, creator) = match &self.backend {
+            Backend::Managed(m) => {
+                let (body, grant) = managed_auth(m, &proof, now)?;
+                if let (Login::Initialize { .. }, Some(space)) = (proof.login(), proof.group()) {
+                    self.hooks.changed(space);
+                }
+                let kind = match proof.login() {
+                    Login::ManagedJoin { .. } => "pending",
+                    _ => "ok",
+                };
+                *state = match grant {
+                    Admitted::Session(grant) => State::Active {
+                        proof,
+                        grant: Some(grant),
+                        channel_cursor: None,
+                        features,
+                        read_member: None,
+                        upload: None,
+                    },
+                    Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
+                    Admitted::Departed(live) => State::Departed(proof, Some(live)),
+                };
+                return Ok((kind, body));
+            }
+            Backend::Standalone { store, creator, .. } => (store, creator.get().copied()),
+        };
+        let body = match proof.login() {
+            // A standalone server never accepts a hosted pass.
+            Login::ManagedOpen { .. }
+            | Login::ManagedBot { .. }
+            | Login::Initialize { .. }
+            | Login::ManagedJoin { .. }
+            | Login::ManagedPending { .. } => return Err(wire::Invalid.into()),
+            Login::Creator => {
+                ensure(Some(proof.actor()) == creator)?;
+                pack(vec![(7, text("creator"))])
+            }
+            Login::Join { .. } => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                let p = store.request_join(&proof, now)?;
+                return Ok((
+                    "pending",
+                    pack(vec![(1, bytes(&p.id)), (2, Uint(p.expires))]),
+                ));
+            }
+            Login::AddDevice { .. } => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                let request = store.request_device(&proof, now)?;
+                // The new key gets no session until another device approves it.
+                return Ok((
+                    "ok",
+                    pack(vec![(1, bytes(&request.id)), (2, Uint(request.expires))]),
+                ));
+            }
+            Login::PendingStatus(id) | Login::PendingCancel(id) => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                let outcome = match store.pending_request(&proof, now)? {
+                    PendingState::Pending => "pending",
+                    PendingState::Closed => "closed",
+                    PendingState::Approved => "approved",
+                };
+                // Consume the challenge and close without a member session.
+                return Ok(("ok", pack(vec![(1, bytes(id)), (2, text(outcome))])));
+            }
+            Login::PendingFind(_) => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                // An explicit answer: only "none" proves there is no request.
+                let body = match store.find_pending(&proof, now)? {
+                    Lookup::None => pack(vec![(2, text("none"))]),
+                    Lookup::Unknown => pack(vec![(2, text("unknown"))]),
+                    Lookup::Request(id, state, expires) => {
+                        let outcome = match state {
+                            PendingState::Pending => "pending",
+                            PendingState::Closed => "closed",
+                            PendingState::Approved => "approved",
+                        };
+                        let mut body = vec![(1, bytes(&id)), (2, text(outcome))];
+                        if let Some(expires) = expires {
+                            body.push((3, Uint(expires)));
+                        }
+                        pack(body)
+                    }
+                };
+                return Ok(("ok", body));
+            }
+            Login::Open => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                match store.remote(&proof) {
+                    Ok(session) => opened(&session, "standalone")?,
+                    Err(denied) => {
+                        let Ok(d) = store.departed(&proof) else {
+                            return Err(standing(store, &proof, features, now, denied).into());
+                        };
+                        *state = State::Departed(proof, None);
+                        return Ok(("ok", departed_body(&d, "standalone")));
+                    }
+                }
+            }
+            Login::Bot => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                crate::bot::opened(&store.bot(&proof)?)?
+            }
+            Login::TicketChallenge { .. } => {
+                ensure(features.account_devices)?;
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                // Consume the hello challenge; no session.
+                let c = store.ticket_challenge(&proof, now)?;
+                return Ok(("ok", c.encode()));
+            }
+            Login::DeviceTicket(_) => {
+                ensure(features.account_devices)?;
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                let group = proof.group().ok_or(wire::Invalid)?;
+                let linked = store.redeem_ticket(self.backend.account()?, &proof, now)?;
+                let status = match linked.state {
+                    spaces_store::Linked::Active => None,
+                    spaces_store::Linked::Suspended => Some("suspended"),
+                    spaces_store::Linked::Revoked => Some("revoked"),
+                };
+                if let Some(status) = status {
+                    // Only the original device identity, and no session.
+                    return Ok((
+                        "ok",
+                        pack(vec![
+                            (1, bytes(&linked.member)),
+                            (3, bytes(&linked.device)),
+                            (8, text(status)),
+                        ]),
+                    ));
+                }
+                // As for an approved device: the keeper's head must
+                // carry it before the gate serves it.
+                crate::gate::device_pending(
+                    group,
+                    linked.member,
+                    proof.actor().fingerprint(),
+                    true,
+                );
+                account_opened(&store.remote(&proof)?)?
+            }
+            Login::AccountOpen(_) => {
+                ensure(features.account_devices)?;
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                let session = store
+                    .account_open(self.backend.account()?, &proof, now)
+                    .map_err(|e| standing(store, &proof, features, now, e))?;
+                account_opened(&session)?
+            }
+            Login::RevokeStatement(_) => {
+                ensure(features.account_devices)?;
+                // The statement is the authority; the proof's key may
+                // be any key, and no session follows.
+                let body = match store.revoke_statement(&proof, now)? {
+                    spaces_store::Revoked::Ready => pack(vec![(1, text("ready"))]),
+                    spaces_store::Revoked::Revoked { member, key, .. } => {
+                        crate::gate::device_pending(
+                            proof.group().ok_or(wire::Invalid)?,
+                            member,
+                            key.fingerprint(),
+                            false,
+                        );
+                        pack(vec![(1, text("revoked"))])
+                    }
+                    spaces_store::Revoked::HandoffNeeded(tags) => pack(vec![
+                        (1, text("handoff_needed")),
+                        (2, Array(tags.iter().map(|t| bytes(t)).collect())),
+                    ]),
+                };
+                return Ok(("ok", body));
+            }
+        };
+        *state = State::Active {
+            proof,
+            grant: None,
+            channel_cursor: None,
+            features,
+            read_member: None,
+            upload: None,
+        };
+        Ok(("ok", body))
+    }
+}
+
 fn creation(state: &State, frame: &Frame) -> Option<(PublicKey, Id)> {
     let State::Active { proof, .. } = state else {
         return None;
@@ -1618,6 +2138,20 @@ fn creation(state: &State, frame: &Frame) -> Option<(PublicKey, Id)> {
     let signed = single(&frame.body).ok()?;
     let (mutation, _) = wire::Mutation::verify_record(&signed, proof.actor(), None, None).ok()?;
     Some((proof.actor(), mutation.op))
+}
+
+/// An account device's `open` answer: also its `fresh until` (field 9), so
+/// the client shows the server's bound and never extends it itself.
+fn account_opened(session: &RemoteSession<'_>) -> Result<Vec<u8>> {
+    let mut f = Fields::decode(&opened(session, "standalone")?)?;
+    let mut items: Vec<(u64, wire::Value)> = (1..=7)
+        .map(|n| f.optional(n).map(|v| (n, v)))
+        .collect::<Option<_>>()
+        .ok_or(wire::Invalid)?;
+    if let Some(until) = session.account_fresh_until()? {
+        items.push((9, Uint(until)));
+    }
+    Ok(pack(items))
 }
 
 fn opened(session: &RemoteSession<'_>, mode: &str) -> Result<Vec<u8>> {
@@ -1637,6 +2171,30 @@ fn opened(session: &RemoteSession<'_>, mode: &str) -> Result<Vec<u8>> {
         (6, Uint(view.revision)),
         (7, text(mode)),
     ]))
+}
+
+/// A refused account device learns why, `suspended` or `revoked`, only on
+/// a client that declared `account-devices` and only after its own proof
+/// verified; every other caller keeps the original refusal
+/// (`access_denied`).
+fn standing(
+    store: &Service,
+    proof: &Proof,
+    features: Features,
+    now: u64,
+    refused: spaces_store::Error,
+) -> spaces_store::Error {
+    let named = match (features.account_devices, proof.group()) {
+        (true, Some(group)) => store
+            .device_standing(group, proof.actor(), now)
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+    match named {
+        Some(refusal) => spaces_store::Error::Account(refusal),
+        None => refused,
+    }
 }
 
 /// Managed `initialize` and `open`. Every other login is refused here.
@@ -1716,7 +2274,7 @@ fn managed_auth(m: &Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Admitt
                 now,
                 Instant::now(),
             ));
-            match m.store.open_or_bind(grant, m.auto_bind_devices, now) {
+            match m.store.open_or_bind(grant, now) {
                 Ok(session) => Ok((opened(&session, "managed")?, Admitted::Session(live))),
                 Err(denied) => match m.store.departed(grant) {
                     Ok(d) => Ok((departed_body(&d, "managed"), Admitted::Departed(live))),
@@ -1907,6 +2465,67 @@ mod tests {
             .is_err());
     }
 }
+
+#[cfg(test)]
+mod failure_tests {
+    use super::failure;
+    use rusqlite::ffi;
+    use spaces_store::Error;
+
+    fn sqlite(code: i32) -> Error {
+        Error::Storage(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+    }
+
+    #[test]
+    fn storage_faults_are_private_before_a_session_and_unavailable_after() {
+        let denied = Error::Policy(spaces_core::Error::Denied);
+        let mut disk_faults = vec![
+            sqlite(ffi::SQLITE_FULL),
+            sqlite(ffi::SQLITE_IOERR_WRITE),
+            sqlite(ffi::SQLITE_IOERR_FSYNC),
+            Error::Io(std::io::ErrorKind::StorageFull.into()),
+        ];
+        #[cfg(windows)]
+        disk_faults.push(Error::Io(std::io::Error::from_raw_os_error(1117)));
+        #[cfg(unix)]
+        disk_faults.push(Error::Io(std::io::Error::from_raw_os_error(5)));
+        // Pre-session: an unknown Group (Denied) and a known Group with a full
+        // or failing disk return the same answer to an unauthorized peer.
+        for err in &disk_faults {
+            assert!(err.is_disk_fault(), "{err:?}");
+            assert_eq!(
+                failure(Some(err), false, false),
+                failure(Some(&denied), false, false),
+                "{err:?}"
+            );
+            assert_eq!(failure(Some(err), false, false), ("access_denied", 0));
+            assert_eq!(
+                failure(Some(err), true, false),
+                ("storage_unavailable", 1),
+                "{err:?}"
+            );
+            assert_eq!(
+                failure(Some(err), false, true),
+                ("storage_unavailable", 1),
+                "{err:?}"
+            );
+        }
+        // Other storage faults stay private until a session is established.
+        for err in [sqlite(ffi::SQLITE_CORRUPT), Error::Invalid, Error::Busy] {
+            assert_eq!(failure(Some(&err), false, false), ("access_denied", 0));
+        }
+        assert_eq!(
+            failure(Some(&sqlite(ffi::SQLITE_CORRUPT)), true, false),
+            ("storage_unavailable", 1)
+        );
+        assert_eq!(failure(Some(&Error::Busy), true, false), ("busy", 1));
+    }
+}
+
+#[cfg(test)]
+mod long_names_tests;
+#[cfg(test)]
+mod unbounded_tests;
 
 #[cfg(test)]
 mod upload_tests {

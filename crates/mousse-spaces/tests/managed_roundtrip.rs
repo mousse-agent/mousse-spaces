@@ -193,7 +193,6 @@ async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
             assignments: assignments.clone(),
             node_id: node_id(),
             boot_id: BOOT,
-            auto_bind_devices: false,
         },
         t.cert.clone(),
         t.key.clone(),
@@ -573,7 +572,6 @@ async fn public_managed_round_trip(bind: IpAddr, host: &str) {
         assignments: assignments.clone(),
         node_id: node_id(),
         boot_id: BOOT,
-        auto_bind_devices: false,
     };
     let t = tls_for(host);
     if !bind.is_loopback() {
@@ -1155,6 +1153,33 @@ async fn renewal_keeps_an_idle_session_past_the_first_expiry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewed_session_still_closes_on_a_later_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let owner = key(0x33);
+    let mut client =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    let until = now().unwrap() + 60_000;
+    // A denial of someone else before the renewal leaves this session open.
+    assert_eq!(admin_deny(&r.admin, [0x01; 32], until).await, "denied");
+    client.reauth(short_pass(0x33, 120_000)).await.unwrap();
+    client.group_info().await.unwrap();
+    // Past the 660,000 ms history window (read with a later clock), that
+    // denial is forgotten and older sessions close. Renewed after it, this
+    // one is not older, and stays open.
+    let later = now().unwrap() + 660_000 + 60_000;
+    assert!(!r.denials.denied(&[0x01; 32], later));
+    client.group_info().await.unwrap();
+    // A denial of its own endpoint after the renewal closes it.
+    assert_eq!(admin_deny(&r.admin, [0xe0; 32], until).await, "denied");
+    assert!(client.group_info().await.is_err());
+    drop(client);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reauth_refuses_a_wrong_pass() {
     let dir = tempfile::tempdir().unwrap();
     let r = initialized(&dir.path().join("managed")).await;
@@ -1673,6 +1698,12 @@ async fn a_hosted_bot_opens_only_with_its_bot_pass() {
     r.shutdown().await;
 }
 
+/// The contract: a command the server has read commits whether or not its
+/// client stays to read the reply, and a later session recovers the outcome
+/// with `status`. The client therefore leaves only once the delete is seen
+/// committed: what it sent but the server had not yet read may be lost with
+/// the connection (a reset discards unread bytes), and nothing promises
+/// otherwise. The reply is never read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_delete_reply_is_recovered_by_status() {
     let dir = tempfile::tempdir().unwrap();
@@ -1687,9 +1718,7 @@ async fn managed_delete_reply_is_recovered_by_status() {
         .prepare_command([0x0d; 16], spaces_core::wire::Action::DeleteGroup)
         .unwrap();
     let mut client = client;
-    // The reply is never read.
-    drop(client.transmit_command(&delete).await.unwrap());
-    drop(client);
+    let pending = client.transmit_command(&delete).await.unwrap();
     let mut departed = None;
     for _ in 0..500 {
         let c =
@@ -1703,6 +1732,10 @@ async fn managed_delete_reply_is_recovered_by_status() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let mut departed = departed.expect("delete committed");
+    drop(pending);
+    drop(client);
+    // A session opened after the delete is told its outcome, also when it
+    // signed in just before the deletion was announced to open sockets.
     assert_eq!(departed.command_status(&delete).await, Ok(None));
     let mut departed =
         r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
@@ -2015,5 +2048,491 @@ async fn message_in_ninth_unopened_channel_during_lease_rollover() {
         spaces_client::LiveEvent::Message { channel, seq: 1, ref message, .. }
             if channel == ninth && message.text == "hello-ninth"
     ));
+    r.shutdown().await;
+}
+
+/// An admin `revoke_endpoint` alone, with no `deny`, closes the revoked
+/// device's open live stream and refuses its next open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_endpoint_closes_the_device_stream_without_a_deny() {
+    use mousse_net_core::cbor::{self, Fields, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let mut c =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    let general = c.group_directory().await.unwrap().channels[0].id;
+    let (mut sub, _) = c.subscribe(&[(general, 0)]).await.unwrap();
+
+    let body = cbor::encode(&Value::Map(vec![
+        (1, Value::Text("revoke_endpoint".into())),
+        (2, Value::Bytes(SPACE.to_vec())),
+        (3, Value::Bytes([0xe0; 32].to_vec())),
+    ]));
+    let reply = mousse_spaces::admin_call(&r.admin, &body).await.unwrap();
+    let mut f = Fields::decode(&reply).unwrap();
+    assert_eq!(f.text(1).unwrap(), "revoked");
+    assert_eq!(f.uint(4).unwrap(), 1);
+
+    let end = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Err(e) = sub.next().await {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("the revoked device's stream stayed open");
+    assert!(matches!(end, Error::Denied), "{end:?}");
+    assert!(r
+        .e
+        .open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+        .await
+        .is_err());
+    r.shutdown().await;
+}
+
+/// The next event, which must be a change: its revision, gains and losses.
+async fn changed(sub: &mut spaces_client::Subscription) -> (u64, Vec<Id>, Vec<Id>) {
+    match timeout(Duration::from_secs(5), sub.next_live())
+        .await
+        .expect("no event")
+        .unwrap()
+    {
+        spaces_client::LiveEvent::Changed {
+            revision,
+            channels_added,
+            channels_removed,
+        } => (revision, channels_added, channels_removed),
+        _ => panic!("expected a change"),
+    }
+}
+
+/// Channels written beside the running server, as many as a test needs.
+fn fill_channels(root: &Path, me: Id, from: u64, to: u64) {
+    let file = root.join("spaces").join(hex::encode(SPACE));
+    let mut db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let tx = db.transaction().unwrap();
+    for n in from..to {
+        let mut id = [0xc0; 16];
+        id[..8].copy_from_slice(&n.to_be_bytes());
+        tx.execute(
+            "INSERT INTO channels(id,name,is_general,creator) VALUES(?,?,0,?)",
+            rusqlite::params![id, format!("filled {n}"), me],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO channel_members VALUES(?,?)",
+            rusqlite::params![id, me],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// With `watch-changes`, a watch over any number of channels is told each
+/// revision's visibility changes from the Group's log: nothing for an
+/// unrelated change, pages of channels for a large one (seen by the client
+/// as one event), and a reset only when it is behind what the log keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_over_many_channels_is_told_changes_from_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let r = initialized(&root).await;
+    let owner = key(0x33);
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
+            .await
+            .unwrap();
+    let directory = writer.group_directory().await.unwrap();
+    let general = directory.channels[0].id;
+    let me = directory.my_member_id;
+    fill_channels(&root, me, 0, 1100);
+    let watch = || async {
+        r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
+            .await
+            .unwrap()
+            .subscribe_with(spaces_client::SubscribeOptions {
+                channels: &[(general, Some(0))],
+                revision: None,
+                read_marks: &[],
+            })
+            .await
+            .unwrap()
+            .0
+    };
+    let mut sub = watch().await;
+    // Unrelated revisions: an empty change each, never a reset.
+    let mut last = 0;
+    for n in 0..3u8 {
+        writer
+            .command(
+                [0x50 + n; 16],
+                spaces_core::wire::Action::Rename(format!("Team {n}")),
+            )
+            .await
+            .unwrap();
+        let (revision, added, removed) = changed(&mut sub).await;
+        assert!(revision > last);
+        last = revision;
+        assert!(added.is_empty() && removed.is_empty());
+    }
+    // 600 channels gained at once, and one more by a command: two pages on
+    // the wire, one event for the client.
+    fill_channels(&root, me, 2000, 2600);
+    let room = writer
+        .command(
+            [0x60; 16],
+            spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
+                name: "one more".into(),
+                members: vec![me],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (revision, added, removed) = changed(&mut sub).await;
+    assert_eq!(revision, last + 1);
+    assert_eq!(added.len(), 601);
+    assert!(added.contains(&room));
+    assert!(removed.is_empty());
+    // Behind what the log keeps: the next change resets the watch.
+    {
+        let file = root.join("spaces").join(hex::encode(SPACE));
+        let db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute("UPDATE visibility_floor SET rev=rev+100", [])
+            .unwrap();
+    }
+    writer
+        .command(
+            [0x61; 16],
+            spaces_core::wire::Action::Rename("Later".into()),
+        )
+        .await
+        .unwrap();
+    let reset = timeout(Duration::from_secs(5), sub.next_live())
+        .await
+        .unwrap();
+    assert_eq!(reset.err(), Some(Error::ResetRequired));
+    // Starting over works, and every channel can be listed to the end.
+    let _again = watch().await;
+    let mut seen = 0;
+    let mut after = None;
+    loop {
+        let page = writer.channel_list(after, 24).await.unwrap();
+        seen += page.items.len();
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen, 1 + 1100 + 600 + 1);
+    r.shutdown().await;
+}
+
+/// A `watch-changes` watch that went away before it was told a change (here
+/// with both pages unread) is told it in full when it subscribes again from
+/// its revision; from a revision older than the log keeps, it starts over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_resumes_changes_from_its_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let r = initialized(&root).await;
+    let owner = key(0x33);
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
+            .await
+            .unwrap();
+    let directory = writer.group_directory().await.unwrap();
+    let general = directory.channels[0].id;
+    let me = directory.my_member_id;
+    let watch = |revision: Option<u64>| {
+        let pass = pass(&key(0x11), &owner, "open");
+        let e = &r.e;
+        let owner = &owner;
+        async move {
+            e.open_managed(owner, SPACE, pass)
+                .await
+                .unwrap()
+                .subscribe_with(spaces_client::SubscribeOptions {
+                    channels: &[(general, Some(0))],
+                    revision,
+                    read_marks: &[],
+                })
+                .await
+        }
+    };
+    let (sub, ack) = watch(None).await.unwrap();
+    let at = ack.revision;
+    // 600 channels and one more are gained while the watch reads nothing,
+    // then it goes away.
+    fill_channels(&root, me, 3000, 3600);
+    let room = writer
+        .command(
+            [0x70; 16],
+            spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
+                name: "after".into(),
+                members: vec![me],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    drop(sub);
+    let (mut sub, ack) = watch(Some(at)).await.unwrap();
+    assert_eq!(ack.revision, at);
+    let (revision, added, removed) = changed(&mut sub).await;
+    assert_eq!(revision, at + 1);
+    assert_eq!(added.len(), 601);
+    assert!(added.contains(&room));
+    assert!(removed.is_empty());
+    // From the revision it was told: nothing more to tell.
+    drop(sub);
+    let (mut sub, _) = watch(Some(revision)).await.unwrap();
+    assert!(timeout(Duration::from_millis(300), sub.next_live())
+        .await
+        .is_err());
+    // Older than the log keeps: the watch starts over.
+    {
+        let file = root.join("spaces").join(hex::encode(SPACE));
+        let db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute("UPDATE visibility_floor SET rev=?", [revision as i64])
+            .unwrap();
+    }
+    assert_eq!(watch(Some(at)).await.err(), Some(Error::ResetRequired));
+    r.shutdown().await;
+}
+
+/// The revision a caller is shown, in the subscribe reply and on each
+/// change, is one it may save: reconnecting from it, also after a watch
+/// stopped right after the first page of a change, skips no change and tells
+/// none twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_checkpoint_never_skips_or_repeats_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let r = initialized(&root).await;
+    let owner = key(0x33);
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
+            .await
+            .unwrap();
+    let directory = writer.group_directory().await.unwrap();
+    let general = directory.channels[0].id;
+    let me = directory.my_member_id;
+    let watch = |revision: Option<u64>| {
+        let pass = pass(&key(0x11), &owner, "open");
+        let e = &r.e;
+        let owner = &owner;
+        async move {
+            e.open_managed(owner, SPACE, pass)
+                .await
+                .unwrap()
+                .subscribe_with(spaces_client::SubscribeOptions {
+                    channels: &[(general, Some(0))],
+                    revision,
+                    read_marks: &[],
+                })
+                .await
+                .unwrap()
+        }
+    };
+    // What the caller has applied, and the checkpoint it saved.
+    let mut applied: std::collections::BTreeSet<Id> = std::collections::BTreeSet::new();
+    let (sub, ack) = watch(None).await;
+    let mut saved = ack.revision;
+    drop(sub);
+
+    // A change of two pages: the watch stops right after decoding the first.
+    fill_channels(&root, me, 4000, 4600);
+    let first = writer
+        .command(
+            [0x80; 16],
+            spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
+                name: "first".into(),
+                members: vec![me],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut sub, ack) = watch(Some(saved)).await;
+    assert_eq!(ack.revision, saved, "the reply never runs ahead");
+    let page = timeout(Duration::from_secs(5), sub.next_frame())
+        .await
+        .expect("no page")
+        .unwrap();
+    assert!(page.is_none(), "the first of two pages is not a change yet");
+    assert_eq!(sub.revision(), saved);
+    saved = sub.revision();
+    drop(sub);
+
+    // Second reconnect, from what was shown: the whole change, once.
+    let second = writer
+        .command(
+            [0x81; 16],
+            spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
+                name: "second".into(),
+                members: vec![me],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut sub, ack) = watch(Some(saved)).await;
+    assert_eq!(ack.revision, saved);
+    let (revision, added, removed) = changed(&mut sub).await;
+    assert!(removed.is_empty());
+    for id in &added {
+        assert!(applied.insert(*id), "told twice");
+    }
+    assert_eq!(applied.len(), 602);
+    assert!(applied.contains(&first) && applied.contains(&second));
+    assert_eq!(sub.revision(), revision);
+    saved = revision;
+    drop(sub);
+
+    // Third reconnect, from the checkpoint after the change: nothing again.
+    let (mut sub, ack) = watch(Some(saved)).await;
+    assert_eq!(ack.revision, saved);
+    assert!(timeout(Duration::from_millis(300), sub.next_live())
+        .await
+        .is_err());
+    r.shutdown().await;
+}
+
+/// Delete on either side of sign-in, and a reconnect while the old socket
+/// closes. A session signed in before the delete is closed by it. One that
+/// signs in after it is departed, is told the outcome, and stays open: the
+/// deletion it already knew of never closes it, however late it is
+/// announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_closes_sessions_from_before_it_and_spares_those_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let open = || {
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+    };
+    let mut before = open().await.unwrap();
+    let general = before.group_directory().await.unwrap().channels[0].id;
+    let mut writer = open().await.unwrap();
+    let deleted_at = writer.revision() + 1;
+    let delete = writer
+        .prepare_command([0x0e; 16], spaces_core::wire::Action::DeleteGroup)
+        .unwrap();
+    assert_eq!(
+        writer
+            .transmit_command(&delete)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await,
+        Ok(None)
+    );
+    // Reconnect at once, while the sockets from before are being closed.
+    let mut after = open().await.unwrap();
+    assert_eq!(after.revision(), deleted_at);
+    assert_eq!(after.command_status(&delete).await, Ok(None));
+    // The session from before is closed by the deletion.
+    let closed = timeout(Duration::from_secs(5), async {
+        loop {
+            if before.history(general, None).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "a session from before the delete stayed open"
+    );
+    // Well after the announcement, the session from after is still open.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(after.command_status(&delete).await, Ok(None));
+    r.shutdown().await;
+}
+
+/// The window itself: a socket that connects while a delete commits, and
+/// signs in after it, sees the Group as gone and is never closed by that
+/// delete's announcement. Each round races a delete against a sign-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_racing_a_delete_sees_it_or_is_closed_by_it() {
+    for round in 0..8u8 {
+        let dir = tempfile::tempdir().unwrap();
+        let r = initialized(&dir.path().join("managed")).await;
+        let (issuer, owner) = (key(0x11), key(0x33));
+        let mut writer =
+            r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+                .await
+                .unwrap();
+        let deleted_at = writer.revision() + 1;
+        let delete = writer
+            .prepare_command([0x20 + round; 16], spaces_core::wire::Action::DeleteGroup)
+            .unwrap();
+        let (racer, sent) = tokio::join!(
+            r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open")),
+            writer.transmit_command(&delete),
+        );
+        let _unread = sent.unwrap();
+        let mut c = racer.unwrap();
+        if c.revision() == deleted_at {
+            // Signed in after the commit: departed, and never closed by it.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(c.command_status(&delete).await, Ok(None), "round {round}");
+        } else {
+            // Signed in before it: the deletion closes this session.
+            let gone = timeout(Duration::from_secs(5), async {
+                loop {
+                    if c.group_info().await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(gone.is_ok(), "round {round}: stayed open after the delete");
+        }
+        r.shutdown().await;
+    }
+}
+
+/// An endpoint revoked on either side of sign-in: a session signed in
+/// before it is refused at its next request, and signing in again after it
+/// is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_refuses_sessions_from_before_it_and_sign_ins_after() {
+    use mousse_net_core::cbor::{self, Fields, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let mut before =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    assert!(before.group_info().await.is_ok());
+    let body = cbor::encode(&Value::Map(vec![
+        (1, Value::Text("revoke_endpoint".into())),
+        (2, Value::Bytes(SPACE.to_vec())),
+        (3, Value::Bytes([0xe0; 32].to_vec())),
+    ]));
+    let reply = mousse_spaces::admin_call(&r.admin, &body).await.unwrap();
+    assert_eq!(Fields::decode(&reply).unwrap().text(1).unwrap(), "revoked");
+    assert!(before.group_info().await.is_err());
+    assert!(r
+        .e
+        .open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+        .await
+        .is_err());
     r.shutdown().await;
 }

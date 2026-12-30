@@ -4,6 +4,7 @@ mod admin;
 mod approvals;
 mod bot;
 mod dispatch;
+mod files;
 mod gate;
 pub mod gate_config;
 mod genesis;
@@ -25,11 +26,10 @@ pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, EffectiveDeadline, Engine, State, Subscription};
 use futures_util::{SinkExt, StreamExt};
 pub use live::{
-    seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX, DENY_MAX_MS,
-    ISSUER_KEYS_FORMAT,
+    seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX_MS, ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
-    wire::{Frame, MESSAGE, PATH, PROTOCOL},
+    wire::{Frame, FRAME, PATH, PROTOCOL},
     PublicKey,
 };
 use spaces_store::{Service, SoftwareKey};
@@ -65,8 +65,23 @@ const SIGNING_IN: usize = 64;
 /// How long to wait before accepting again when the system has no room for
 /// another socket.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
-/// Requests one socket may send, besides pages of a list and parts of a command.
-const MESSAGES: usize = 256;
+/// Largest frame a socket reads, except a file chunk or a send with its file
+/// record (`files-v1`), which may fill a whole `FRAME`.
+const SMALL: usize = spaces_core::wire::SEND;
+
+/// The most bytes read for one frame of `kind` (`None`: undecodable) on a
+/// session in `state`. Only a signed-in session that agreed `files-v1` sends
+/// a file chunk or a send with its file record up to a whole `FRAME`; any
+/// other frame, any frame before sign-in and any frame on a subscribed
+/// socket stays within `SMALL`.
+fn read_bound(state: &State, kind: Option<&str>, subscribed: bool) -> usize {
+    let large = matches!(kind, Some("file.part" | "send"));
+    if large && state.files() && !subscribed {
+        FRAME
+    } else {
+        SMALL
+    }
+}
 /// How long one event may wait for a subscriber's socket. A subscriber that
 /// falls further behind loses its connection and resumes from its cursors.
 const EVENT_SEND: Duration = Duration::from_secs(2);
@@ -89,9 +104,15 @@ pub struct Server {
     fences: Fences,
     /// A managed server's deny list; a denied session closes at once.
     denials: Option<Denials>,
-    finds: Finds,
     /// Tells the supervisor which Spaces changed.
     hooks: hooks::Hooks,
+}
+
+/// A frame read from a socket at the session's `send` bound: [`spaces_core::wire::SEND`],
+/// or [`spaces_core::wire::FRAME`] on a signed-in `files-v1` session ([`read_bound`]).
+/// Anything larger is refused here, before any handler decodes or verifies what it carries.
+fn inbound(raw: &[u8], send: usize) -> Option<Frame> {
+    Frame::decode_with(raw, send).ok()
 }
 
 /// Whether accepting can go on after `e`: that one peer left, or the system
@@ -334,6 +355,20 @@ fn chain(raw: &[u8]) -> Result<Vec<CertificateDer<'static>>, rustls::Error> {
 }
 
 impl Server {
+    /// Use `verifier` for account devices on this not yet running server.
+    /// Tests only until the Net functions exist (TODO(mousse-net#231)).
+    #[cfg(feature = "test-verifier")]
+    pub fn with_account_verifier(
+        mut self,
+        verifier: Box<dyn spaces_store::AccountVerifier>,
+    ) -> Self {
+        Arc::get_mut(&mut self.engine)
+            .expect("a server that is not running yet")
+            .backend
+            .set_account_verifier(verifier);
+        self
+    }
+
     pub async fn bind(
         addr: SocketAddr,
         store: Service,
@@ -466,6 +501,7 @@ impl Server {
                 hooks,
                 turns: Default::default(),
                 work: Default::default(),
+                unbounded: true,
             }),
             public,
             pin,
@@ -473,7 +509,6 @@ impl Server {
             read_wakes: ReadWakes::default(),
             live: LiveLimits::default(),
             fences: Fences::default(),
-            finds: Finds::default(),
         })
     }
     /// The owner-only local admin interface of a managed server.
@@ -486,6 +521,17 @@ impl Server {
             hooks: self.hooks.clone(),
             files: None,
         })
+    }
+    /// Act as a server from before Stage W: never echo `unbounded-v1`, so
+    /// every connection keeps the old admission and reads. Every server echoes
+    /// it (`docs/groups-wire-caps.md`, section 3); integration tests use this
+    /// to check what older servers and their clients do.
+    #[cfg(feature = "test-legacy-server")]
+    pub fn without_unbounded_echo(mut self) -> Self {
+        Arc::get_mut(&mut self.engine)
+            .expect("before serving")
+            .unbounded = false;
+        self
     }
     /// Tighten or relax the slow-subscriber bounds.
     pub fn with_live_limits(mut self, live: LiveLimits) -> Self {
@@ -577,9 +623,7 @@ impl Server {
                                 limits: self.live.clone(),
                                 fences: self.fences.clone(),
                                 denials: self.denials.clone(),
-                                finds: self.finds.clone(),
                                 hooks: self.hooks.clone(),
-                                peer: peer.ip(),
                                 place,
                             },
                         ));
@@ -595,36 +639,13 @@ impl Server {
 }
 
 /// Live-delivery state shared by every connection of a server.
-/// At most FIND_LIMIT request lookups per source address per minute. Each
-/// lookup also consumes the connection's only challenge.
-const FIND_LIMIT: u32 = 20;
-#[derive(Clone, Default)]
-struct Finds(
-    Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>>,
-);
-impl Finds {
-    fn allow(&self, peer: std::net::IpAddr) -> bool {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        map.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
-        if map.len() >= 4096 && !map.contains_key(&peer) {
-            return false;
-        }
-        let entry = map.entry(peer).or_insert((now, 0));
-        entry.1 += 1;
-        entry.1 <= FIND_LIMIT
-    }
-}
-
 struct Shared {
     changes: GroupWakes,
     read_wakes: ReadWakes,
     limits: LiveLimits,
     fences: Fences,
     denials: Option<Denials>,
-    finds: Finds,
     hooks: hooks::Hooks,
-    peer: std::net::IpAddr,
     /// This socket's place among those still signing in.
     place: OwnedSemaphorePermit,
 }
@@ -677,17 +698,15 @@ async fn session(
         limits,
         fences,
         denials,
-        finds,
         hooks,
-        peer,
         place,
     } = shared;
     let mut place = Some(place);
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
-        .max_frame_size(Some(MESSAGE + 2048))
-        .max_message_size(Some(MESSAGE + 2048))
+        .max_frame_size(Some(FRAME))
+        .max_message_size(Some(FRAME))
         .max_write_buffer_size(1024 * 1024);
     let Ok(Ok(tls)) = timeout(DEADLINE, tls.accept(stream)).await else {
         return;
@@ -706,9 +725,7 @@ async fn session(
         Backend::Standalone { .. } => (None, None),
     };
     let mut closed = engine.closed.subscribe();
-    let mut left = MESSAGES;
-    while left > 0 {
-        left -= 1;
+    loop {
         let idle = tokio::time::Instant::now() + Duration::from_secs(60);
         let expiry = match state.effective_deadline(assignments.as_ref()) {
             EffectiveDeadline::None => None,
@@ -802,64 +819,25 @@ async fn session(
             continue;
         }
         let frame = match msg {
-            Message::Binary(raw) => Frame::decode(&raw).ok(),
+            Message::Binary(raw) => {
+                let frame = inbound(&raw, spaces_core::wire::send_bound(state.files()));
+                let kind = frame.as_ref().map(|f| f.kind.as_str());
+                if raw.len() > read_bound(&state, kind, false) {
+                    let _ = timeout(
+                        DEADLINE,
+                        socket.close(Some(CloseFrame {
+                            code: CloseCode::Size,
+                            reason: "frame too large".into(),
+                        })),
+                    )
+                    .await;
+                    return;
+                }
+                frame
+            }
             _ => None,
         };
-        let Some(frame) = frame.filter(|f| {
-            matches!(
-                f.kind.as_str(),
-                "hello"
-                    | "auth"
-                    | "command"
-                    | "command.part"
-                    | "status"
-                    | "send"
-                    | "history"
-                    | "group.info"
-                    | "group.roster"
-                    | "channel.list"
-                    | "channel.info"
-                    | "role.list"
-                    | "right.read"
-                    | "group.genesis"
-                    | "channel.roster"
-                    | "pending.list"
-                    | "device.list"
-                    | "pending.status"
-                    | "pending.cancel"
-                    | "pair.hello"
-                    | "pair.begin"
-                    | "pair.finish"
-                    | "subscribe"
-                    | "pending.find"
-                    | "reauth"
-                    | "bot.pending"
-                    | "mentions"
-                    | "send.status"
-                    | "read.advance"
-                    | "private.list"
-                    | "private.start"
-                    | "private.send"
-                    | "private.open"
-                    | "private.find"
-                    | "private.add"
-                    | "private.remove"
-                    | "private.rekey"
-                    | "private.devices"
-                    | "private.enroll"
-                    | "bot.bind"
-                    | "bot.keys"
-                    | "owner.load"
-                    | "owner.append"
-                    | "owner.current"
-                    | "owner.lookup"
-                    | "approval.publish"
-                    | "approval.lookup"
-                    | "requests.check"
-                    | "log.since"
-                    | "log.head"
-            )
-        }) else {
+        let Some(frame) = frame.filter(|f| served(&f.kind)) else {
             let _ = timeout(
                 DEADLINE,
                 socket.close(Some(CloseFrame {
@@ -870,25 +848,6 @@ async fn session(
             .await;
             return;
         };
-        // Each page of a large roster, and part of a large save, is its own request.
-        if matches!(
-            frame.kind.as_str(),
-            "channel.list" | "group.roster" | "channel.roster" | "bot.pending" | "command.part"
-        ) {
-            left += 1;
-        }
-        if frame.kind == "pending.find" && !finds.allow(peer) {
-            use spaces_core::wire::{pack, text, Value::Uint};
-            let busy = Frame {
-                id: frame.id,
-                group: frame.group,
-                kind: "error".into(),
-                body: pack(vec![(1, text("busy")), (2, Uint(1))]),
-            };
-            let raw = Message::Binary(busy.encode().into());
-            let _ = timeout(DEADLINE, socket.send(raw)).await;
-            return;
-        }
         if frame.kind == "subscribe" {
             // Register before the first poll so no commit is missed.
             let group = established(&state, &frame);
@@ -962,6 +921,8 @@ async fn session(
             frame.kind.as_str(),
             "send"
                 | "command"
+                | "react"
+                | "account.remove"
                 | "private.start"
                 | "private.send"
                 | "private.add"
@@ -970,6 +931,13 @@ async fn session(
                 | "private.enroll"
         );
         let kind = frame.kind.clone();
+        let frame_group = frame.group;
+        let revoking = kind == "auth" && spaces_core::wire::account::revokes_device(&frame.body);
+        // The last `list.part` of a `device.ticket` runs the login that adds
+        // the device.
+        let linking = revoking
+            || kind == "list.part"
+            || (kind == "auth" && spaces_core::wire::account::adds_device(&frame.body));
         let reply_limit = Frame::reply_limit(&frame.kind);
         // Serialize response release with mutations. No successful revocation
         // can overtake an older authorized response queued for this socket.
@@ -978,7 +946,10 @@ async fn session(
         // Only an established session's own Group gets a fence entry.
         let group = established(&state, &frame);
         let fence = match (frame.kind.as_str(), group) {
-            ("command", Some(group)) => Some(fences.get(group)),
+            // Removing an account device revokes it, as a command may.
+            ("command" | "account.remove", Some(group)) => Some(fences.get(group)),
+            // A revoke statement narrows access before any session exists.
+            ("auth", None) if revoking => frame.group.map(|g| fences.get(g)),
             _ => None,
         };
         let barrier = match &fence {
@@ -996,6 +967,7 @@ async fn session(
             None => None,
         };
         let turn = engine.turn(&state, &frame).await;
+        let signed_in = state.member_of().is_some();
         let responded = engine.run(move |engine| {
             let reply = engine.respond(&mut state, frame);
             let committed = reply.kind == "ok";
@@ -1009,6 +981,13 @@ async fn session(
             return;
         };
         state = next;
+        // Just signed in, still in the Group's turn: a deletion announced
+        // before it (also one that committed before and is why this session
+        // is departed) is not this session's to close on. One after it, made
+        // in a later turn, is.
+        if !signed_in && state.member_of().is_some() {
+            closed = closed.resubscribe();
+        }
         if matches!(state, State::Active { .. } | State::Departed(..)) {
             drop(place.take());
         }
@@ -1033,7 +1012,14 @@ async fn session(
             changes.notify(group);
         }
         // Members, bots, the owner or the Group itself may have changed.
-        if let ("command", true, Some(group)) = (kind.as_str(), committed, group) {
+        if let ("command" | "account.remove", true, Some(group)) = (kind.as_str(), committed, group)
+        {
+            hooks.changed(group);
+        }
+        // A redeemed device ticket or a revoke statement changed the Group's
+        // devices before any session existed.
+        if let (true, true, Some(group)) = (linking, committed, frame_group) {
+            changes.notify(group);
             hooks.changed(group);
         }
         if kind == "read.advance" && committed {
@@ -1394,8 +1380,14 @@ async fn live_with_keepalive<S>(
                     ping = tokio::time::Instant::now() + keepalive;
                 }
                 Some(Ok(Message::Binary(raw))) if state.live_reauth() => {
-                    let frame = match Frame::decode(&raw) {
-                        Ok(f) if f.kind == "reauth" && f.group == Some(sub.group()) => f,
+                    let frame = match inbound(&raw, spaces_core::wire::SEND) {
+                        Some(f)
+                            if raw.len() <= read_bound(&state, Some(&f.kind), true)
+                                && f.kind == "reauth"
+                                && f.group == Some(sub.group()) =>
+                        {
+                            f
+                        }
                         _ => {
                             let reason = close(CloseCode::Protocol, "subscribed");
                             let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
@@ -1465,6 +1457,75 @@ async fn live_with_keepalive<S>(
 }
 
 /// The Group of an established session, when `frame` is for it.
+/// The frame kinds a socket takes; any other closes it.
+fn served(kind: &str) -> bool {
+    matches!(
+        kind,
+        "hello"
+            | "auth"
+            | "list.part"
+            | "command"
+            | "command.part"
+            | "status"
+            | "send"
+            | "history"
+            | "group.info"
+            | "group.roster"
+            | "channel.list"
+            | "channel.info"
+            | "role.list"
+            | "right.read"
+            | "group.genesis"
+            | "channel.roster"
+            | "channel.unread"
+            | "pending.list"
+            | "device.list"
+            | "account.register"
+            | "account.ticket"
+            | "account.refresh"
+            | "account.remove"
+            | "pending.status"
+            | "pending.cancel"
+            | "pair.hello"
+            | "pair.begin"
+            | "pair.finish"
+            | "subscribe"
+            | "pending.find"
+            | "reauth"
+            | "bot.pending"
+            | "mentions"
+            | "send.status"
+            | "read.advance"
+            | "reactions"
+            | "react"
+            // Files (`files-v1`).
+            | "file.begin"
+            | "file.part"
+            | "file.read"
+            | "private.list"
+            | "private.start"
+            | "private.send"
+            | "private.open"
+            | "private.find"
+            | "private.add"
+            | "private.remove"
+            | "private.rekey"
+            | "private.devices"
+            | "private.enroll"
+            | "bot.bind"
+            | "bot.keys"
+            | "owner.load"
+            | "owner.append"
+            | "owner.current"
+            | "owner.lookup"
+            | "approval.publish"
+            | "approval.lookup"
+            | "requests.check"
+            | "log.since"
+            | "log.head"
+    )
+}
+
 fn established(state: &State, frame: &Frame) -> Option<spaces_core::Id> {
     state.group().filter(|g| frame.group == Some(*g))
 }
@@ -1526,7 +1587,42 @@ mod tests {
         assert!(!super::can_accept_again(&PermissionDenied.into()));
     }
 
+    /// A `send` frame of exactly `wire::SEND` bytes is read from the socket;
+    /// one byte more is refused before any handler sees it.
+    #[test]
+    fn the_socket_refuses_a_send_frame_over_the_bound() {
+        let frame = |n: usize| Frame {
+            kind: "send".into(),
+            id: [1; 16],
+            group: Some([2; 16]),
+            body: vec![0; n],
+        };
+        let bound = spaces_core::wire::SEND;
+        let n = (0..bound)
+            .rev()
+            .find(|n| frame(*n).encode().len() == bound)
+            .unwrap();
+        assert!(inbound(&frame(n).encode(), spaces_core::wire::SEND).is_some());
+        assert!(inbound(&frame(n + 1).encode(), spaces_core::wire::SEND).is_none());
+    }
+
     use super::*;
+
+    /// The account-device frames reach the server over a real socket; a
+    /// socket that sends a kind the server does not serve still closes.
+    #[test]
+    fn the_socket_serves_the_account_frames() {
+        for kind in [
+            "account.register",
+            "account.ticket",
+            "account.refresh",
+            "account.remove",
+        ] {
+            assert!(served(kind), "{kind}");
+        }
+        assert!(served("auth") && served("device.list") && served("list.part"));
+        assert!(!served("account.unknown") && !served(""));
+    }
     use tokio::time::Instant;
 
     #[test]
@@ -1663,6 +1759,7 @@ mod tests {
             hooks: Default::default(),
             turns: Default::default(),
             work: Default::default(),
+            unbounded: false,
         };
         let mut state = State::New;
         let client_id = [9u8; 32];
@@ -1764,21 +1861,38 @@ mod tests {
         group: spaces_core::Id,
         declare_private: bool,
     ) -> State {
+        let features: &[&str] = if declare_private {
+            &[spaces_core::wire::FEATURE_PRIVATE]
+        } else {
+            &[]
+        };
+        let mut state = State::New;
+        session_declaring(engine, owner, group, features, &mut state, true);
+        state
+    }
+
+    /// Say hello on `state` declaring `features` (none: no field 3), then
+    /// sign in as `owner` when `sign_in`.
+    fn session_declaring(
+        engine: &Engine,
+        owner: &SoftwareKey,
+        group: spaces_core::Id,
+        features: &[&str],
+        state: &mut State,
+        sign_in: bool,
+    ) {
         use spaces_core::wire::{bytes, pack, Value};
         let client_id = [9u8; 32];
         let mut hello = vec![
             (1, bytes(&client_id)),
             (2, Value::Array(vec![Value::Uint(1)])),
         ];
-        if declare_private {
-            hello.push((
-                3,
-                Value::Array(vec![Value::Text(spaces_core::wire::FEATURE_PRIVATE.into())]),
-            ));
+        if !features.is_empty() {
+            let names = features.iter().map(|f| Value::Text((*f).into())).collect();
+            hello.push((3, Value::Array(names)));
         }
-        let mut state = State::New;
         let reply = engine.respond(
-            &mut state,
+            state,
             Frame {
                 id: [1; 16],
                 group: None,
@@ -1787,6 +1901,9 @@ mod tests {
             },
         );
         assert_eq!(reply.kind, "challenge");
+        if !sign_in {
+            return;
+        }
         let signed = spaces_core::wire::Fields::decode(&reply.body)
             .unwrap()
             .bytes(1)
@@ -1803,7 +1920,7 @@ mod tests {
         )
         .unwrap();
         let auth = engine.respond(
-            &mut state,
+            state,
             Frame {
                 id: [2; 16],
                 group: Some(group),
@@ -1812,7 +1929,171 @@ mod tests {
             },
         );
         assert_eq!(auth.kind, "ok");
-        state
+    }
+
+    /// A frame over `SMALL` is read only as a file chunk or a send with its
+    /// file record, on a signed-in session that agreed `files-v1`, and never
+    /// on a subscribed socket. Before sign-in, a hello declaring `files-v1`
+    /// changes nothing; a legacy peer keeps the old bound.
+    #[test]
+    fn only_a_signed_in_files_session_reads_a_chunk_or_a_record_up_to_a_frame() {
+        use spaces_core::wire::{bytes, files::CHUNK, pack, Value::Uint, FEATURE_FILES};
+        let dir = tempfile::tempdir().unwrap();
+        let owner = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let signing = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let mut store = Service::open(dir.path()).unwrap();
+        let group = store
+            .create(&owner, [1; 16], "Atlas", "Mina")
+            .unwrap()
+            .group;
+        drop(store);
+        let engine = Engine {
+            backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
+            signing,
+            closed: tokio::sync::broadcast::channel(4).0,
+            hooks: Default::default(),
+            turns: Default::default(),
+            work: Default::default(),
+            unbounded: false,
+        };
+        const KINDS: [&str; 9] = [
+            "file.part",
+            "send",
+            "file.begin",
+            "file.read",
+            "history",
+            "command",
+            "hello",
+            "auth",
+            "reauth",
+        ];
+        assert_eq!(SMALL, spaces_core::wire::SEND);
+        let small_everywhere = |state: &State, why: &str| {
+            assert_eq!(read_bound(state, None, false), SMALL, "{why}: undecodable");
+            for kind in KINDS {
+                for subscribed in [false, true] {
+                    assert_eq!(
+                        read_bound(state, Some(kind), subscribed),
+                        SMALL,
+                        "{why}: {kind}"
+                    );
+                }
+            }
+        };
+
+        // Before hello, and after a hello declaring files-v1 but before auth.
+        let mut state = State::New;
+        small_everywhere(&state, "before hello");
+        session_declaring(&engine, &owner, group, &[FEATURE_FILES], &mut state, false);
+        assert!(matches!(state, State::Challenged(..)));
+        small_everywhere(&state, "before auth");
+
+        // A legacy peer, signed in without files-v1.
+        let mut legacy = State::New;
+        session_declaring(&engine, &owner, group, &[], &mut legacy, true);
+        assert!(matches!(legacy, State::Active { .. }) && !legacy.files());
+        small_everywhere(&legacy, "legacy");
+
+        // Signed in with files-v1: only a chunk or a send, and not live.
+        let mut files = State::New;
+        session_declaring(&engine, &owner, group, &[FEATURE_FILES], &mut files, true);
+        assert!(files.files());
+        for kind in KINDS {
+            let want = if matches!(kind, "file.part" | "send") {
+                FRAME
+            } else {
+                SMALL
+            };
+            assert_eq!(read_bound(&files, Some(kind), false), want, "{kind}");
+            assert_eq!(read_bound(&files, Some(kind), true), SMALL, "live {kind}");
+        }
+        assert_eq!(read_bound(&files, None, false), SMALL);
+        // A whole chunk, framed, is within that bound and over the small one.
+        let chunk = Frame {
+            id: [3; 16],
+            group: Some(group),
+            kind: "file.part".into(),
+            body: pack(vec![
+                (1, bytes(&[4; 16])),
+                (2, Uint(0)),
+                (3, bytes(&vec![0; CHUNK])),
+            ]),
+        }
+        .encode();
+        assert!(chunk.len() > SMALL && chunk.len() <= FRAME);
+    }
+
+    /// A `hello` takes any number of feature names that fits a `CONTROL`
+    /// frame, still honours a known name after many unknown ones, and the
+    /// challenge says so with `hello-names-v1`. A larger `hello` is refused.
+    #[test]
+    fn hello_takes_more_than_sixteen_names_within_a_control_frame() {
+        use spaces_core::wire::{
+            bytes, pack, Fields, Value, CONTROL, FEATURE_HELLO_NAMES, FEATURE_LIVE_REAUTH,
+            OLD_HELLO_NAMES,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine {
+            backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
+            signing: SoftwareKey::from_secret_bytes(&[1; 32]).unwrap(),
+            closed: tokio::sync::broadcast::channel(4).0,
+            hooks: Default::default(),
+            turns: Default::default(),
+            work: Default::default(),
+            unbounded: false,
+        };
+        let hello = |names: Vec<Value>| {
+            let mut state = State::New;
+            let reply = engine.respond(
+                &mut state,
+                Frame {
+                    id: [1; 16],
+                    group: None,
+                    kind: "hello".into(),
+                    body: pack(vec![
+                        (1, bytes(&[9; 32])),
+                        (2, Value::Array(vec![Value::Uint(1)])),
+                        (3, Value::Array(names)),
+                    ]),
+                },
+            );
+            (reply, state)
+        };
+        let echoed = |reply: &Frame| -> Vec<String> {
+            let Some(Value::Array(names)) = Fields::decode(&reply.body).unwrap().optional(2) else {
+                panic!("challenge echoes features");
+            };
+            names
+                .into_iter()
+                .map(|n| match n {
+                    Value::Text(t) => t,
+                    other => panic!("feature name {other:?}"),
+                })
+                .collect()
+        };
+        for unknown in [OLD_HELLO_NAMES, OLD_HELLO_NAMES * 4] {
+            let mut names: Vec<Value> = (0..unknown)
+                .map(|i| Value::Text(format!("future-{i}")))
+                .collect();
+            names.push(Value::Text(FEATURE_LIVE_REAUTH.into()));
+            let (reply, state) = hello(names);
+            assert_eq!(reply.kind, "challenge", "{} names", unknown + 1);
+            let echoed = echoed(&reply);
+            assert!(echoed.iter().any(|n| n == FEATURE_HELLO_NAMES));
+            assert!(echoed.iter().any(|n| n == FEATURE_LIVE_REAUTH));
+            assert!(matches!(state, State::Challenged(_, f) if f.live_reauth));
+        }
+        // No names at all: still echoed, so a client learns it on any hello.
+        let (reply, _) = hello(Vec::new());
+        assert!(echoed(&reply).iter().any(|n| n == FEATURE_HELLO_NAMES));
+        // Past the frame bound: refused, as any oversized control frame.
+        let name = "x".repeat(64);
+        let over = (0..CONTROL / 64 + 1)
+            .map(|_| Value::Text(name.clone()))
+            .collect();
+        let (reply, state) = hello(over);
+        assert_eq!(reply.kind, "error");
+        assert!(!matches!(state, State::Challenged(..)));
     }
 
     /// Private frames and bot keys are served only to a session that
@@ -1850,6 +2131,7 @@ mod tests {
             hooks: Default::default(),
             turns: Default::default(),
             work: Default::default(),
+            unbounded: false,
         };
         let ask = |state: &mut State, n: u8, kind: &str, body: Vec<u8>| {
             engine.respond(

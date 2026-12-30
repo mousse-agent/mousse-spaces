@@ -49,7 +49,7 @@ the one before it is in.
 | Personal bot about (2,000) and skills (256) | S1 within one entry; beyond it, S2 |
 | Private reply length inside the seal (16 KiB), owner entry size (32 KiB) | S2 |
 | Group bot about / skills (4,096 B / 64) | R (dead check; Group bot descriptions are not stored, decision 8) |
-| **Visible names (120 characters), role names (64)** | **Remain: product rule or cap? (decision 5)** |
+| Visible names (120 characters), role names (64) | Names stage, `long-names-v1` (section 5, decided: cap, goes) |
 
 **Compatibility.**
 - Old readers never get an item their decoder refuses. They get a legacy-readable form, "unreadable", or
@@ -57,7 +57,7 @@ the one before it is in.
 - Legacy admission checks go on every server path first (R0).
 - Over-cap writes happen only on a sending connection whose server echoed the feature. For sealed content, every
   key holder must also have declared it.
-- A monotonic format floor per Group file (W, L, S1, S2) stops any older build from serving data it cannot read
+- A monotonic format floor per Group file (W, files, and each later format) stops any older build from serving data it cannot read
   (section 7.4). It is raised with the first write an older build would read differently (for W, the first
   extended message), and kept through rights and limits initialisation. Rollback after ordinary W traffic stays
   safe.
@@ -80,12 +80,12 @@ the one before it is in.
 - A device that flips between old and new builds advances its conversations' epochs each time.
 
 **Decisions needed.**
-1. Feature names: `unbounded-v1`, `long-body-v1`, `sealed-unbounded-v1` and `sealed-long-v1`, each echoed only
+1. Feature names: `unbounded-v1`, `parts-v1` (was `long-body-v1`, #208), `sealed-unbounded-v1` and `sealed-long-v1`, each echoed only
    once its stage is complete.
 2. The degrade rule (section 4).
 3. Messages over 16 KiB: Option A (recommended), B or C (section 6).
 4. The format floor per stage and its rollback consequence (section 7.4).
-5. 120-character names and 64-character role names: product rule (stay) or cap (go).
+5. 120-character names and 64-character role names: decided, a cap; it goes (section 5, Names).
 6. Sealed records: device and epoch abilities records, with an epoch-level marker and no per-reply marker
    (section 8.1).
 7. Recovery policy for old devices in sealed conversations: rekey to legacy (recommended) or exclude until
@@ -219,39 +219,75 @@ Existing, reused:
   its own Group (`dispatch.rs:874-879`).
 
 Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
-- `FEATURE_UNBOUNDED = "unbounded-v1"`. A client declares it once all its Stage R decoders are in. A server echoes
-  it only once all of Stage W is in: admission lifted, every read path degrading, parts, paging.
-- `FEATURE_LONG_BODY = "long-body-v1"`. Declared and echoed only once Stage L is complete on that end. A server may
-  echo `unbounded-v1` without it, never the reverse.
+- `FEATURE_UNBOUNDED = "unbounded-v1"`. A client declares it once all its Stage R decoders are in. A server's echo
+  means **this server enforces no count caps**:
+  - mentions past 32 are accepted and served in the mentions extension;
+  - the store keeps no count caps;
+  - rosters and device requests are read by page.
+
+  Every server that has all three echoes it; it is not a setting. Records still fit one `send` frame
+  (`wire::SEND`): a record larger than one frame needs parts, which get their own feature, `parts-v1`, later. That
+  is not part of `unbounded-v1`, and a client never needs this echo to know whether parts exist, because
+  `send_fits` refuses an oversized frame locally.
+- `FEATURE_PARTS = "parts-v1"` (Stage L, #208; it replaces the earlier `long-body-v1` and takes its place in the
+  hello order below). Content larger than one frame, starting with message bodies over 16 KiB. It **reuses the files
+  transport** (`docs/groups-files-reactions.md`): no second upload or part mechanism.
+  - **Upload:** the body's UTF-8 bytes go up as one upload with files' `file.begin` / `file.part` (128 KiB chunks,
+    resumable, checked against its SHA-256 and length when the message commits), on the same signed-in connection
+    and under the same `read_bound` (`FRAME` for `file.part` and `send` on a `files-v1` session).
+  - **Reference:** the message carries a small signed body record (section 6) naming the body by length and
+    SHA-256, and its upload ID, inline in `send` beside the lead-in. The body itself never rides inline, so every
+    `send` frame still fits `wire::send_bound`.
+  - **Read:** `body.read` {channel, message, offset} returns up to 128 KiB at a time, paged like `file.read`, with
+    access rechecked on every call. Readers check the SHA-256 and length when the last page arrives.
+  - **Old readers (the bounded form):** every reader verifies the lead-in, an ordinary `mousse-spaces-message-v1`
+    record of at most 16 KiB: the body's start, cut at a character boundary, and a fixed line saying the rest needs an
+    update. Connections without `parts-v1` get only the lead-in, never the body record.
+  - **Echo:** a server echoes `parts-v1` only when it also has files' upload store and serves `body.read`; it may
+    echo `unbounded-v1` without it, never the reverse. A client sends a long body only on a connection that got the
+    echo, and refuses it locally otherwise (`update_required`), keeping the draft.
+  - **App signal:** `limits.longBody` (opted-in `groups.watch` replies) is true only when that watch's connection got
+    `parts-v1` and the bundled client reads and writes bodies.
+  - **Format floor:** the first stored body record raises the Group file's floor to the next free value when
+    Stage L ships (W 1, files 2, so 3 if L ships after files), in the same transaction.
+  - **Identity:** the body record fills `slot(body)` of the W identity (content digest, signature excluded). It binds
+    the body's length and SHA-256, so a retry with another body is `id_conflict`, also after retention.
 
 **Hello name budget.** Old servers refuse a `hello` with more than 16 names (`dispatch.rs:820`).
-- **Count once all planned features exist: 18.**
+- **Count once all planned features exist: 19.**
   - 10 declared today (`spaces-client/src/transport.rs:573-588`).
-  - 4 from this plan: `unbounded-v1`, `long-body-v1`, `sealed-unbounded-v1`, `sealed-long-v1`.
+  - 4 from this plan: `unbounded-v1`, `parts-v1` (was `long-body-v1`), `sealed-unbounded-v1`, `sealed-long-v1`.
   - `device-request-pages` (store PR #165).
   - 1 watch-changes feature (being designed).
   - `files-v1` and `reactions-v1` (#166).
-- **Rule: never send more than 16 to a server not known to take more.**
+  - `account-devices` (#156, `docs/groups-account-devices.md`).
+- **Rule: never send more than 16 to a server that has not just echoed `hello-names-v1`.**
   - **Relaxed bound ships first.** The first server release that adds any new name also replaces the 16-name
     check with the `CONTROL` frame bound (Stage R list), and echoes `hello-names-v1`. Echoes have no count limit on
     the client.
-  - **Per-server memory.** The client remembers, per server key, whether that server echoed `hello-names-v1`,
-    as it already remembers legacy servers (`legacy::remember`, `transport.rs:646-648`).
-  - **Unknown server, or one without the echo:** the client sends today's 10 names, then new names in this fixed
+  - **Per connection, no memory.** The client remembers nothing about which servers echoed `hello-names-v1`, so
+    a server rolled back since an earlier connection's echo is never sent more than 16; only a rollback between
+    the two hellos of one connection can cost one refused `hello` (below).
+  - **First `hello` of every connection:** the client sends today's 10 names, then new names in this fixed
     priority order until 16 are sent:
     1. `unbounded-v1`
     2. `device-request-pages`
     3. the watch-changes feature
-    4. `long-body-v1`
+    4. `parts-v1` (the place reserved for `long-body-v1`)
     5. `files-v1`
     6. `reactions-v1`
-    7. `sealed-unbounded-v1`
-    8. `sealed-long-v1`
-  - **Server that echoed `hello-names-v1`:** every name. If this connection dropped names and gets the echo, the
-    client reconnects once at once with the full list, so a dropped feature costs one handshake, not a session.
+    7. `account-devices`
+    8. `sealed-unbounded-v1`
+    9. `sealed-long-v1`
+  - **Echo on that same `hello`:** if names were dropped and its challenge echoes `hello-names-v1`, the client
+    reconnects once at once with the full list, so a dropped feature costs one handshake, not a session. If that
+    second `hello` is refused (a rollback in between), the client uses the first connection's answer, with 16
+    names. At most two `hello`s carry names, plus the existing fallback with none.
   - An old server does not know any new name, so dropping names toward it loses nothing.
 - Every future name joins the end of that order. Then `hello-names-v1` is the only thing an old server needs to
-  have shipped first, and no client ever sends 17 names to an old server.
+  have shipped first. A client never sends more than 16 names to a server unless that server just echoed
+  `hello-names-v1` on the immediately preceding connection; a rollback in that window costs one refused `hello`
+  and falls back without retrying.
 
 **Where the decision is made.** `spaces-client` checks the echo on the transport that is about to send
 (`Transport` gains `unbounded` and `long_body`, set as `large_commands` is at `transport.rs:636-637`). If a
@@ -364,7 +400,10 @@ Server (`mousse-spaces`, `spaces-store`):
   otherwise retry silently with different mentions. W stores and compares
   `identity = SHA-256("mousse-spaces-message-identity-v1" || lead-in digest || slot(annotation) ||
   slot(extension) || slot(body record) || slot(files))`. In it, `slot(x)` is the byte `0x00` when the record is
-  absent and `0x01 || SHA-256(x)` when present, always in that order. A `send` carries at most one record of each
+  absent and `0x01 || SHA-256(content of x)` when present, always in that order. The content digest excludes the
+  signature: it is the record's signed fields, the record inside its envelope, as for the lead-in digest. A platform
+  signer gives another signature on every retry, so a digest over signed bytes would turn an identical retry into
+  `id_conflict`. Signatures are still verified on admission and on read. A `send` carries at most one record of each
   kind (a second one is `invalid_request`).
   - `files` is reserved for the signed `mousse-spaces-message-files-v1` record of the files and reactions design
     (draft PR #166, `docs/groups-files-reactions.md`). Until `files-v1` exists it is always absent (`0x00`), and a
@@ -414,7 +453,44 @@ What the server sends a connection without `unbounded-v1`:
 | `role.list` / `right.read` over 64 roles or 1,024 names; `private.list` over 1,024 people | `update_required`; declared readers get the paged form |
 | `channel.info` lists or unpaged `bot.pending` over 256 | unchanged: `update_required` (already) |
 
-## 6. Messages over 16 KiB (Stage L, `long-body-v1`)
+### Names: no character limit (`long-names-v1`)
+
+Owner decision 5: the 120-character name limit (Group, channel, display and bot names) and the 64-character role
+name limit go. What stays: a name is trimmed, NFC, not empty, has no control characters and is at most
+`MAX_LABEL_BYTES` (4,096 B), which keeps a row inside its frame.
+
+Old readers refuse a longer name for the whole reply: `wire::name` in channel, member and bot rows, `role.list`,
+and `group.info` (**reply**; on the bridge the call fails). Desktop's own reader also refuses one
+(`src/mms/groups/validation.ts`, `name`), and a refused reply there stops the session, as the watch `limits`
+field did (#206). Old readers also refuse a directory page with a cursor and fewer rows than asked, so a server
+cannot shorten a page for them. So, in order:
+
+1. Readers (Rust): any `read_label` name in replies; a directory page may be short if it ends at its cursor.
+   Writers and server-side request checks keep the old limits. No behaviour change.
+2. The bridge declares `long-names-v1` in `hello` only for a host that opted in (a session-level flag, like
+   `limits` in section 9.3). A host opts in once its own readers and inputs take long names.
+3. Server, old readers: to a connection without `long-names-v1`, a name over the old limit goes shortened
+   (`spaces_core::shortened`: the first characters and `…`, 120 in all, 64 for roles), so its pages keep the
+   old byte bound and full length. Such a connection writing back exactly the shortened form of the current
+   Group, channel or role name keeps the whole name (no silent rename from an old client's edit), and it keeps
+   the old writer limits.
+4. Server, new readers and writers: to a `long-names-v1` connection, directory pages fill only as far as their
+   frame holds, and its longer names are accepted on every write (commands, create, initialize, join). The
+   server echoes `long-names-v1` to it, so the echo always means both. A server never echoes it before it
+   accepts longer names: a newer client writing one to a server that refuses it would lose its socket.
+5. Clients: a client writes a longer name only on a connection whose server echoed `long-names-v1`.
+   `unbounded-v1` is not reused: today's `unbounded-v1` clients still refuse long names.
+
+## 6. Messages over 16 KiB (Stage L, `parts-v1`)
+
+**Decision (#208):** Option A, with the body carried by files' upload transport instead of the part chain of
+section 7.3 (section 3, `FEATURE_PARTS`). The body record is
+`mousse-spaces-message-body-v1` {1 domain, 2 version 1, 3 group, 4 channel, 5 message ID, 6 lead-in digest,
+7 author, 8 length, 9 SHA-256 of the body's UTF-8 bytes}. A body of at most 16 KiB is an ordinary message with no
+body record. A longer one has exactly one lead-in: the longest prefix that ends on a character boundary and fits
+16 KiB together with the fixed line `\n\n… continued: update Mousse to read the rest.`, so the server and every
+reader recompute and compare it. Wire fields: `send` 6 (body record) and 7 (its upload ID); history row 6, live
+event 8, bot `mentions` row 11, only to `parts-v1` connections.
 
 Today 16 KiB is both what a person may write in one message and the size of one signed record. The record must
 fit one `send` frame, and 12 of them must fit one history page.
@@ -479,6 +555,9 @@ reference's own rule:
 
 ### 7.3 Canonical parts and the chain
 
+Superseded for message bodies (#208, section 6): they reuse files' uploads, checked against their whole SHA-256
+and length at commit and when read. Kept as the design record.
+
 - **Boundaries:** the body's UTF-8 bytes (length ≥ 1) are cut into parts of exactly `COMMAND_PART` bytes, the
   last one 1..`COMMAND_PART`. Then `count = ceil(length / COMMAND_PART)`. Any other split is refused. Parts are
   byte slices; only the lead-in is cut at a character boundary.
@@ -497,7 +576,9 @@ reference's own rule:
 
 `files.rs:110-117` accepts only `user_version` 1 and 2..=5. `rights.rs:61` and the limits initialisation
 (`limits.rs:155-157`) rewrite it while keeping only the rights mark. So one mark cannot protect each later format.
-- **A monotonic minimum reader format per Group file**: legacy 0, W 1, L 2, S1 3, S2 4. It is stored as
+- **A monotonic minimum reader format per Group file**: legacy 0, W 1, files 2. Each later format (L, S1, S2 and
+  any other) takes the next value at ship time, in the order formats ship; no value is reserved ahead. Floors are
+  ordinal: a build that understands floor N understands every format at or below N. It is stored as
   `user_version = base + 16 × floor`; `base` is today's value, keeping the rights mark.
 - It is raised in the same transaction as the first write that an older build would read differently, and never
   lowered. For W that is the first extended message or over-cap item, not the first W write (section 5, Stage W).
@@ -807,10 +888,14 @@ Each of L, S1 and S2 needs its own approval.
   matches `^groups(\.[a-z][a-z0-9_]*)+$`, is at most 64 characters and is unique. So client capabilities never
   contain hyphens (`groups.limits`, never `groups.long-body`). Server `hello` feature names (`unbounded-v1`,
   `long-body-v1`, ...) are a separate namespace and are not affected.
-- **Per-Group signal.** EVERY `groups.watch` reply (first open, restarts and reopens) carries
-  `limits: {unbounded, longBody}` from that watch's own connection. Each flag is `false` when that connection got no
-  echo, including after a server downgrade. Apps drop the signal when the watch ends. It follows the same pattern as
-  `private: true` (`groups.rs:1326`), and a `groups.changed` with reason `capabilities` is sent when it flips.
+- **Per-Group signal, opt-in.** A `groups.watch` that asks with `limits: true` (like `mentions` and `readSync`) gets
+  `limits: {unbounded, longBody}` from that watch's own connection on every reply (first open, restarts and reopens),
+  and, when the values changed since the Group's last opted-in watch, a `groups.changed` with reason `capabilities`
+  carrying the new `limits`. The event comes on that watch's own event stream, so hosts that read only watch events
+  see it without watching again. Each flag is `false` when that connection got no
+  echo, including after a server downgrade. Apps drop the signal when the watch ends. A watch that does not ask gets
+  the reply shape from before this plan and no `capabilities` event: strict readers check watch replies and events
+  key by key, and an unknown key or reason ends their session (desktop, mousse-agent/mousse#4414).
 - **Authority.** The signal is a UI hint only. The send-time check on the sending connection decides (section 3),
   and the app treats a refusal as final for that draft.
 - **Mentions to the app (Stage W client contract).** The bundled client gives the app ONE `mentions` array per
@@ -862,9 +947,10 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
   the count). Every `groups.watch` reply has `limits` with both flags. Against a W-only server, `unbounded` is true
   and `longBody` false. Against an old server, both are false, and an over-cap send is refused locally.
 - **Hello budget**: with all 18 names compiled in, the client sends exactly 16 (today's 10 plus the first 6 in
-  priority order) to an old-server fixture and to an unknown server. The old-server fixture accepts it. A server
-  that echoes `hello-names-v1` gets all 18 on the next connection, and on the same session through the single
-  immediate reconnect. A future 19th name still sends 16 to the old fixture.
+  priority order) to an old-server fixture on every connection, and the fixture accepts it. A server that echoes
+  `hello-names-v1` gets 16 and then all 18 through the single immediate reconnect, on every connection. A rollback
+  between the two keeps 16 with no third `hello`. A name echoed but not sent stays off. A future 19th name still
+  sends 16 to the old fixture.
 - **Reserved files slot**: identity with no files equals the identity with `0x00` in the fifth slot; a `send`
   carrying a files record before `files-v1` is `invalid_request`.
 - **Mixed versions**: new client with an old-server fixture (refuses locally, keeps its socket and draft); old
@@ -921,7 +1007,6 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
 | `PURPOSE_MAX`, `ENVELOPE_MAX`, pass lifetime and skew | Auth bounds on a pass signed by the issuer |
 | `answer::MAX` 1,024 B | Fixed fields of one signed envelope |
 | `MAX_ABILITY` 32 B, `BOT_LOOK_MAX` 64 B, `MAX_LABEL_BYTES` 4,096 B | Identifier formats |
-| 120-character visible name, 64-character role name | Owner decision 5: product rule or cap |
 | Locator `MAX_INPUT` 4,096 B | Input format, not protocol |
 | `hello` field 2 `[1]`, Frame field 1 = 1, `mousse.spaces.v1` | Version markers; behaviour changes go through feature names |
 | Creator pairing `MAX_ATTEMPTS` 5 | Anti-guessing bound on a short secret |

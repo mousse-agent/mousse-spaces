@@ -2,7 +2,7 @@
 //! two desktop profiles (`Profile` with software keys) and one
 //! phone-equivalent client (`Profile` with a custom `HostedKeyStore` /
 //! `SpaceSigner`), running against a local managed Spaces node with two hosted
-//! Groups (`SPACE_A`, `SPACE_B`) and `auto_bind_devices = true`.
+//! Groups (`SPACE_A`, `SPACE_B`), with no setting needed to enroll devices.
 //!
 //! Covers:
 //! - Read-only discovery on Desktop 2 and Phone (no key created on sync)
@@ -235,7 +235,6 @@ async fn start_managed_node(
             assignments,
             node_id: key(1).public_key().fingerprint(),
             boot_id: BOOT,
-            auto_bind_devices: true,
         },
         cert.der().to_vec(),
         leaf_key.serialize_der(),
@@ -740,8 +739,9 @@ async fn two_desktops_and_phone_multi_device_e2e() {
     assert_eq!(ph_reopen["messages"][1]["text"], "hello from d2");
     assert_eq!(ph_reopen["maxRead"], "2");
 
-    // R7: a new message in Beacon is unread on Desktop 2, and Desktop 2's
-    // baseline never moved the member's shared read position.
+    // R7: a new message in Beacon from Desktop 1 is the member's own, so it
+    // is not unread on Desktop 2, and Desktop 2's baseline never moved the
+    // member's shared read position.
     d1.request(
         Operation::Send,
         &json!({"groupId": g1_b, "channelId": ch_b, "clientMessageId": "m-b2", "text": "beacon news", "mentions": []})
@@ -752,7 +752,7 @@ async fn two_desktops_and_phone_multi_device_e2e() {
     let d2_groups = list_all(&mut d2, &issuer, &server_key, EP_DESKTOP_2, &origin).await;
     let beacon = named(&d2_groups, "Beacon");
     assert_eq!(beacon["groupId"], g2_b);
-    assert_eq!(beacon["channels"][0]["unread"], 1, "{beacon}");
+    assert_eq!(beacon["channels"][0]["unread"], 0, "{beacon}");
     let d1_info_b = d1
         .request(Operation::Info, &json!({"groupId": g1_b}).to_string())
         .await

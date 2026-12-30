@@ -50,8 +50,60 @@ const ENVELOPE: u64 = 1;
 /// PENDING review: how long a delegated step holds without a confirmation
 /// that sets its own expiry, from the asker's signed slip time.
 pub(crate) const STEP_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
-/// Replies read from one conversation while looking for a handoff.
-const MAX_READ: usize = 4096;
+
+/// A conversation read from this reader's visibility boundary to the head
+/// its first page named. Replies past that head are not part of this read
+/// and are never processed. Each page must move past the last one,
+/// counting the replies this device can't open (`unreadable`) as well as
+/// the ones it can, so a stretch sealed to an epoch it holds no key for
+/// never ends the read early. Nothing at or below the retention floor is
+/// ever served, so a conversation retained away entirely (floor at the
+/// head) is read out with no reply, while a page that brings nothing
+/// before the head above the floor is a missing page: `cannot_check`.
+struct Forward {
+    after: u64,
+    head: Option<u64>,
+}
+
+impl Forward {
+    /// From `boundary`: nothing at or below it is visible to this reader
+    /// (retention floor, or before the reader was added).
+    fn from(boundary: u64) -> Self {
+        Self {
+            after: boundary,
+            head: None,
+        }
+    }
+
+    /// The boundary of the conversation as this reader sees it.
+    fn of(c: &spaces_client::private::Conversation) -> Self {
+        Self::from(c.floor.max(c.reads_from.saturating_sub(1)))
+    }
+
+    /// Where the next page starts.
+    fn after(&self) -> u64 {
+        self.after
+    }
+
+    /// Whether `seq` is part of this read: at or below the fixed head.
+    fn within(&self, seq: u64) -> bool {
+        self.head.is_some_and(|h| seq <= h)
+    }
+
+    /// Account for one page: its head, retention floor and the sequences it
+    /// held. True while more remain before the fixed head.
+    fn step(&mut self, head: u64, floor: u64, seqs: impl Iterator<Item = u64>) -> Result<bool> {
+        let end = *self.head.get_or_insert(head);
+        self.after = self.after.max(floor.min(end));
+        match seqs.filter(|s| *s <= end).max() {
+            Some(last) if last > self.after => self.after = last,
+            Some(_) => return Err(CANNOT_CHECK),
+            None if self.after >= end => return Ok(false),
+            None => return Err(CANNOT_CHECK),
+        }
+        Ok(self.after < end)
+    }
+}
 
 fn ensure(ok: bool) -> Result<()> {
     if ok {
@@ -290,17 +342,22 @@ pub(crate) async fn find(
         .ok_or(CANNOT_CHECK)?;
     let conversation = chain.slip.place;
     let now = super::private::find(&mut client, &d, conversation).await?;
-    let mut after = 0;
-    let mut read = 0usize;
+    let mut pages = Forward::of(&now);
     let mut found: Option<Handoff> = None;
     loop {
-        let opened = client.private_open(conversation, after, &seal).await?;
-        if opened.replies.is_empty() {
-            break;
-        }
-        for r in &opened.replies {
-            after = after.max(r.seq);
-            read += 1;
+        let opened = client
+            .private_open(conversation, pages.after(), &seal)
+            .await?;
+        let more = pages.step(
+            opened.head,
+            opened.floor,
+            opened
+                .replies
+                .iter()
+                .map(|r| r.seq)
+                .chain(opened.unreadable.iter().copied()),
+        )?;
+        for r in opened.replies.iter().filter(|r| pages.within(r.seq)) {
             let Some(data) = r.data.as_deref() else {
                 continue;
             };
@@ -325,7 +382,9 @@ pub(crate) async fn find(
                 found = Some(h);
             }
         }
-        ensure(read <= MAX_READ)?;
+        if !more {
+            break;
+        }
     }
     Ok(found.map(|h| (h, now)))
 }
@@ -488,16 +547,22 @@ pub(crate) async fn find_returned(
         out.sort();
         out
     };
-    let (mut after, mut read) = (0, 0usize);
+    let mut pages = Forward::of(&now);
     let (mut mine, mut result) = (None::<Handoff>, None::<Value>);
     loop {
-        let opened = client.private_open(conversation, after, &seal).await?;
-        if opened.replies.is_empty() {
-            break;
-        }
-        for r in &opened.replies {
-            after = after.max(r.seq);
-            read += 1;
+        let opened = client
+            .private_open(conversation, pages.after(), &seal)
+            .await?;
+        let more = pages.step(
+            opened.head,
+            opened.floor,
+            opened
+                .replies
+                .iter()
+                .map(|r| r.seq)
+                .chain(opened.unreadable.iter().copied()),
+        )?;
+        for r in opened.replies.iter().filter(|r| pages.within(r.seq)) {
             let Some(data) = r.data.as_deref() else {
                 continue;
             };
@@ -535,7 +600,9 @@ pub(crate) async fn find_returned(
                 result = Some(out);
             }
         }
-        ensure(read <= MAX_READ)?;
+        if !more {
+            break;
+        }
     }
     let (Some(mine), Some(out)) = (mine, result) else {
         return Ok(None);
@@ -591,15 +658,21 @@ pub(crate) async fn open_result(
         out.sort();
         out
     };
-    let (mut after, mut read, mut found) = (0, 0usize, None::<Value>);
+    let (mut pages, mut found) = (Forward::of(&now), None::<Value>);
     loop {
-        let opened = client.private_open(conversation, after, &seal).await?;
-        if opened.replies.is_empty() {
-            break;
-        }
-        for r in &opened.replies {
-            after = after.max(r.seq);
-            read += 1;
+        let opened = client
+            .private_open(conversation, pages.after(), &seal)
+            .await?;
+        let more = pages.step(
+            opened.head,
+            opened.floor,
+            opened
+                .replies
+                .iter()
+                .map(|r| r.seq)
+                .chain(opened.unreadable.iter().copied()),
+        )?;
+        for r in opened.replies.iter().filter(|r| pages.within(r.seq)) {
             let Some(data) = r.data.as_deref() else {
                 continue;
             };
@@ -616,7 +689,9 @@ pub(crate) async fn open_result(
                 found = Some(out);
             }
         }
-        ensure(read <= MAX_READ)?;
+        if !more {
+            break;
+        }
     }
     found.ok_or(crate::UNAVAILABLE)
 }
@@ -624,6 +699,83 @@ pub(crate) async fn open_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pages of `(head, floor, sequences)` read from `boundary` as the
+    /// loops read them: where each page was asked from, and the sequences
+    /// processed.
+    fn read(boundary: u64, pages: &[(u64, u64, Vec<u64>)]) -> Result<(Vec<u64>, Vec<u64>)> {
+        let mut f = Forward::from(boundary);
+        let (mut asked, mut done) = (Vec::new(), Vec::new());
+        for (head, floor, seqs) in pages {
+            asked.push(f.after());
+            let more = f.step(*head, *floor, seqs.iter().copied())?;
+            done.extend(seqs.iter().copied().filter(|s| f.within(*s)));
+            if !more {
+                return Ok((asked, done));
+            }
+        }
+        Err(Failure("not_done"))
+    }
+
+    fn asked(boundary: u64, pages: &[(u64, u64, Vec<u64>)]) -> Result<Vec<u64>> {
+        read(boundary, pages).map(|(a, _)| a)
+    }
+
+    #[test]
+    fn a_page_of_only_unreadable_replies_never_ends_the_read() {
+        // Replies 4-6 are sealed to an epoch this device holds no key for;
+        // the handoff at 9 is still reached.
+        let pages = [
+            (10, 0, vec![1, 2, 3]),
+            (10, 0, vec![4, 5, 6]),
+            (10, 0, vec![7, 8, 9, 10]),
+        ];
+        assert_eq!(asked(0, &pages), Ok(vec![0, 3, 6]));
+        // An empty conversation reads one page.
+        assert_eq!(asked(0, &[(0, 0, vec![])]), Ok(vec![0]));
+    }
+
+    #[test]
+    fn a_reply_past_the_fixed_head_is_never_processed() {
+        // Head 6 when the read began; a conflicting handoff lands at 7
+        // while it runs, on the last page. Only 1-6 are processed, so the
+        // one handoff at 5 is found and nothing conflicts with it.
+        let growing = [(6, 0, vec![1, 2, 3]), (20, 0, vec![4, 5, 6, 7])];
+        let (asked, done) = read(0, &growing).unwrap();
+        assert_eq!((asked, done.clone()), (vec![0, 3], vec![1, 2, 3, 4, 5, 6]));
+        let handoffs = [(5, "A"), (7, "B")];
+        let mut found = None;
+        for (seq, h) in handoffs {
+            if done.contains(&seq) {
+                assert!(found.is_none_or(|f| f == h), "conflict at {seq}");
+                found = Some(h);
+            }
+        }
+        assert_eq!(found, Some("A"));
+    }
+
+    #[test]
+    fn a_conversation_retained_away_or_before_this_reader_reads_out_empty() {
+        // Head = floor = 10: every reply was removed by retention.
+        assert_eq!(read(10, &[(10, 10, vec![])]), Ok((vec![10], vec![])));
+        // Retention passed the head after the conversation was listed.
+        assert_eq!(read(4, &[(10, 10, vec![])]), Ok((vec![4], vec![])));
+        // Added after the last reply: nothing before this reader is visible.
+        assert_eq!(read(7, &[(7, 0, vec![])]), Ok((vec![7], vec![])));
+        // Replies after the floor are still all read.
+        let tail = [(12, 8, vec![9, 10]), (12, 8, vec![11, 12])];
+        assert_eq!(read(8, &tail), Ok((vec![8, 10], vec![9, 10, 11, 12])));
+    }
+
+    #[test]
+    fn a_page_without_progress_before_the_head_is_cannot_check() {
+        let stuck = [(10, 0, vec![1, 2]), (10, 0, vec![])];
+        assert_eq!(asked(0, &stuck), Err(CANNOT_CHECK));
+        let repeat = [(10, 0, vec![1, 2]), (10, 0, vec![2])];
+        assert_eq!(asked(0, &repeat), Err(CANNOT_CHECK));
+        // Above the floor, an empty page before the head is a missing page.
+        assert_eq!(asked(3, &[(10, 3, vec![])]), Err(CANNOT_CHECK));
+    }
 
     const REQUEST: Id = [2; 16];
     const BOT: Id = [7; 16];

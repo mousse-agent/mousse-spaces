@@ -16,8 +16,11 @@ use spaces_core::{wire::Owner, Id};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-/// In-memory handles and candidates kept per process.
-const MAX_HELD: usize = 8;
+/// How long a protected input or reviewed candidate is held in memory: a
+/// setup code's lifetime. Expired ones are dropped when the next is added,
+/// so what is held stays bounded by time, not by count.
+const HELD_MS: u64 = 600_000;
+const HELD: std::time::Duration = std::time::Duration::from_millis(HELD_MS);
 
 fn fresh_key() -> Result<SoftwareKey> {
     loop {
@@ -45,11 +48,9 @@ pub(super) fn protect(profile: &mut Profile, input: &str) -> Result<Value> {
     if value.len() > 4096 {
         return Err(INVALID);
     }
-    if profile.secrets.len() >= MAX_HELD {
-        profile.secrets.remove(0);
-    }
     let handle = opaque()?;
-    profile.secrets.push((handle.clone(), value));
+    let now = std::time::Instant::now();
+    profile.secrets.push((handle.clone(), value), now, HELD);
     Ok(json!({ "codeHandle": handle }))
 }
 
@@ -67,12 +68,12 @@ pub(super) fn connect(profile: &mut Profile, input: &str) -> Result<Value> {
     if req.intent != "create" || req.locator != "server_link" {
         return Err(Failure("unsupported"));
     }
-    let at = profile
+    let now = std::time::Instant::now();
+    profile.secrets.prune(now);
+    let (_, (_, value)) = profile
         .secrets
-        .iter()
-        .position(|(h, _)| *h == req.code_handle)
+        .take(|(h, _)| *h == req.code_handle)
         .ok_or(INVALID)?;
-    let (_, value) = profile.secrets.remove(at);
     let mut parts = value.split_whitespace();
     let (Some(link), Some(code), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(INVALID);
@@ -99,15 +100,16 @@ pub(super) fn connect(profile: &mut Profile, input: &str) -> Result<Value> {
         (None, other) => other,
     };
     let candidate_id = opaque()?;
-    if profile.candidates.len() >= MAX_HELD {
-        profile.candidates.remove(0);
-    }
-    profile.candidates.push(Candidate {
-        id: candidate_id.clone(),
-        link: link.to_owned(),
-        code: Zeroizing::new(code.to_owned()),
-        server,
-    });
+    profile.candidates.push(
+        Candidate {
+            id: candidate_id.clone(),
+            link: link.to_owned(),
+            code: Zeroizing::new(code.to_owned()),
+            server,
+        },
+        now,
+        HELD,
+    );
     Ok(
         json!({"candidateId":candidate_id,"host":format!("{}:{}", named.origin.host(), named.origin.port()),
         "fingerprint":hex::encode(named.fingerprint),"trust":trust,"capabilities":["create"]}),
@@ -125,7 +127,7 @@ struct Confirm {
 
 /// How long a delayed finish may still commit on the server: the code
 /// lifetime plus the attempt window. Until then a saved claim is never dropped.
-const CLAIM_WINDOW_MS: u64 = 600_000 + 60_000;
+const CLAIM_WINDOW_MS: u64 = HELD_MS + 60_000;
 
 /// A saved claim: handle, state, creator secret and start time (Unix ms).
 type SavedClaim = (String, String, [u8; 32], u64);
@@ -148,7 +150,10 @@ fn saved_claim(profile: &Profile, server: &Endpoint) -> Result<Option<SavedClaim
 /// names a server this profile does not have.
 fn confirming(profile: &Profile, req: &Confirm) -> Result<Option<Arc<Endpoint>>> {
     let id = req.candidate_id.as_ref();
-    let candidate = profile.candidates.iter().find(|c| Some(&c.id) == id);
+    let candidate = profile
+        .candidates
+        .get(|c| Some(&c.id) == id)
+        .map(|(_, c)| c);
     if let Some(server) = candidate.and_then(|c| c.server.clone()) {
         return Ok(Some(server));
     }
@@ -185,7 +190,7 @@ pub(super) async fn confirm(profile: &mut Profile, input: &str) -> Result<Value>
     let Some(server) = confirming(profile, &req)? else {
         profile
             .candidates
-            .retain(|c| Some(&c.id) != req.candidate_id.as_ref());
+            .take(|c| Some(&c.id) == req.candidate_id.as_ref());
         return Ok(json!({"state":"failed","errorCode":"trust_failed"}));
     };
     if let Some((handle, state, secret, started)) = saved_claim(profile, &server)? {
@@ -214,13 +219,12 @@ pub(super) async fn confirm(profile: &mut Profile, input: &str) -> Result<Value>
         }
     }
     let id = req.candidate_id.ok_or(INVALID)?;
-    let at = profile
-        .candidates
-        .iter()
-        .position(|c| c.id == id)
-        .ok_or(INVALID)?;
-    // A candidate is single use, whatever the outcome.
-    let candidate = profile.candidates.remove(at);
+    // A candidate is single use, whatever the outcome. A journaled claim
+    // was resumed above; a new one never starts from an expired candidate.
+    let (deadline, candidate) = profile.candidates.take(|c| c.id == id).ok_or(INVALID)?;
+    if std::time::Instant::now() >= deadline {
+        return Err(Failure("expired"));
+    }
     if candidate.server.is_none() {
         return Ok(json!({"state":"failed","errorCode":"trust_failed"}));
     }
@@ -322,8 +326,11 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
         }
         Destination::Hosted(_) => return Err(INVALID),
     };
-    let name = spaces_core::label(&req.name).map_err(|_| Failure("invalid_name"))?;
-    let display = spaces_core::label(&req.display_name).map_err(|_| Failure("invalid_name"))?;
+    // Past the old limits only where the server echoes `long-names-v1`:
+    // spaces-client checks that once connected.
+    let name = spaces_core::read_label(&req.name).map_err(|_| Failure("invalid_name"))?;
+    let display =
+        spaces_core::read_label(&req.display_name).map_err(|_| Failure("invalid_name"))?;
     // The handle names the server it was claimed on, if the profile has it.
     let here: String = profile
         .db
@@ -461,4 +468,140 @@ fn finish(
         params![created.group, op_id],
     )?;
     Ok(json!({"state":"created","groupId":handle,"channelId":hex::encode(created.general)}))
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+    use spaces_client::locator::{Connection, Context, Format, Locator, Trust};
+
+    fn profile(root: &std::path::Path) -> Profile {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Profile::open_hosted(root, [9; 16]).unwrap()
+    }
+
+    fn handle(p: &mut Profile, n: u8) -> String {
+        let link = Locator::Setup(Connection {
+            origin: format!("https://s{n}.example.com").parse().unwrap(),
+            fingerprint: [n; 32],
+            trust: Trust::Ca,
+        })
+        .encode(
+            Format::Paste,
+            spaces_client::now().unwrap(),
+            Context::Remote,
+        )
+        .unwrap();
+        let value = json!({ "value": format!("{} CODE-1234", link.as_str()) });
+        protect(p, &value.to_string()).unwrap()["codeHandle"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn block<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    /// A server nothing answers at, as a reviewed candidate names it.
+    fn held(p: &mut Profile, id: &str, deadline: std::time::Instant) -> Arc<crate::Endpoint> {
+        let server = Arc::new(crate::Endpoint {
+            address: spaces_client::Address::Socket("127.0.0.1:9".parse().unwrap()),
+            trust: spaces_client::Trust::Pinned {
+                ca: Vec::new(),
+                spki: [7; 32],
+            },
+            server: fresh_key().unwrap().public_key(),
+            declare_features: true,
+            reach: spaces_client::Reach::Any,
+        });
+        p.candidates.items.push_back((
+            deadline,
+            Candidate {
+                id: id.into(),
+                link: "link".into(),
+                code: Zeroizing::new("CODE-1234".into()),
+                server: Some(server.clone()),
+            },
+        ));
+        server
+    }
+
+    #[test]
+    fn an_expired_candidate_never_starts_a_claim_but_a_journaled_one_resumes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = profile(root.path());
+        let past = std::time::Instant::now();
+        held(&mut p, "c1", past);
+        let confirm_with = |id: &str| {
+            json!({"operationId":"op1","decision":"connect","candidateId":id}).to_string()
+        };
+        assert_eq!(
+            block(confirm(&mut p, &confirm_with("c1"))),
+            Err(Failure("expired"))
+        );
+        // Spent, and nothing was journaled or sent.
+        assert!(p.candidates.is_empty());
+        let claims = |p: &Profile| -> i64 {
+            p.db.query_row("SELECT count(*) FROM servers", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(claims(&p), 0);
+        // A claim already journaled ready for that server still answers,
+        // even from an expired candidate.
+        let server = held(&mut p, "c2", past);
+        p.db.execute(
+            "INSERT INTO servers(handle,op_id,creator,claim,state,started,destination)
+             VALUES('h1','op0',?,?,'ready',1,?)",
+            params![[1u8; 32], [2u8; 16], destination(&server).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            block(confirm(&mut p, &confirm_with("c2"))),
+            Ok(json!({"state":"ready","serverHandle":"h1"}))
+        );
+    }
+
+    fn connected(p: &mut Profile, handle: &str) -> Result<Value> {
+        let req = json!({"intent":"create","locator":"server_link","codeHandle":handle});
+        connect(p, &req.to_string())
+    }
+
+    #[test]
+    fn twenty_setups_are_all_held_until_they_expire() {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = profile(root.path());
+        // Well past the old eight: every input and candidate is kept.
+        let handles: Vec<String> = (1..=20).map(|n| handle(&mut p, n)).collect();
+        assert_eq!(p.secrets.len(), 20);
+        let mut ids = Vec::new();
+        for h in &handles {
+            ids.push(connected(&mut p, h).unwrap()["candidateId"].clone());
+        }
+        assert!(p.secrets.is_empty());
+        let held: Vec<Value> = p.candidates.iter().map(|c| json!(c.id)).collect();
+        assert_eq!(held, ids);
+
+        // Expired ones are dropped when the next is added, and an expired
+        // handle no longer connects.
+        let past = std::time::Instant::now();
+        for (deadline, _) in p.candidates.items.iter_mut().take(5) {
+            *deadline = past;
+        }
+        let (stale, fresh) = (handle(&mut p, 21), handle(&mut p, 22));
+        p.secrets.items[0].0 = past;
+        assert_eq!(connected(&mut p, &stale), Err(INVALID));
+        connected(&mut p, &fresh).unwrap();
+        assert!(p.secrets.is_empty());
+        assert_eq!(p.candidates.len(), 16);
+        assert_eq!(json!(p.candidates.iter().next().unwrap().id), ids[5]);
+    }
 }

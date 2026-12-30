@@ -1,18 +1,24 @@
 //! The only signing entry points accept typed Space records.
+pub mod account;
 pub mod answer;
 pub mod approvals;
 pub mod bot_keys;
 pub mod directory;
+pub mod files;
 pub mod genesis;
+pub mod identity;
 pub mod legacy;
 pub mod local;
+pub mod mentions;
 pub mod owner;
 pub mod private;
+pub mod reactions;
 pub mod requests;
 mod signer;
+pub mod unread;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
-use crate::{label, Id, PublicKey, Selection};
+use crate::{read_label, Id, PublicKey, Selection};
 pub use mousse_net_core::cbor::{Fields, Value};
 use mousse_net_core::{
     cbor::{encode, FieldError},
@@ -37,6 +43,13 @@ pub const FEATURE_LIVE_ANNOTATIONS: &str = "live-annotations";
 /// Declared in `hello` field 3 by clients that accept optional `addedAt`
 /// timestamps on `device.list` items (field 4).
 pub const FEATURE_DEVICE_ADDED_AT: &str = "device-added-at";
+/// Declared in `hello` field 3, and echoed in `challenge` field 2 by servers
+/// that page `device.list` requests: such a client may send the request
+/// cursor (field 3), and gets the requests by ID after it, at most
+/// [`DEVICE_REQUEST_PAGE`], with the next cursor in field 4.
+pub const FEATURE_DEVICE_REQUEST_PAGES: &str = "device-request-pages";
+/// Open device requests in one `device.list` reply.
+pub const DEVICE_REQUEST_PAGE: u64 = 64;
 /// Declared in `hello` field 3 by clients that accept inactive bot entries
 /// (field 6 set to 1) in `group.roster` bot pages.
 pub const FEATURE_INACTIVE_BOTS: &str = "inactive-bots";
@@ -53,6 +66,10 @@ pub const FEATURE_LARGE_ROSTERS: &str = "large-rosters";
 /// Echoed in `challenge` field 2 by servers that take a signed command too
 /// large for one frame as `command.part` frames, then run it by its digest.
 pub const FEATURE_LARGE_COMMANDS: &str = "large-commands";
+/// Echoed in `challenge` field 2 by servers that answer `channel.unread`
+/// ([`unread`]): unread counts that leave out the caller's own messages from
+/// every one of its devices. A client never declares it.
+pub const FEATURE_UNREAD: &str = "unread-own";
 /// Bytes of a signed command in one `command.part`.
 pub const COMMAND_PART: usize = 12 * 1024;
 /// Declared in `hello` field 3 (and echoed in `challenge` field 2 by capable
@@ -63,6 +80,13 @@ pub const FEATURE_LIVE_REAUTH: &str = "live-reauth";
 /// servers) to negotiate resumable watches (optional start cursors, revision
 /// and read-mark baselines, floor and visibility diffs, and `reset_required`).
 pub const FEATURE_WATCH_RESUME: &str = "watch-resume";
+/// Declared in `hello` field 3 with `watch-resume`, and echoed in `challenge`
+/// field 2 by servers that keep a channel visibility log. A `changed` event
+/// then names only the channels whose visibility changed since the watch's
+/// last revision, in pages: every page but the last carries field 9 = 1 and
+/// the revision it runs up to, which the client takes only from the last.
+/// A watch is reset only when it is behind what the log keeps.
+pub const FEATURE_WATCH_CHANGES: &str = "watch-changes";
 /// The server keeps roles and bots' `answer` rights, serves `role.list` and
 /// `right.read`, and checks a bot's reply against the right of the person it
 /// answers (`send` field 3). Echoed by every server that has it.
@@ -75,6 +99,33 @@ pub const FEATURE_PRIVATE: &str = "private-v0";
 /// that record it: `bot.register` key 4 and `group.roster` bot key 7. Without
 /// the echo a client must refuse to register a personal bot.
 pub const FEATURE_PERSONAL: &str = "personal-v0";
+/// Echoed in `challenge` field 2 by servers that take any number of `hello`
+/// field 3 names within a `CONTROL` frame. Older servers refuse more than
+/// [`OLD_HELLO_NAMES`].
+pub const FEATURE_HELLO_NAMES: &str = "hello-names-v1";
+/// The most `hello` field 3 names a server without
+/// [`FEATURE_HELLO_NAMES`] takes.
+pub const OLD_HELLO_NAMES: usize = 16;
+/// Stage W (`docs/groups-wire-caps.md`, section 3). Declared by clients that
+/// read the mentions extension (history row field 5, live event field 7, bot
+/// `mentions` row field 8). A server's echo means it enforces no count caps:
+/// mentions past 32 in the extension, no store count caps, and rosters and
+/// device requests read by page. Records still fit one `send` frame
+/// ([`SEND`]); larger ones need parts, a separate future feature (`parts-v1`).
+/// A client writes over an old cap only on a connection that got the echo.
+pub const FEATURE_UNBOUNDED: &str = "unbounded-v1";
+/// Files in Group channel messages (`wire::files`): declared in `hello`
+/// field 3 and echoed in `challenge` field 2 by servers that keep them. Only
+/// with the echo may a client send `file.begin`, `file.part`, `file.read` or
+/// a `send` with files, and only a declared connection gets file records on
+/// history and mention rows.
+pub const FEATURE_FILES: &str = "files-v1";
+/// Declared by a client whose host reads names past the old writer limits
+/// (120 characters, 64 for roles) and directory pages shorter than their
+/// limit that still end at their cursor. `unbounded-v1` does not imply it:
+/// clients that declare that one still refuse such names. A server sends
+/// such a name only to a connection that declared this.
+pub const FEATURE_LONG_NAMES: &str = "long-names-v1";
 /// Echoed in `challenge` field 2 by servers that record a bot's mentions of
 /// other bots under a person's message (never declared by clients). Only
 /// then may a bot's `mentions` request carry field 3 = 1, which asks for
@@ -139,9 +190,12 @@ pub fn flag(f: &mut Fields, n: u64) -> Result<bool> {
         _ => Err(Invalid),
     }
 }
-fn name(f: &mut Fields, n: u64) -> Result<String> {
+/// A name on the wire: any [`read_label`], so a longer name still reads. A
+/// server checks the writer limits for a client without `long-names-v1`
+/// ([`Login::within_name_limits`], [`crate::Command::within_name_limits`]).
+fn shown(f: &mut Fields, n: u64) -> Result<String> {
     let s = f.text(n)?;
-    ensure(label(&s).map_err(|_| Invalid)? == s)?;
+    ensure(read_label(&s).map_err(|_| Invalid)? == s)?;
     Ok(s)
 }
 fn sign(record: Vec<u8>, k: &SoftwareKey) -> Vec<u8> {
@@ -152,6 +206,40 @@ fn checked(raw: &[u8], k: PublicKey) -> Result<Vec<u8>> {
     env.verify(&k).map_err(|_| Invalid)?;
     Ok(env.record)
 }
+/// The default most one `send` (or `event`) frame holds, encoded: the message
+/// (at most `MESSAGE + 512`), its annotation and every other record that rides
+/// inline (the mentions extension). A server refuses a larger frame before
+/// decoding or verifying anything in it (its socket limit and
+/// [`Frame::decode_with`]); a record that can grow past what fits goes by
+/// reference or in parts instead (`docs/groups-wire-caps.md` 7). Events and
+/// every session without a wider bound keep it.
+pub const SEND: usize = MESSAGE + 2048;
+
+/// The `send` bound of a session: [`SEND`], or [`FRAME`] once the session
+/// negotiated files (`files-v1`), whose `send` carries the files record.
+/// Callers pass `false` until files exist.
+pub fn send_bound(files: bool) -> usize {
+    if files {
+        FRAME
+    } else {
+        SEND
+    }
+}
+
+/// Whether a `send` frame for `group` with this body fits `bound` (from
+/// [`send_bound`]). Generic over what the body carries: a sender checks the
+/// whole encoded frame and refuses an oversized one locally (a format bound,
+/// `limit`).
+pub fn send_fits(group: Id, body: &[u8], bound: usize) -> bool {
+    let frame = Frame {
+        kind: "send".into(),
+        id: [0; 16],
+        group: Some(group),
+        body: body.to_vec(),
+    };
+    frame.encode().len() <= bound
+}
+
 pub struct Frame {
     pub kind: String,
     pub id: Id,
@@ -179,7 +267,15 @@ impl Frame {
         }
         pack(m)
     }
+    /// [`Self::decode_with`] at the default `send` bound, [`SEND`].
     pub fn decode(raw: &[u8]) -> Result<Self> {
+        Self::decode_with(raw, SEND)
+    }
+
+    /// Decode a frame, taking the `send` bound from the caller's session
+    /// ([`send_bound`]), which also bounds a `file.part`; `event` frames always
+    /// keep [`SEND`].
+    pub fn decode_with(raw: &[u8], send: usize) -> Result<Self> {
         ensure(raw.len() <= FRAME)?;
         let mut f = Fields::decode(raw)?;
         ensure(f.uint(1)? == 1)?;
@@ -188,7 +284,8 @@ impl Frame {
             kind.len() <= 32
                 && (raw.len() <= CONTROL
                     || kind == "ok"
-                    || (matches!(kind.as_str(), "send" | "event") && raw.len() <= MESSAGE + 2048)),
+                    || ((kind == "send" || kind == "file.part") && raw.len() <= send)
+                    || (kind == "event" && raw.len() <= SEND)),
         )?;
         let frame = Self {
             kind,
@@ -304,8 +401,57 @@ pub enum Login {
         name: String,
         display: String,
     },
+    /// A new key asks for a one-time challenge for one device ticket
+    /// (`account::TicketChallenge`). Never opens a session.
+    TicketChallenge {
+        member: Id,
+        ticket: Id,
+    },
+    /// A new key redeems a device ticket of an account computer.
+    DeviceTicket(account::Redeem),
+    /// An account device opens with the newest Plus list naming it (F3):
+    /// renewal and recovery from suspension in one path.
+    AccountOpen(account::Refresh),
+    /// Revoke the device a signed revoke statement names. The proof's key
+    /// may be any key: the statement is the authority. Never opens a session.
+    RevokeStatement(account::Revocation),
 }
+impl Action {
+    /// Refuse a name past the writer limits ([`crate::MAX_LABEL_CHARS`],
+    /// [`crate::rights::MAX_ROLE_NAME`] for a role): what a client checks
+    /// before writing to a server that did not echo `long-names-v1`.
+    pub fn within_name_limits(&self) -> Result<()> {
+        let over = |n: &String, limit| n.chars().count() > limit;
+        let label = crate::MAX_LABEL_CHARS;
+        ensure(!match self {
+            Self::Create(o) => over(&o.name, label) || over(&o.display, label),
+            Self::Private(name)
+            | Self::Rename(name)
+            | Self::RegisterBot { name, .. }
+            | Self::RegisterPersonalBot { name, .. } => over(name, label),
+            Self::CreateChannel(s) | Self::UpdateChannel(_, s) => over(&s.name, label),
+            Self::SaveRole { name, .. } => over(name, crate::rights::MAX_ROLE_NAME),
+            _ => false,
+        })
+    }
+}
+
 impl Login {
+    /// Refuse a Group or display name past [`crate::MAX_LABEL_CHARS`]: what
+    /// a server asks of a client without `long-names-v1`.
+    pub fn within_name_limits(&self) -> Result<()> {
+        let names: &[&String] = match self {
+            Self::Join { display, .. } | Self::ManagedJoin { display, .. } => &[display],
+            Self::Initialize { name, display, .. } => &[name, display],
+            _ => &[],
+        };
+        ensure(
+            names
+                .iter()
+                .all(|n| n.chars().count() <= crate::MAX_LABEL_CHARS),
+        )
+    }
+
     pub fn request_kind(&self) -> &'static str {
         match self {
             Self::PendingStatus(_)
@@ -329,6 +475,31 @@ impl Login {
             Self::PendingFind(_) => "pending.find",
             Self::ManagedPending { cancel: false, .. } => "pending.status",
             Self::ManagedPending { cancel: true, .. } => "pending.cancel",
+            Self::TicketChallenge { .. } => "ticket.challenge",
+            Self::DeviceTicket(_) => "device.ticket",
+            Self::AccountOpen(_) => "account.open",
+            Self::RevokeStatement(_) => "revoke.statement",
+        }
+    }
+    /// The digest a `device.ticket` or `account.open` signs for a list that
+    /// follows in `list.part` frames.
+    pub fn list_digest(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::DeviceTicket(r) => r.list_digest,
+            Self::AccountOpen(r) => r.list_digest,
+            _ => None,
+        }
+    }
+    /// The account-device fields a login carries, signed by digest.
+    fn account_payload(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::TicketChallenge { member, ticket } => {
+                Some(account::challenge_payload(member, ticket))
+            }
+            Self::DeviceTicket(r) => Some(r.encode()),
+            Self::AccountOpen(r) => Some(r.encode()),
+            Self::RevokeStatement(r) => Some(r.encode()),
+            _ => None,
         }
     }
     fn record(&self, c: &Challenge, g: Option<Id>, id: Id, k: PublicKey) -> Vec<u8> {
@@ -378,6 +549,9 @@ impl Login {
         } = self
         {
             m.extend([(14, bytes(op)), (15, text(name)), (16, text(display))])
+        }
+        if let Some(payload) = self.account_payload() {
+            m.push((19, bytes(&Sha256::digest(payload))))
         }
         pack(m)
     }
@@ -451,6 +625,9 @@ impl Login {
         {
             m.extend([(10, bytes(op)), (11, text(name)), (12, text(display))])
         }
+        if let Some(payload) = self.account_payload() {
+            m.push((15, Bytes(payload)))
+        }
         pack(m)
     }
 }
@@ -473,8 +650,8 @@ impl Proof {
             ("initialize", Some(_)) => Login::Initialize {
                 pass: f.bytes(9)?,
                 op: f.fixed(10)?,
-                name: name(&mut f, 11)?,
-                display: name(&mut f, 12)?,
+                name: shown(&mut f, 11)?,
+                display: shown(&mut f, 12)?,
             },
             ("bot", Some(_)) => match f.optional(9) {
                 None => Login::Bot,
@@ -485,6 +662,19 @@ impl Proof {
             ("device.add", Some(_)) => Login::AddDevice {
                 member: f.fixed(14)?,
             },
+            ("ticket.challenge", Some(_)) => {
+                let (member, ticket) = account::read_challenge_payload(&f.bytes(15)?)?;
+                Login::TicketChallenge { member, ticket }
+            }
+            ("device.ticket", Some(_)) => {
+                Login::DeviceTicket(account::Redeem::decode(&f.bytes(15)?)?)
+            }
+            ("account.open", Some(_)) => {
+                Login::AccountOpen(account::Refresh::decode(&f.bytes(15)?)?)
+            }
+            ("revoke.statement", Some(_)) => {
+                Login::RevokeStatement(account::Revocation::decode(&f.bytes(15)?)?)
+            }
             (kind @ ("pending.status" | "pending.cancel"), Some(_)) => {
                 let id = f.fixed(8)?;
                 let cancel = kind == "pending.cancel";
@@ -497,7 +687,7 @@ impl Proof {
             }
             ("join", Some(_)) => {
                 let invite = f.fixed(6)?;
-                let display = name(&mut f, 7)?;
+                let display = shown(&mut f, 7)?;
                 match f.optional(9) {
                     None => Login::Join { invite, display },
                     Some(Bytes(pass)) => Login::ManagedJoin {
@@ -522,6 +712,19 @@ impl Proof {
     }
     pub fn login(&self) -> &Login {
         &self.login
+    }
+    /// Put the list a verified login named by digest in place, once its
+    /// bytes match that digest; the login then reads as if sent inline.
+    pub fn attach_list(&mut self, list: Vec<u8>) -> Result<()> {
+        let (slot, digest) = match &mut self.login {
+            Login::DeviceTicket(r) => (&mut r.list, &mut r.list_digest),
+            Login::AccountOpen(r) => (&mut r.list, &mut r.list_digest),
+            _ => return Err(Invalid),
+        };
+        ensure(*digest == Some(account::list_digest(&list)))?;
+        *slot = list;
+        *digest = None;
+        Ok(())
     }
     pub fn group(&self) -> Option<Id> {
         self.group
@@ -953,8 +1156,8 @@ impl Action {
         let action = match verb {
             "create" if member.is_none() => {
                 let o = Owner {
-                    name: name(&mut p, 1)?,
-                    display: name(&mut p, 2)?,
+                    name: shown(&mut p, 1)?,
+                    display: shown(&mut p, 2)?,
                     device: public(&mut p, 3)?,
                     proof: p.bytes(4)?,
                 };
@@ -1377,6 +1580,40 @@ mod management_tests;
 mod tests {
     use super::*;
 
+    /// A `send` frame of exactly [`SEND`] encoded bytes passes the sender's
+    /// check and a server's decoder; one byte more fails both, whatever it
+    /// carries.
+    #[test]
+    fn a_send_frame_just_over_the_bound_is_refused() {
+        let group = [7; 16];
+        let frame = |n: usize| Frame {
+            kind: "send".into(),
+            id: [1; 16],
+            group: Some(group),
+            body: vec![0; n],
+        };
+        let n = (0..SEND)
+            .rev()
+            .find(|n| frame(*n).encode().len() == SEND)
+            .unwrap();
+        let bound = send_bound(false);
+        assert_eq!(bound, SEND);
+        assert!(send_fits(group, &frame(n).body, bound));
+        assert!(Frame::decode_with(&frame(n).encode(), bound).is_ok());
+        assert_eq!(frame(n + 1).encode().len(), SEND + 1);
+        assert!(!send_fits(group, &frame(n + 1).body, bound));
+        assert!(Frame::decode_with(&frame(n + 1).encode(), bound).is_err());
+        assert!(Frame::decode(&frame(n + 1).encode()).is_err());
+        // A session's wider bound applies to `send` only; events keep SEND.
+        assert!(Frame::decode_with(&frame(n + 1).encode(), send_bound(true)).is_ok());
+        let event = Frame {
+            kind: "event".into(),
+            ..frame(n + 2)
+        };
+        assert!(event.encode().len() > SEND);
+        assert!(Frame::decode_with(&event.encode(), send_bound(true)).is_err());
+    }
+
     #[test]
     fn a_challenge_is_accepted_from_a_server_whose_clock_runs_ahead() {
         let server = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
@@ -1661,6 +1898,85 @@ mod tests {
     }
 
     #[test]
+    fn an_action_within_the_old_limits_is_checked_only_on_its_names() {
+        let long = "a".repeat(crate::MAX_LABEL_CHARS + 1);
+        let ok = "a".repeat(crate::MAX_LABEL_CHARS);
+        let selection = |name: &str| Selection {
+            name: name.into(),
+            members: vec![],
+            bots: vec![],
+        };
+        let role = |name: &str| Action::SaveRole {
+            role: [1; 16],
+            name: name.into(),
+            members: vec![],
+        };
+        for (n, (fits, action)) in [
+            (true, Action::Rename(ok.clone())),
+            (false, Action::Rename(long.clone())),
+            (false, Action::Private(long.clone())),
+            (false, Action::CreateChannel(selection(&long))),
+            (false, Action::UpdateChannel([1; 16], selection(&long))),
+            (true, Action::UpdateChannel([1; 16], selection(&ok))),
+            (true, role(&"r".repeat(crate::rights::MAX_ROLE_NAME))),
+            (false, role(&"r".repeat(crate::rights::MAX_ROLE_NAME + 1))),
+            (true, Action::Invite(1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(action.within_name_limits().is_ok(), fits, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_login_within_the_old_limits_is_checked_only_on_its_names() {
+        let long = "j".repeat(crate::MAX_LABEL_CHARS + 1);
+        let ok = "j".repeat(crate::MAX_LABEL_CHARS);
+        let join = |display: &str| Login::Join {
+            invite: [1; 16],
+            display: display.into(),
+        };
+        let init = |name: &str, display: &str| Login::Initialize {
+            pass: vec![],
+            op: [1; 16],
+            name: name.into(),
+            display: display.into(),
+        };
+        assert!(join(&ok).within_name_limits().is_ok());
+        assert!(join(&long).within_name_limits().is_err());
+        let managed = Login::ManagedJoin {
+            pass: vec![],
+            invite: [1; 16],
+            display: long.clone(),
+        };
+        assert!(managed.within_name_limits().is_err());
+        assert!(init(&ok, &ok).within_name_limits().is_ok());
+        assert!(init(&long, &ok).within_name_limits().is_err());
+        assert!(init(&ok, &long).within_name_limits().is_err());
+        assert!(Login::Open.within_name_limits().is_ok());
+    }
+
+    #[test]
+    fn names_on_the_wire_take_any_length_within_the_byte_bound() {
+        let field = |s: &str| Fields::decode(&pack(vec![(1, text(s))])).unwrap();
+        let long = "a".repeat(crate::MAX_LABEL_CHARS + 1);
+        assert_eq!(shown(&mut field(&long), 1).unwrap(), long);
+        let widest = "🦀".repeat(crate::MAX_LABEL_BYTES / 4);
+        assert_eq!(shown(&mut field(&widest), 1).unwrap(), widest);
+        // Not trimmed, not NFC, empty, control characters or over the byte bound.
+        for bad in [
+            " a",
+            "Cafe\u{301}",
+            "",
+            "a\u{1b}b",
+            &"a".repeat(crate::MAX_LABEL_BYTES + 1),
+        ] {
+            assert!(shown(&mut field(bad), 1).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn applicant_proof_binds_id_and_operation_even_if_both_labels_are_rewritten() {
         let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
         let challenge = |n| Challenge {
@@ -1778,7 +2094,7 @@ mod tests {
 /// that echo [`FEATURE_ROLES`].
 pub mod roles {
     use super::{bytes, ensure, pack, read_ids, sorted_ids, text, Fields, Invalid, Result, Value};
-    use crate::rights::{role_name, AnswerRight, Role, MAX_NAMED, MAX_ROLES};
+    use crate::rights::{AnswerRight, Role, MAX_NAMED, MAX_ROLES};
     use crate::Id;
     use Value::*;
 
@@ -1830,7 +2146,7 @@ pub mod roles {
             for item in items {
                 let mut r = Fields::from_value(item).map_err(|_| Invalid)?;
                 let id = r.fixed(1)?;
-                let name = role_name(&r.text(2)?).map_err(|_| Invalid)?;
+                let name = crate::read_label(&r.text(2)?).map_err(|_| Invalid)?;
                 let members = read_ids(&mut r, 3, MAX_NAMED)?;
                 // One join revision per member, in the members' order.
                 let joined = match r.optional(4) {
@@ -1968,6 +2284,31 @@ pub mod roles {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_role_name_past_the_old_writer_limit_reads() {
+            let long = "r".repeat(crate::rights::MAX_ROLE_NAME + 1);
+            assert!(crate::rights::role_name(&long).is_err());
+            let list = |name: String| RoleList {
+                revision: 1,
+                roles: vec![Role {
+                    id: [1; 16],
+                    name,
+                    members: vec![],
+                    joined: vec![],
+                }],
+            };
+            let read =
+                |name: String| RoleList::decode(Fields::decode(&list(name).encode()).unwrap());
+            assert_eq!(read(long.clone()).unwrap(), list(long));
+            for bad in [
+                String::new(),
+                "a\u{0}b".into(),
+                "a".repeat(crate::MAX_LABEL_BYTES + 1),
+            ] {
+                assert!(read(bad).is_err());
+            }
+        }
 
         #[test]
         fn replies_read_back_and_unset_differs_from_nobody() {

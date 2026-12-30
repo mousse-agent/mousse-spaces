@@ -19,6 +19,14 @@ pub struct Mention {
     pub committed: u64,
     pub signed: Vec<u8>,
     pub meta: Vec<u8>,
+    /// The signed mentions extension, when the message has one.
+    pub extension: Option<Vec<u8>>,
+    /// Whether the v1 annotation names this bot. When only the extension
+    /// does, a reader from before Stage W can't see why it was mentioned.
+    pub in_annotation: bool,
+    /// The signed file record (`files-v1`), if the message has files. The
+    /// bot reads them with [`BotSession::file_read`].
+    pub files: Option<Vec<u8>>,
     /// Whether its author may ask this bot now. A reply to it is refused
     /// otherwise; with no right saved, always true. For a bot's mention: its
     /// root's author and the calling bot's owner both may.
@@ -106,6 +114,18 @@ impl BotSession<'_> {
         self.0.history(channel, before, limit)
     }
 
+    /// Files of a message that mentions this bot, and no others.
+    pub fn file_read(
+        &self,
+        channel: Id,
+        message: Id,
+        index: u64,
+        offset: u64,
+        now: u64,
+    ) -> Result<crate::FileBytes> {
+        self.0.file_read(channel, message, index, offset, now)
+    }
+
     /// A bot's reply must carry an annotation naming the bot, and names the
     /// mention it answers when the bot has an `answer` right saved.
     pub fn send(
@@ -143,6 +163,33 @@ impl BotSession<'_> {
     ) -> Result<crate::Ack> {
         self.0
             .send_authorized(signed, Some(meta), reply_to, authorization, now)
+    }
+
+    /// [`Self::send_full`] with the mentions extension (`wire::mentions`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_extended(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        extension: Option<&[u8]>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        let extra = crate::exchange::Extra {
+            extension,
+            files: None,
+        };
+        self.0.send_records(
+            signed,
+            Some(meta),
+            extra,
+            reply_to,
+            answers,
+            authorization,
+            now,
+        )
     }
 
     /// [`Self::send`] with both: the server's confirmed rights for a Group
@@ -287,16 +334,26 @@ impl BotSession<'_> {
                 .collect::<Result<Vec<(Id, u64)>>>()?;
             // People's mentions are in `mentions`; other bots' are only in
             // `bot_asks`, read only when asked. Both share one cursor sequence.
+            // Each select carries the message's mentions extension and its
+            // file record (`files-v1`), the latter for a bot-asks row only as
+            // a bot's history does: for a message that mentions it.
+            let extension = extension_column(db)?.replace("messages.id", "m.id");
+            let record = crate::message_files::record_column(db, "m")?;
+            let asked = crate::message_files::record_column_for(db, "m", &actor)?;
             let asks = if bots && has_table(db, "bot_asks")? {
-                " UNION ALL
-                 SELECT k.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,k.root,k.caller
+                format!(
+                    " UNION ALL
+                 SELECT k.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{extension},
+                 {asked},k.root,k.caller
                  FROM bot_asks k JOIN messages m ON m.id=k.message
                  JOIN message_meta a ON a.message=m.id WHERE k.bot=?1 AND k.seq>?2"
+                )
             } else {
-                ""
+                String::new()
             };
             let mut q = db.prepare(&format!(
-                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,NULL,NULL
+                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{extension},
+                 {record},NULL,NULL
                  FROM mentions x JOIN messages m ON m.id=x.message
                  JOIN message_meta a ON a.message=m.id WHERE x.bot=?1 AND x.seq>?2{asks}
                  ORDER BY 1",
@@ -312,8 +369,12 @@ impl BotSession<'_> {
                 else {
                     continue;
                 };
+                let signed: Vec<u8> = r.get(4)?;
+                let meta: Vec<u8> = r.get(5)?;
+                let extension: Option<Vec<u8>> = r.get(7)?;
+                let in_annotation = extension.is_none() || annotation_names(&signed, &meta, bot)?;
                 let member: Id = r.get(6)?;
-                let origin = match (r.get::<_, Option<Id>>(7)?, r.get::<_, Option<Id>>(8)?) {
+                let origin = match (r.get::<_, Option<Id>>(9)?, r.get::<_, Option<Id>>(10)?) {
                     (Some(root), Some(caller)) => Some((root, caller)),
                     _ => None,
                 };
@@ -341,8 +402,11 @@ impl BotSession<'_> {
                     channel,
                     seq,
                     committed: counter(r.get(3)?)?,
-                    signed: r.get(4)?,
-                    meta: r.get(5)?,
+                    signed,
+                    meta,
+                    extension,
+                    in_annotation,
+                    files: r.get(8)?,
                     allowed,
                     ask,
                 });
@@ -471,6 +535,59 @@ pub(crate) fn stored_meta(db: &Connection, m: &Message, digest: Hash) -> Result<
         .optional()?;
     raw.map(|raw| Meta::verify(&raw, m, digest).map_err(|_| Error::Invalid))
         .transpose()
+}
+
+/// Whether a stored message's annotation names `bot`.
+fn annotation_names(signed: &[u8], meta: &[u8], bot: Id) -> Result<bool> {
+    let (m, digest) = Message::verify(signed).map_err(|_| Error::Invalid)?;
+    let meta = Meta::verify(meta, &m, digest).map_err(|_| Error::Invalid)?;
+    Ok(meta.mentions.binary_search(&bot).is_ok())
+}
+
+/// The history column that returns a message's mentions extension, if any
+/// are stored.
+pub(crate) fn extension_column(db: &Connection) -> Result<&'static str> {
+    Ok(if has_table(db, "message_mentions")? {
+        "(SELECT signed FROM message_mentions WHERE message=messages.id)"
+    } else {
+        "NULL"
+    })
+}
+
+/// Keep a message's mentions extension (`wire::mentions`) and record a
+/// person's mentions in it. The extension is disjoint from the annotation, so
+/// each bot is recorded, and invoked, once per message.
+pub(crate) fn record_extension(
+    db: &Connection,
+    extension: &spaces_core::wire::mentions::Mentions,
+    raw: &[u8],
+    actor: &Principal,
+) -> Result<()> {
+    // Added with the first extension; `record` made `mentions` already.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_mentions (
+            message BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            signed BLOB NOT NULL
+         ) STRICT;
+         CREATE TRIGGER IF NOT EXISTS forget_message_mentions AFTER DELETE ON messages
+         BEGIN
+            DELETE FROM message_mentions WHERE message=OLD.id;
+         END;",
+    )?;
+    db.execute(
+        "INSERT INTO message_mentions VALUES(?,?)",
+        params![extension.message, raw],
+    )?;
+    if let Principal::Bot(_) = actor {
+        return Ok(());
+    }
+    for target in &extension.mentions {
+        db.execute(
+            "INSERT INTO mentions(message,bot) VALUES(?,?)",
+            params![extension.message, target],
+        )?;
+    }
+    Ok(())
 }
 
 /// The history column that returns a message's annotation, if any are stored.

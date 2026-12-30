@@ -243,3 +243,46 @@ async fn device_requests_refuse_only_the_creator_key_when_one_is_set() {
     assert!(e.add_device(&key(7), g.group, g.owner).await.is_ok());
     s.shutdown().await;
 }
+
+/// A client that pages device requests reaches every one, past the 64 one
+/// reply holds. Only the member's own device lists them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_pages_through_every_waiting_device() {
+    let root = tempfile::tempdir().unwrap();
+    let local = Service::open(root.path())
+        .unwrap()
+        .create(&key(8), [5; 16], "Local", "Ana")
+        .unwrap();
+    let s = unclaimed_in(root).await;
+    let e = &s.endpoint;
+    let mut asked = Vec::new();
+    for n in 0..130u16 {
+        let mut secret = [0x44; 32];
+        secret[..2].copy_from_slice(&n.to_be_bytes());
+        let applicant = SoftwareKey::from_secret_bytes(&secret).unwrap();
+        asked.push(
+            e.add_device(&applicant, local.group, local.owner)
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    asked.sort_unstable();
+    let ana = key(8);
+    let mut client = e.open(&ana, local.group).await.unwrap();
+    let first = client.devices(None, false).await.unwrap();
+    assert_eq!(first.requests.len(), 64);
+    let mut seen = first.requests.iter().map(|r| r.id).collect::<Vec<_>>();
+    let mut at = first.requests_next;
+    while let Some(cursor) = at {
+        let page = client
+            .devices_with(None, false, Some(cursor))
+            .await
+            .unwrap();
+        assert!(page.requests.len() <= 64);
+        seen.extend(page.requests.iter().map(|r| r.id));
+        at = page.requests_next;
+    }
+    assert_eq!(seen, asked);
+    s.shutdown().await;
+}

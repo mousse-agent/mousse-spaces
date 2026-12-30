@@ -85,69 +85,88 @@ fn limits(version: u64, max_people: u64, max_bytes: u64) -> GroupLimits {
     }
 }
 
+/// What one more message adds: its row and its signed bytes.
+fn charge(raw: &[u8]) -> u64 {
+    169 + raw.len() as u64
+}
+
 #[test]
-fn the_last_byte_is_serialized_and_replay_safe() {
+fn a_tiny_budget_and_a_freeze_refuse_no_write() {
     let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
     let b = store.create(&key(1), [2; 16], "Other", "Mina").unwrap();
     let owner = store.session(g.group, &key(1)).unwrap();
-    let other = store.session(b.group, &key(1)).unwrap();
-    let start = store.usage(g.group).unwrap();
-    let admitted = start.logical_bytes + 18 + 2 + 98 + 137;
-    // Include both the device and the receipt in the admission decision.
-    store
-        .set_limits(g.group, limits(1, 2, admitted - 1))
-        .unwrap();
-    assert!(matches!(
-        owner.apply([3; 16], 1, admit(2)),
-        Err(Policy(Limit))
-    ));
-    assert_eq!(store.usage(g.group).unwrap(), start);
-    assert_eq!(owner.view().unwrap().revision, 1);
-    store.set_limits(g.group, limits(2, 2, admitted)).unwrap();
-    let jo = owner.apply([3; 16], 1, admit(2)).unwrap();
-    assert_eq!(owner.apply([3; 16], 1, admit(2)).unwrap(), jo);
-    assert_eq!(store.usage(g.group).unwrap().logical_bytes, admitted);
-    let member = store.session(g.group, &key(2)).unwrap();
-    let raw = message(g.group, g.general, jo.id, 2, 4, "One");
-    let full = admitted + 169 + raw.len() as u64;
-    store.set_limits(g.group, limits(3, 2, full - 1)).unwrap();
-    assert!(matches!(member.send(&raw, 1), Err(Policy(Limit))));
-    assert_eq!(owner.history(g.general, None, 1).unwrap().head, 0);
-    store.set_limits(g.group, limits(4, 2, full)).unwrap();
-    let ack = member.send(&raw, 2).unwrap();
-    assert_eq!(ack.seq, 1);
-    let second = message(g.group, g.general, g.owner, 1, 5, "Two");
-    assert!(matches!(owner.send(&second, 3), Err(Policy(Limit))));
+    // 1 KiB is less than the Group already holds, and it is frozen too.
+    let tiny = GroupLimits {
+        read_only: true,
+        ..limits(1, 1, 1024)
+    };
+    store.set_limits(g.group, tiny).unwrap();
+    let mut expected = store.usage(g.group).unwrap();
+    // Far more people than `max_people`, each a device and a receipt.
+    let mut people = Vec::new();
+    for n in 0..40u8 {
+        let jo = owner
+            .apply([10 + n; 16], 1 + u64::from(n), admit(100 + n))
+            .unwrap();
+        people.push((jo.id, 100 + n));
+    }
+    expected.active_people += 40;
+    expected.logical_bytes += 40 * (18 + 2 + 98 + 137);
+    assert_eq!(store.usage(g.group).unwrap(), expected);
+    // A replay is the same receipt and adds nothing.
+    assert_eq!(
+        owner.apply([10; 16], 1, admit(100)).unwrap().id,
+        people[0].0
+    );
+    // A burst of messages from everyone, far past the old budget.
+    for (i, (member, device)) in people.iter().enumerate() {
+        let session = store.session(g.group, &key(*device)).unwrap();
+        for k in 0..5u8 {
+            let id = (i * 5) as u8 + k;
+            let raw = message(g.group, g.general, *member, *device, id, "burst message");
+            let ack = session.send(&raw, 1).unwrap();
+            assert_eq!(session.send(&raw, 2).unwrap(), ack);
+            expected.logical_bytes += charge(&raw);
+        }
+    }
+    assert_eq!(owner.history(g.general, None, 1).unwrap().head, 200);
+    assert_eq!(store.usage(g.group).unwrap(), expected);
+    assert!(expected.logical_bytes > 50 * 1024);
+    assert_eq!(store.limits(g.group).unwrap(), Some(tiny));
+    // The other Group never had a policy and its usage is its own.
     assert_eq!(store.limits(b.group).unwrap(), None);
-    other.apply([3; 16], 1, admit(2)).unwrap();
+    let other = store.session(b.group, &key(1)).unwrap();
     other
         .send(&message(b.group, b.general, b.owner, 1, 4, "Other"), 1)
         .unwrap();
+
+    // Authorization still holds: an outsider, a changed message, a member
+    // acting as an admin and a revoked device are all refused.
+    assert!(matches!(
+        store.session(g.group, &key(9)),
+        Err(Policy(Denied))
+    ));
+    let (jo, device) = people[0];
+    let member = store.session(g.group, &key(device)).unwrap();
+    let changed = message(g.group, g.general, jo, device, 0, "Changed");
+    assert!(matches!(member.send(&changed, 3), Err(Policy(Conflict))));
+    assert!(matches!(
+        member.apply([90; 16], 41, admit(9)),
+        Err(Policy(Denied))
+    ));
+    let (device_id, rev) = owner.member_device(jo).unwrap();
+    owner.apply([91; 16], rev, RevokeDevice(device_id)).unwrap();
+    let fresh = message(g.group, g.general, jo, device, 250, "After revoke");
+    assert!(matches!(member.send(&fresh, 4), Err(Policy(Denied))));
+    let last = store.usage(g.group).unwrap();
+    assert_eq!(last.active_people, expected.active_people);
     drop(store);
 
     let store = Service::open(root.path()).unwrap();
-    let member = store.session(g.group, &key(2)).unwrap();
-    let owner = store.session(g.group, &key(1)).unwrap();
-    assert_eq!(store.limits(g.group).unwrap(), Some(limits(4, 2, full)));
-    assert_eq!(store.usage(g.group).unwrap().logical_bytes, full);
-    assert_eq!(member.send(&raw, 4).unwrap(), ack);
-    assert!(matches!(owner.send(&second, 4), Err(Policy(Limit))));
-    store.set_limits(g.group, limits(5, 1, 0)).unwrap();
-    assert_eq!(member.send(&raw, 5).unwrap(), ack);
-    assert_eq!(owner.apply([3; 16], 1, admit(2)).unwrap(), jo);
-    assert_eq!(member.history(g.general, None, 1).unwrap().head, 1);
-    let changed = message(g.group, g.general, jo.id, 2, 4, "Changed");
-    assert!(matches!(member.send(&changed, 6), Err(Policy(Conflict))));
-    let (device, rev) = owner.member_device(jo.id).unwrap();
-    owner.apply([6; 16], rev, RevokeDevice(device)).unwrap();
-    assert!(matches!(member.send(&raw, 7), Err(Policy(Denied))));
-    assert_eq!(store.usage(g.group).unwrap().active_people, 2);
-    owner.apply([7; 16], rev + 1, RemoveMember(jo.id)).unwrap();
-    assert_eq!(store.usage(g.group).unwrap().active_people, 1);
-    store.set_limits(g.group, limits(6, 1, 100_000)).unwrap();
-    assert_eq!(owner.send(&second, 8).unwrap().seq, 2);
+    assert_eq!(store.limits(g.group).unwrap(), Some(tiny));
+    assert_eq!(store.usage(g.group).unwrap(), last);
 }
 
 #[test]
@@ -177,26 +196,24 @@ fn refresh_is_monotone_and_never_resets_existing_receipts() {
         Err(Policy(Stale))
     ));
     assert_eq!(owner.apply([2; 16], 1, admit(2)).unwrap(), jo);
-    assert!(matches!(
-        owner.apply([3; 16], 2, admit(3)),
-        Err(Policy(Limit))
-    ));
+    // Frozen is reported, never enforced: grants and no-op edits go through.
+    owner.apply([3; 16], 2, admit(3)).unwrap();
     owner
-        .apply([4; 16], 2, AllowChannelCreation(false))
+        .apply([4; 16], 3, AllowChannelCreation(false))
         .unwrap();
-    assert!(matches!(
-        owner.apply([5; 16], 3, AllowChannelCreation(false)),
-        Err(Policy(Limit))
-    ));
-    assert!(matches!(
-        owner.apply([5; 16], 3, AllowChannelCreation(true)),
-        Err(Policy(Limit))
-    ));
-    store.set_limits(g.group, limits(3, 1, 50_000)).unwrap();
-    // Two people under a policy for one: nobody's writes stop.
+    owner
+        .apply([5; 16], 4, AllowChannelCreation(false))
+        .unwrap();
+    owner.apply([6; 16], 5, AllowChannelCreation(true)).unwrap();
+    // What Plus signs for a Group without limits.
+    let unlimited = limits(3, spaces_core::wire::MAX, spaces_core::wire::MAX);
+    store.set_limits(g.group, unlimited).unwrap();
+    assert_eq!(store.limits(g.group).unwrap(), Some(unlimited));
+    store.set_limits(g.group, limits(4, 1, 50_000)).unwrap();
+    // Three people under a policy for one: nobody's writes stop.
     let raw = message(g.group, g.general, g.owner, 1, 5, "Over seats");
     assert_eq!(owner.send(&raw, 10).unwrap().seq, 1);
-    owner.apply([6; 16], 3, RemoveMember(jo.id)).unwrap();
+    owner.apply([7; 16], 6, RemoveMember(jo.id)).unwrap();
 }
 
 #[test]
@@ -207,18 +224,30 @@ fn bootstrap_binds_original_policy_without_rolling_back_a_refresh() {
     let op = [1; 16];
     let size = 319 + 5 + 4;
     let initial = limits(1, 1, size);
-    for invalid in [
-        limits(1, 1, size - 1),
-        limits(0, 1, size),
-        GroupLimits {
-            read_only: true,
-            ..initial
-        },
-    ] {
+    // Only a policy the file cannot store is refused, before any slot.
+    for invalid in [limits(0, 1, size), limits(1, 1, spaces_core::wire::MAX + 1)] {
         assert!(matches!(
             store.create_with_limits(owner, op, "Atlas", "Mina", invalid),
             Err(Policy(Limit))
         ));
+    }
+    // A budget smaller than the new Group, a frozen one, and none at all.
+    for (n, policy) in [
+        limits(1, 1, 1),
+        GroupLimits {
+            read_only: true,
+            ..limits(1, 0, 0)
+        },
+        limits(1, spaces_core::wire::MAX, spaces_core::wire::MAX),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let made = store
+            .create_with_limits(owner, [20 + n as u8; 16], "Atlas", "Mina", policy)
+            .unwrap();
+        assert_eq!(store.limits(made.group).unwrap(), Some(policy));
+        assert_eq!(store.usage(made.group).unwrap().logical_bytes, size);
     }
     let g = store
         .create_with_limits(owner, op, "Atlas", "Mina", initial)
@@ -246,7 +275,7 @@ fn bootstrap_binds_original_policy_without_rolling_back_a_refresh() {
 }
 
 #[test]
-fn frozen_group_allows_strict_access_reductions_but_no_grants_or_noops() {
+fn a_frozen_group_takes_grants_and_edits_and_still_checks_access() {
     let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
@@ -276,38 +305,45 @@ fn frozen_group_allows_strict_access_reductions_but_no_grants_or_noops() {
     let guest_session = store.session(g.group, &key(2)).unwrap();
     let signed = message(g.group, room, guest, 2, 5, "Shared");
     guest_session.send(&signed, 1).unwrap();
-    store.set_limits(g.group, limits(1, 0, 0)).unwrap();
-    let reduced = select("Room", vec![g.owner], vec![]);
-    let renamed = select("Renamed", vec![g.owner], vec![]);
-    assert!(matches!(
-        owner.apply([5; 16], 4, Update(room, renamed)),
-        Err(Policy(Limit))
-    ));
+    store
+        .set_limits(
+            g.group,
+            GroupLimits {
+                read_only: true,
+                ..limits(1, 0, 0)
+            },
+        )
+        .unwrap();
+    let reduced = select("Renamed", vec![g.owner], vec![]);
     let receipt = owner
         .apply([5; 16], 4, Update(room, reduced.clone()))
         .unwrap();
     assert_eq!(
-        owner
-            .apply([5; 16], 4, Update(room, reduced.clone()))
-            .unwrap(),
+        owner.apply([5; 16], 4, Update(room, reduced)).unwrap(),
         receipt
     );
+    // The guest left the room: still refused, freeze or not.
     assert!(matches!(
         guest_session.send(&signed, 2),
         Err(Policy(Denied))
     ));
-    for edit in [reduced, original] {
-        assert!(matches!(
-            owner.apply([6; 16], 5, Update(room, edit)),
-            Err(Policy(Limit))
-        ));
+    // Grants go through again, and a no-op edit too.
+    owner
+        .apply([6; 16], 5, Update(room, original.clone()))
+        .unwrap();
+    owner.apply([7; 16], 6, Update(room, original)).unwrap();
+    let again = message(g.group, room, guest, 2, 6, "Back");
+    assert_eq!(guest_session.send(&again, 3).unwrap().seq, 2);
+    for n in 0..10u8 {
+        let raw = message(g.group, room, g.owner, 1, 10 + n, "frozen and busy");
+        owner.send(&raw, 4).unwrap();
     }
-    assert_eq!(owner.history(room, None, 1).unwrap().head, 1);
-    owner.apply([6; 16], 5, RemoveBot(bot)).unwrap();
+    assert_eq!(owner.history(room, None, 1).unwrap().head, 12);
+    owner.apply([8; 16], 7, RemoveBot(bot)).unwrap();
 }
 
 #[test]
-fn only_a_host_budget_limits_how_many_messages_a_group_keeps() {
+fn a_budget_never_limits_how_many_messages_a_group_keeps() {
     let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
@@ -320,7 +356,7 @@ fn only_a_host_budget_limits_how_many_messages_a_group_keeps() {
         .unwrap();
     drop(store);
 
-    // Fill the Group up to its old limit without 4,095 fsyncs. Only the new
+    // Fill the Group past its old limit without 4,095 fsyncs. Only the new
     // messages go through receipt and signature verification below.
     let db = rusqlite::Connection::open(
         root.path()
@@ -349,22 +385,21 @@ fn only_a_host_budget_limits_how_many_messages_a_group_keeps() {
     let room = owner.apply([9; 16], 1, Create(room)).unwrap().id;
     let elsewhere = message(g.group, room, g.owner, 1, 3, "elsewhere");
     assert_eq!(owner.send(&elsewhere, 2).unwrap().seq, 1);
-    let third = message(g.group, g.general, g.owner, 1, 4, "third");
-    assert_eq!(owner.send(&third, 2).unwrap().seq, 4098);
 
-    let before = store.usage(g.group).unwrap().logical_bytes;
-    let last = message(g.group, g.general, g.owner, 1, 5, "last");
-    let budget = before + 169 + last.len() as u64;
-    store.set_limits(g.group, limits(1, 1, budget)).unwrap();
-    assert_eq!(owner.send(&last, 2).unwrap().seq, 4099);
-    assert_eq!(store.usage(g.group).unwrap().logical_bytes, budget);
-    let extra = message(g.group, g.general, g.owner, 1, 6, "extra");
-    assert!(matches!(owner.send(&extra, 3), Err(Policy(Limit))));
-    assert_eq!(owner.send(&last, 4).unwrap().seq, 4099);
+    // A budget of exactly what the Group holds now: every later send is
+    // past it, and all of them are kept and counted.
+    let mut used = store.usage(g.group).unwrap().logical_bytes;
+    store.set_limits(g.group, limits(1, 1, used)).unwrap();
+    for n in 0..20u8 {
+        let raw = message(g.group, g.general, g.owner, 1, 10 + n, "past the budget");
+        assert_eq!(owner.send(&raw, 3).unwrap().seq, 4098 + u64::from(n));
+        used += charge(&raw);
+    }
+    assert_eq!(store.usage(g.group).unwrap().logical_bytes, used);
 }
 
 #[test]
-fn existing_v3_backfills_message_sizes_on_refresh_or_admitted_growth() {
+fn a_refresh_backfills_message_sizes_and_a_send_needs_none() {
     let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();
     let owner = key(1);
@@ -415,20 +450,21 @@ fn existing_v3_backfills_message_sizes_on_refresh_or_admitted_growth() {
     assert_eq!(schema(), indexed);
     assert_eq!(store.usage(g.group).unwrap(), used);
 
-    earlier();
-    let frozen = limits(2, 3, used.logical_bytes);
+    // A frozen policy smaller than the Group: the send is kept, it leaves
+    // the schema alone, and usage counts it without the index.
+    let frozen = GroupLimits {
+        read_only: true,
+        ..limits(2, 3, 1)
+    };
     store.set_limits(g.group, frozen).unwrap();
-    assert!(schema().1);
     earlier();
     let next = message(g.group, g.general, g.owner, 1, 2, "two");
-    assert!(matches!(session.send(&next, 3), Err(Policy(Limit))));
+    assert_eq!(session.send(&next, 3).unwrap().seq, 2);
     assert!(!schema().1);
-    store.set_limits(g.group, limits(3, 3, 100_000)).unwrap();
-    earlier();
-    assert_eq!(session.send(&next, 4).unwrap().seq, 2);
-    assert!(schema().1);
     assert_eq!(
         store.usage(g.group).unwrap().logical_bytes,
-        used.logical_bytes + 169 + next.len() as u64
+        used.logical_bytes + charge(&next)
     );
+    store.set_limits(g.group, limits(3, 3, 100_000)).unwrap();
+    assert!(schema().1);
 }

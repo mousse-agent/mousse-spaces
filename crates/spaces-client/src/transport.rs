@@ -38,10 +38,19 @@ pub(crate) struct Transport {
     pub(crate) large_rosters: bool,
     /// The server takes a large signed command in parts.
     pub(crate) large_commands: bool,
+    /// The server counts unread messages without the member's own.
+    pub(crate) unread_own: bool,
     pub(crate) server_live_reauth: bool,
     pub(crate) server_watch_resume: bool,
+    /// The server pages `device.list` requests.
+    pub(crate) server_device_request_pages: bool,
+    /// The server tells watches changes from its visibility log.
+    pub(crate) server_watch_changes: bool,
     /// The server keeps roles and answer rights (`roles-v1`).
     pub(crate) server_roles: bool,
+    /// The server echoed `unbounded-v1` on this connection: a send may carry
+    /// the mentions extension (Stage W).
+    pub(crate) server_unbounded: bool,
     /// The server keeps sealed private conversations (`private-v0`).
     pub(crate) server_private: bool,
     /// The server echoed `owner-stream-v0` (with private, gate open).
@@ -49,6 +58,19 @@ pub(crate) struct Transport {
     /// PENDING architecture review (D7): the server records a bot's signed
     /// kind (`personal-v0`).
     pub(crate) server_personal: bool,
+    /// The server keeps reactions and sends their live event (`reactions-v1`).
+    pub(crate) server_reactions: bool,
+    /// The server keeps files in channel messages (`files-v1`).
+    pub(crate) server_files: bool,
+    /// The server echoed `account-devices`.
+    pub(crate) server_account: bool,
+    /// The request in flight is an account-device frame or login: its named
+    /// refusals (`spaces_core::wire::account::CODES`) stay named. Any other
+    /// request reads them as `access_denied`, as before.
+    pub(crate) named: bool,
+    /// The server echoed `long-names-v1`: it sends and takes names past the
+    /// old limits on this connection.
+    pub(crate) server_long_names: bool,
     /// The server serves bots' mentions of other bots on request
     /// (`bot-asks-v1`).
     pub(crate) server_bot_asks: bool,
@@ -529,31 +551,40 @@ impl Transport {
             server_read_sync: false,
             large_rosters: false,
             large_commands: false,
+            unread_own: false,
+            server_unbounded: false,
+            server_long_names: false,
             server_live_reauth: false,
             server_watch_resume: false,
+            server_device_request_pages: false,
+            server_watch_changes: false,
             server_roles: false,
             server_private: false,
             server_owner_stream: false,
             server_personal: false,
+            server_reactions: false,
+            server_files: false,
+            server_account: false,
+            named: false,
             server_bot_asks: false,
             features_asked: false,
         })
     }
 
-    /// Connect and send `hello`, declaring optional features when asked.
+    /// Connect and send `hello`, declaring `names` as optional features when given.
     pub(crate) async fn hello(
         endpoint: &Endpoint,
         client: [u8; 32],
-        declare: bool,
+        names: Option<&[&str]>,
     ) -> Result<(Self, Fields)> {
-        Self::hello_via(endpoint, client, declare, None).await
+        Self::hello_via(endpoint, client, names, None).await
     }
 
     /// `hello`, dialing exactly `dial` when given (see `connect_via`).
     pub(crate) async fn hello_via(
         endpoint: &Endpoint,
         client: [u8; 32],
-        declare: bool,
+        names: Option<&[&str]>,
         dial: Option<&[SocketAddr]>,
     ) -> Result<(Self, Fields)> {
         let socket = timeout(TIMEOUT, connect_via(endpoint, dial))
@@ -565,32 +596,27 @@ impl Transport {
             server_read_sync: false,
             large_rosters: false,
             large_commands: false,
+            unread_own: false,
+            server_unbounded: false,
+            server_long_names: false,
             server_live_reauth: false,
             server_watch_resume: false,
+            server_device_request_pages: false,
+            server_watch_changes: false,
             server_roles: false,
             server_private: false,
             server_owner_stream: false,
             server_personal: false,
+            server_reactions: false,
+            server_files: false,
+            server_account: false,
+            named: false,
             server_bot_asks: false,
             features_asked: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
-        if declare {
-            hello.push((
-                3,
-                Array(vec![
-                    Text(spaces_core::wire::FEATURE_RETENTION_FLOOR.into()),
-                    Text(spaces_core::wire::FEATURE_LIVE_ANNOTATIONS.into()),
-                    Text(spaces_core::wire::FEATURE_DEVICE_ADDED_AT.into()),
-                    Text(spaces_core::wire::FEATURE_READ_SYNC.into()),
-                    Text(spaces_core::wire::FEATURE_INACTIVE_BOTS.into()),
-                    Text(spaces_core::wire::FEATURE_LIVE_REAUTH.into()),
-                    Text(spaces_core::wire::FEATURE_WATCH_RESUME.into()),
-                    Text(spaces_core::wire::FEATURE_ROLES.into()),
-                    Text(spaces_core::wire::FEATURE_PRIVATE.into()),
-                    Text(spaces_core::wire::FEATURE_PERSONAL.into()),
-                ]),
-            ));
+        if let Some(names) = names {
+            hello.push((3, Array(names.iter().map(|n| Text((*n).into())).collect())));
         }
         let response = t.exchange("hello", pack(hello), "challenge").await?;
         Ok((t, response))
@@ -605,52 +631,77 @@ impl Transport {
         let client = random()?;
         let server = legacy::Server::of(endpoint);
         let declare = endpoint.declare_features && !legacy::is_legacy(&server);
-        // Boxed: the TLS connect future is large and debug builds on Windows
-        // have small thread stacks.
-        let mut fell_back = false;
-        let (mut t, mut response) = match Box::pin(Self::hello(endpoint, client, declare)).await {
-            // A server from before feature negotiation refuses hello field 3
-            // with access_denied. Retry once without it.
-            Err(Error::Denied) if declare => {
-                fell_back = true;
-                Box::pin(Self::hello(endpoint, client, false)).await?
-            }
-            other => other?,
+        let hello = |names: Option<&'static [&'static str]>| async move {
+            // Boxed: the TLS connect future is large and debug builds on
+            // Windows have small thread stacks.
+            let (t, mut response) = Box::pin(Self::hello(endpoint, client, names)).await?;
+            let challenge = Challenge::verify(&response.bytes(1)?, endpoint.server, client, now()?)
+                .map_err(|_| Error::Trust)?;
+            let features = response.optional(2);
+            let wide = echoes(&features, spaces_core::wire::FEATURE_HELLO_NAMES);
+            Ok(names::Answer {
+                value: (t, challenge, features),
+                wide,
+            })
         };
-        let challenge = Challenge::verify(&response.bytes(1)?, endpoint.server, client, now()?)
-            .map_err(|_| Error::Trust)?;
-        let server_features = response.optional(2);
+        let order = names::order();
+        // Boxed: negotiating holds one connection while it opens the next,
+        // which would double this future on small debug-build stacks.
+        let negotiated = Box::pin(names::negotiate(order, declare, hello)).await?;
+        let (mut t, challenge, server_features) = negotiated.value;
+        let fell_back = declare && negotiated.sent.is_none();
+        // A name this client declares counts only if this hello carried it.
         let has_feature = |name: &str| {
             declare
-                && matches!(
-                    &server_features,
-                    Some(Array(names)) if names.iter().any(|n| matches!(n, Text(s) if s == name))
-                )
+                && echoes(&server_features, name)
+                && (!order.contains(&name)
+                    || negotiated.sent.is_some_and(|sent| sent.contains(&name)))
         };
         t.server_read_sync = has_feature(spaces_core::wire::FEATURE_READ_SYNC);
         t.server_live_reauth = has_feature(spaces_core::wire::FEATURE_LIVE_REAUTH);
         t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
+        t.server_device_request_pages =
+            has_feature(spaces_core::wire::FEATURE_DEVICE_REQUEST_PAGES);
+        t.server_watch_changes = has_feature(spaces_core::wire::FEATURE_WATCH_CHANGES);
         t.server_roles = has_feature(spaces_core::wire::FEATURE_ROLES);
         t.server_private = has_feature(spaces_core::wire::FEATURE_PRIVATE);
         t.server_owner_stream =
             t.server_private && has_feature(spaces_core::wire::owner::FEATURE_OWNER_STREAM);
         t.server_personal = has_feature(spaces_core::wire::FEATURE_PERSONAL);
+        t.server_reactions = has_feature(spaces_core::wire::reactions::FEATURE_REACTIONS);
+        t.server_files = has_feature(spaces_core::wire::FEATURE_FILES);
+        t.server_account = has_feature(spaces_core::wire::account::FEATURE_ACCOUNT_DEVICES);
+        // An account-device login goes only to a server that serves it.
+        if account_login(&login) && !t.server_account {
+            return Err(Error::Unsupported);
+        }
         t.server_bot_asks = has_feature(spaces_core::wire::FEATURE_BOT_ASKS);
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;
         t.large_rosters = has_feature(spaces_core::wire::FEATURE_LARGE_ROSTERS);
         t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
+        t.unread_own = has_feature(spaces_core::wire::FEATURE_UNREAD);
+        t.server_unbounded = has_feature(spaces_core::wire::FEATURE_UNBOUNDED);
+        t.server_long_names = has_feature(spaces_core::wire::FEATURE_LONG_NAMES);
+        // A longer name only to a server that takes it: any other would
+        // refuse the login and close the socket.
+        if !t.server_long_names && login.within_name_limits().is_err() {
+            return Err(Error::InvalidName);
+        }
         t.group = group;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;
+        t.named = account_login(&login);
         t.write(login.request_kind(), request, body).await?;
         let expected = if matches!(login, Login::Join { .. } | Login::ManagedJoin { .. }) {
             "pending"
         } else {
             "ok"
         };
-        let response = t.read(request, expected).await?;
+        let response = t.read(request, expected).await;
+        t.named = false;
+        let response = response?;
         // Only a fallback whose signed challenge and login both verified
         // marks the server as older, and only for a while.
         if fell_back {
@@ -709,7 +760,13 @@ impl Transport {
                 "pairing_failed" => Error::Pairing,
                 "update_required" => Error::UpdateRequired,
                 "reset_required" => Error::ResetRequired,
-                _ => Error::Invalid,
+                "invalid_request" => Error::Request,
+                "gone" => Error::Gone,
+                code => match account_code(code) {
+                    Some(code) if self.named => Error::Account(code),
+                    Some(_) => Error::Denied,
+                    None => Error::Invalid,
+                },
             }),
             kind if kind == expected => Ok(fields),
             _ => Err(Error::Invalid),
@@ -832,12 +889,198 @@ where
                     "limit" => Error::Limit,
                     "pairing_failed" => Error::Pairing,
                     "update_required" => Error::UpdateRequired,
-                    _ => Error::Invalid,
+                    code => account_code(code).map_or(Error::Invalid, |_| Error::Denied),
                 }),
                 _ => Err(Error::Invalid),
             };
         }
         return Err(Error::Invalid);
+    }
+}
+
+/// A login only a server that echoes `account-devices` takes.
+fn account_login(login: &Login) -> bool {
+    matches!(
+        login,
+        Login::TicketChallenge { .. }
+            | Login::DeviceTicket(_)
+            | Login::AccountOpen(_)
+            | Login::RevokeStatement(_)
+    )
+}
+
+/// The account-device refusals a server names, as their own codes.
+pub(crate) fn account_code(code: &str) -> Option<&'static str> {
+    spaces_core::wire::account::CODES
+        .iter()
+        .find(|c| **c == code)
+        .copied()
+}
+
+/// Whether a `challenge` field 2 echo names `name`.
+fn echoes(features: &Option<spaces_core::wire::Value>, name: &str) -> bool {
+    matches!(
+        features,
+        Some(Array(names)) if names.iter().any(|n| matches!(n, Text(s) if s == name))
+    )
+}
+
+/// The feature names declared in `hello` field 3, and how many a server
+/// gets, decided per connection: the first `hello` carries at most
+/// [`OLD_HELLO_NAMES`] of [`ORDER`], as older servers refuse more. Only when
+/// that same `hello`'s challenge echoes `hello-names-v1` does a second one
+/// carry all of them, so an older server sees more than [`OLD_HELLO_NAMES`]
+/// only if it was rolled back between those two hellos, which costs one
+/// refused `hello` and no retry.
+pub(crate) mod names {
+    use crate::Result;
+    use spaces_core::wire::{self, OLD_HELLO_NAMES};
+
+    /// Every name this client declares, in the order the first `hello` of a
+    /// connection carries them. The first ten were declared before
+    /// `hello-names-v1`. A new name joins the end, after these in this order
+    /// (docs/groups-wire-caps.md section 3): `unbounded-v1`,
+    /// `device-request-pages`, the watch-changes feature, `long-body-v1`,
+    /// `files-v1`, `reactions-v1`, `account-devices`, `long-names-v1` (only
+    /// for a host that opted in, [`ORDER_LONG_NAMES`]), `sealed-unbounded-v1`,
+    /// `sealed-long-v1`.
+    pub(crate) const ORDER: &[&str] = &[
+        wire::FEATURE_RETENTION_FLOOR,
+        wire::FEATURE_LIVE_ANNOTATIONS,
+        wire::FEATURE_DEVICE_ADDED_AT,
+        wire::FEATURE_READ_SYNC,
+        wire::FEATURE_INACTIVE_BOTS,
+        wire::FEATURE_LIVE_REAUTH,
+        wire::FEATURE_WATCH_RESUME,
+        wire::FEATURE_ROLES,
+        wire::FEATURE_PRIVATE,
+        wire::FEATURE_PERSONAL,
+        wire::FEATURE_UNBOUNDED,
+        wire::FEATURE_DEVICE_REQUEST_PAGES,
+        wire::FEATURE_WATCH_CHANGES,
+        wire::FEATURE_FILES,
+        wire::reactions::FEATURE_REACTIONS,
+        wire::account::FEATURE_ACCOUNT_DEVICES,
+    ];
+
+    /// [`ORDER`] and `long-names-v1`, for a host that reads long names.
+    pub(crate) const ORDER_LONG_NAMES: &[&str] = &[
+        wire::FEATURE_RETENTION_FLOOR,
+        wire::FEATURE_LIVE_ANNOTATIONS,
+        wire::FEATURE_DEVICE_ADDED_AT,
+        wire::FEATURE_READ_SYNC,
+        wire::FEATURE_INACTIVE_BOTS,
+        wire::FEATURE_LIVE_REAUTH,
+        wire::FEATURE_WATCH_RESUME,
+        wire::FEATURE_ROLES,
+        wire::FEATURE_PRIVATE,
+        wire::FEATURE_PERSONAL,
+        wire::FEATURE_UNBOUNDED,
+        wire::FEATURE_DEVICE_REQUEST_PAGES,
+        wire::FEATURE_WATCH_CHANGES,
+        wire::FEATURE_FILES,
+        wire::reactions::FEATURE_REACTIONS,
+        wire::account::FEATURE_ACCOUNT_DEVICES,
+        wire::FEATURE_LONG_NAMES,
+    ];
+
+    /// Set once this process's host reads long names (`declare_long_names`).
+    static LONG_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(crate) fn declare_long_names() {
+        LONG_NAMES.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    thread_local! {
+        static TEST_ORDER: std::cell::Cell<Option<&'static [&'static str]>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Tests only (feature `test-hooks`): declare `order` instead of
+    /// [`ORDER`] on this thread.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn set_test_order(order: Option<&'static [&'static str]>) {
+        TEST_ORDER.set(order);
+    }
+
+    /// The names this connection declares: [`ORDER`], or
+    /// [`ORDER_LONG_NAMES`] once the host reads long names.
+    pub(crate) fn order() -> &'static [&'static str] {
+        #[cfg(feature = "test-hooks")]
+        if let Some(order) = TEST_ORDER.get() {
+            return order;
+        }
+        chosen(LONG_NAMES.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) fn chosen(long_names: bool) -> &'static [&'static str] {
+        if long_names {
+            ORDER_LONG_NAMES
+        } else {
+            ORDER
+        }
+    }
+
+    /// A `hello` answered with a verified challenge.
+    pub(crate) struct Answer<T> {
+        pub(crate) value: T,
+        /// The challenge echoed `hello-names-v1`.
+        pub(crate) wide: bool,
+    }
+
+    pub(crate) struct Negotiated<T> {
+        pub(crate) value: T,
+        /// The names the answered `hello` carried; `None` when it carried no
+        /// field 3.
+        pub(crate) sent: Option<&'static [&'static str]>,
+    }
+
+    /// Say `hello` for one connection. Without `declare`, one `hello` with no
+    /// field 3. Otherwise:
+    /// 1. a `hello` with the first [`OLD_HELLO_NAMES`] of `order`; if it is
+    ///    refused (a server from before feature names), one `hello` with no
+    ///    field 3;
+    /// 2. if names were left out and that challenge echoes `hello-names-v1`,
+    ///    one immediate `hello` with all of them. If that one fails (a
+    ///    rollback in between), the first answer is used.
+    ///
+    /// So at most two `hello`s carry names, and the long list only follows a
+    /// fresh echo from the server that just answered.
+    pub(crate) async fn negotiate<T, F>(
+        order: &'static [&'static str],
+        declare: bool,
+        mut hello: impl FnMut(Option<&'static [&'static str]>) -> F,
+    ) -> Result<Negotiated<T>>
+    where
+        F: std::future::Future<Output = Result<Answer<T>>>,
+    {
+        if declare {
+            let first = &order[..order.len().min(OLD_HELLO_NAMES)];
+            match hello(Some(first)).await {
+                Ok(a) if a.wide && first.len() < order.len() => {
+                    // Boxed: `a` holds the first connection meanwhile.
+                    let (sent, value) = match Box::pin(hello(Some(order))).await {
+                        Ok(all) => (order, all.value),
+                        Err(_) => (first, a.value),
+                    };
+                    return Ok(Negotiated {
+                        value,
+                        sent: Some(sent),
+                    });
+                }
+                Ok(a) => {
+                    return Ok(Negotiated {
+                        value: a.value,
+                        sent: Some(first),
+                    })
+                }
+                Err(crate::Error::Denied) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let Answer { value, .. } = hello(None).await?;
+        Ok(Negotiated { value, sent: None })
     }
 }
 
@@ -906,6 +1149,27 @@ fn diag(code: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Each account-device refusal a server names stays that code; any other
+    /// unknown code is still an invalid answer.
+    #[test]
+    fn account_codes_keep_their_names() {
+        for code in spaces_core::wire::account::CODES {
+            assert_eq!(super::account_code(code), Some(*code));
+        }
+        assert_eq!(super::account_code("something_else"), None);
+    }
+
+    /// The account-device logins go only to a server that serves them.
+    #[test]
+    fn account_logins_are_recognized() {
+        use spaces_core::wire::Login;
+        assert!(super::account_login(&Login::TicketChallenge {
+            member: [1; 16],
+            ticket: [2; 16],
+        }));
+        assert!(!super::account_login(&Login::Open));
+    }
+
     use super::*;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, client_async};
@@ -961,6 +1225,134 @@ mod tests {
             vec![SocketAddr::new("93.184.216.34".parse().unwrap(), 443)]
         )
         .is_ok());
+    }
+
+    /// How a fake server answers `hello`.
+    #[derive(Clone, Copy)]
+    enum Fake {
+        /// Refuses field 3 entirely.
+        BeforeNames,
+        /// Takes at most 16 names and does not echo `hello-names-v1`.
+        Old,
+        /// Takes any number and echoes `hello-names-v1`.
+        New,
+        /// Echoes `hello-names-v1`, then is rolled back before the second
+        /// `hello` and refuses more than 16.
+        RolledBack,
+    }
+
+    /// Negotiate one connection with `fake`, returning each `hello`'s name
+    /// count (`None`: no field 3) and the outcome. The value is the index of
+    /// the `hello` whose answer is used.
+    async fn negotiate_with(
+        order: &'static [&'static str],
+        fake: Fake,
+    ) -> (Vec<Option<usize>>, names::Negotiated<usize>) {
+        let mut hellos = Vec::new();
+        let out = names::negotiate(order, true, |names: Option<&[&str]>| {
+            hellos.push(names.map(<[_]>::len));
+            let n = names.map_or(0, <[_]>::len);
+            let (takes, echo) = match fake {
+                Fake::BeforeNames => (names.is_none(), false),
+                Fake::Old => (n <= 16, false),
+                Fake::New => (true, true),
+                Fake::RolledBack => (n <= 16, true),
+            };
+            std::future::ready(if takes {
+                Ok(names::Answer {
+                    value: hellos.len() - 1,
+                    wide: echo,
+                })
+            } else {
+                Err(Error::Denied)
+            })
+        })
+        .await
+        .unwrap();
+        (hellos, out)
+    }
+
+    const NAMES: [&str; 19] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+        "s",
+    ];
+    const EIGHTEEN: &[&str] = NAMES.split_at(18).0;
+
+    /// With 18 or 19 names, an old server gets exactly the first 16 in one
+    /// `hello`, on every connection.
+    #[tokio::test]
+    async fn an_old_server_gets_the_first_sixteen_names() {
+        for order in [EIGHTEEN, &NAMES] {
+            for _ in 0..2 {
+                let (hellos, out) = negotiate_with(order, Fake::Old).await;
+                assert_eq!(hellos, [Some(16)]);
+                assert_eq!(out.sent.unwrap(), &order[..16]);
+            }
+        }
+    }
+
+    /// A server that echoes `hello-names-v1` after names were left out gets
+    /// one immediate second `hello` with all of them, on every connection:
+    /// nothing is remembered, so the first is always at most 16.
+    #[tokio::test]
+    async fn an_echo_brings_one_second_hello_with_every_name() {
+        for _ in 0..2 {
+            let (hellos, out) = negotiate_with(EIGHTEEN, Fake::New).await;
+            assert_eq!(hellos, [Some(16), Some(18)]);
+            assert_eq!(out.sent.unwrap(), EIGHTEEN);
+            assert_eq!(out.value, 1);
+        }
+        // Nothing left out: no second hello.
+        let (hellos, _) = negotiate_with(&NAMES[..16], Fake::New).await;
+        assert_eq!(hellos, [Some(16)]);
+    }
+
+    /// A rollback between the two `hello`s: the long one is refused and the
+    /// first answer, with 16 names, is used. No third `hello`.
+    #[tokio::test]
+    async fn a_rollback_between_the_two_hellos_keeps_the_first_sixteen() {
+        let (hellos, out) = negotiate_with(EIGHTEEN, Fake::RolledBack).await;
+        assert_eq!(hellos, [Some(16), Some(18)]);
+        assert_eq!(out.sent.unwrap(), &EIGHTEEN[..16]);
+        assert_eq!(out.value, 0);
+        // Older still: one hello with 16, then one with no names.
+        let (hellos, out) = negotiate_with(EIGHTEEN, Fake::BeforeNames).await;
+        assert_eq!(hellos, [Some(16), None]);
+        assert!(out.sent.is_none());
+    }
+
+    /// Today's names fit an old server unchanged: one `hello` with all of
+    /// them, and one retry without them for a server from before names.
+    #[tokio::test]
+    async fn todays_names_reach_old_servers_unchanged() {
+        assert!(names::ORDER.len() <= spaces_core::wire::OLD_HELLO_NAMES);
+        for fake in [Fake::Old, Fake::New, Fake::RolledBack] {
+            let (hellos, out) = negotiate_with(names::ORDER, fake).await;
+            assert_eq!(hellos, [Some(names::ORDER.len())]);
+            assert_eq!(out.sent.unwrap(), names::ORDER);
+        }
+        let (hellos, _) = negotiate_with(names::ORDER, Fake::BeforeNames).await;
+        assert_eq!(hellos, [Some(names::ORDER.len()), None]);
+    }
+
+    /// `long-names-v1` is [`names::ORDER`] plus one name at the end. With
+    /// `files-v1` that is 17 names: the first `hello` carries [`names::ORDER`]
+    /// whole (16), and `long-names-v1` rides the second `hello`, sent only
+    /// to a server that echoed `hello-names-v1`. A server older than that
+    /// has no long names to offer, so it loses nothing.
+    #[test]
+    fn long_names_only_add_one_name_at_the_end() {
+        let (last, rest) = names::ORDER_LONG_NAMES.split_last().unwrap();
+        assert_eq!(*last, spaces_core::wire::FEATURE_LONG_NAMES);
+        assert_eq!(rest, names::ORDER);
+        assert!(!names::ORDER.contains(last));
+        assert!(names::ORDER.len() <= spaces_core::wire::OLD_HELLO_NAMES);
+        assert_eq!(
+            &names::ORDER_LONG_NAMES[..spaces_core::wire::OLD_HELLO_NAMES],
+            names::ORDER
+        );
+        assert_eq!(names::chosen(false), names::ORDER);
+        assert_eq!(names::chosen(true), names::ORDER_LONG_NAMES);
     }
 
     #[tokio::test]

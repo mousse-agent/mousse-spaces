@@ -81,6 +81,9 @@ fn page_bounds_progress_and_response_extensions() {
     assert!(decode(vec![row(1), row(1)], 1).is_err());
     assert!(decode(vec![row(1), row(2), row(3)], 3).is_err());
     assert!(decode(vec![], 1).is_err());
+    // A short page still ends at its cursor (a server fills to its frame).
+    assert!(decode(vec![row(1)], 1).is_ok());
+    assert!(decode(vec![row(1)], 2).is_err());
     let max_look = format!(
         "v1|{}|{}|{}|{}|{}",
         "a".repeat(12),
@@ -180,4 +183,99 @@ fn a_roster_bot_reads_kind_only_as_one() {
         items.push((7, bad));
         assert!(Bot::decode(fields(&pack(items))).is_err());
     }
+}
+
+#[test]
+fn names_past_the_old_writer_limit_read_in_every_list() {
+    let long = "n".repeat(crate::MAX_LABEL_CHARS + 1);
+    assert!(crate::label(&long).is_err());
+    let channel = |name: &str| ChannelSummary {
+        id: [1; 16],
+        name: name.into(),
+        is_general: false,
+        head: 0,
+        floor: 0,
+        max_read: None,
+    };
+    let member = |name: &str| Member {
+        id: [1; 16],
+        name: name.into(),
+        role: "member".into(),
+    };
+    let bot = |name: &str| Bot {
+        id: [1; 16],
+        name: name.into(),
+        owner_member_id: [5; 16],
+        online: false,
+        look: None,
+        inactive: false,
+        personal: false,
+    };
+    let row = |v: Value| Fields::from_value(v).unwrap();
+    assert_eq!(
+        ChannelSummary::decode(row(channel(&long).encode())).unwrap(),
+        channel(&long)
+    );
+    assert_eq!(
+        Member::decode(row(member(&long).encode())).unwrap(),
+        member(&long)
+    );
+    assert_eq!(Bot::decode(row(bot(&long).encode())).unwrap(), bot(&long));
+    let over = "n".repeat(crate::MAX_LABEL_BYTES + 1);
+    for bad in ["", "a\nb", " padded", over.as_str()] {
+        assert!(ChannelSummary::decode(row(channel(bad).encode())).is_err());
+        assert!(Member::decode(row(member(bad).encode())).is_err());
+        assert!(Bot::decode(row(bot(bad).encode())).is_err());
+    }
+}
+
+/// Rows with the longest names fill a page only as far as its budget, and
+/// the short page reads back with its cursor at its last row.
+#[test]
+fn a_page_of_long_names_fits_its_frame_and_ends_at_its_cursor() {
+    let widest = "\u{1f980}".repeat(crate::MAX_LABEL_BYTES / 4);
+    let budget = super::super::CONTROL - 1024;
+    let mut page = Page {
+        items: (0..PAGE_LIMIT as u8)
+            .map(|i| ChannelSummary {
+                id: [i + 1; 16],
+                name: format!("{}{}", i, &widest[4..]),
+                is_general: false,
+                head: u64::MAX >> 1,
+                floor: 1,
+                max_read: Some(1),
+            })
+            .collect(),
+        next: None,
+        revision: 1,
+    };
+    page.fit(budget);
+    let kept = page.items.len();
+    assert!((1..PAGE_LIMIT as usize).contains(&kept), "{kept}");
+    assert_eq!(page.next, Some([kept as u8; 16]));
+    let raw = page.encode();
+    assert!(raw.len() <= budget, "{}", raw.len());
+    let read = Page::<ChannelSummary>::decode(fields(&raw), None, PAGE_LIMIT).unwrap();
+    assert_eq!(read.items.len(), kept);
+    assert_eq!(read.next, Some([kept as u8; 16]));
+    // A page that fits is left whole, with its own cursor.
+    let mut short = Page {
+        items: vec![Member {
+            id: [1; 16],
+            name: "Mina".into(),
+            role: "owner".into(),
+        }],
+        next: Some([1; 16]),
+        revision: 1,
+    };
+    short.fit(budget);
+    assert_eq!((short.items.len(), short.next), (1, Some([1; 16])));
+    // One row always stays, even over the budget.
+    let mut one = Page {
+        items: vec![short.items[0].clone(), short.items[0].clone()],
+        next: None,
+        revision: 1,
+    };
+    one.fit(1);
+    assert_eq!(one.items.len(), 1);
 }

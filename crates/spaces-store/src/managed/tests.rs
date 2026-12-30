@@ -61,11 +61,15 @@ fn interrupted_stage() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join(control), point).unwrap();
         let root = tmp.path().join("volume");
+        // No other test takes a service lock while the child may still hold
+        // copies of this process's files (see `files::SPAWNING`).
+        let spawning = files::SPAWNING.write().unwrap_or_else(|e| e.into_inner());
         let status = Command::new(env::current_exe().unwrap())
             .args(["--exact", "managed::tests::interrupted_stage"])
             .current_dir(tmp.path())
             .status()
             .unwrap();
+        drop(spawning);
         assert_eq!(status.code(), Some(73));
         let store = ManagedStore::open(&root).unwrap();
         let (handle, complete) = state(&store);
@@ -497,7 +501,7 @@ fn pre_lifecycle_foreign_binding_is_untouched() {
 }
 
 #[test]
-fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
+fn auto_bind_reinstall_ambiguous_duplicates_backfill_and_cap() {
     use spaces_core::Command;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("volume");
@@ -548,16 +552,16 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
         .unwrap();
     drop(db);
 
-    // Flag OFF refuses unknown key even with valid person_ref.
+    // A per-request recheck never binds an unknown key, even of the same person.
     let dev2 = key(11);
     assert!(matches!(
-        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), false, 1_000),
+        store.authorized(make_grant(&dev2, [0x70; 32], [0xe2; 32])),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
-    // Flag ON binds dev2 to the same member without bumping space.revision.
+    // Open binds dev2 to the same member without bumping space.revision.
     let s2 = store
-        .open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), true, 1_000)
+        .open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), 1_000)
         .unwrap();
     assert_eq!(s2.view().unwrap().people.unwrap().me, created.owner);
     let db = Connection::open(&path).unwrap();
@@ -587,11 +591,7 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     // Reinstall on the same active endpoint_ref with a new key is refused.
     let dev2_reinstall = key(12);
     assert!(matches!(
-        store.open_or_bind(
-            make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]),
-            true,
-            1_001
-        ),
+        store.open_or_bind(make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]), 1_001),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
@@ -629,15 +629,11 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     );
     drop(db);
     assert!(matches!(
-        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), true, 1_002),
+        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), 1_002),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
     assert!(matches!(
-        store.open_or_bind(
-            make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]),
-            true,
-            1_002
-        ),
+        store.open_or_bind(make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]), 1_002),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
@@ -667,12 +663,12 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     drop(db);
     // Backfill refuses endpoint_ref already bound to another row (dev2).
     assert!(matches!(
-        store.open_or_bind(make_grant(&legacy, [0x71; 32], [0xe2; 32]), false, 1_003),
+        store.open_or_bind(make_grant(&legacy, [0x71; 32], [0xe2; 32]), 1_003),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
-    // Backfill succeeds with fresh endpoint_ref even with auto_bind OFF.
+    // Backfill succeeds with a fresh endpoint_ref.
     assert!(store
-        .open_or_bind(make_grant(&legacy, [0x71; 32], [0xe3; 32]), false, 1_004)
+        .open_or_bind(make_grant(&legacy, [0x71; 32], [0xe3; 32]), 1_004)
         .is_ok());
 
     // Ambiguous duplicate active person_ref pauses auto-bind.
@@ -692,7 +688,7 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     .unwrap();
     drop(db);
     assert!(matches!(
-        store.open_or_bind(make_grant(&key(14), [0x71; 32], [0xe4; 32]), true, 1_005),
+        store.open_or_bind(make_grant(&key(14), [0x71; 32], [0xe4; 32]), 1_005),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
@@ -731,7 +727,6 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
                 limits: ro_limits,
                 ..make_grant(&key(15), [0x70; 32], [0xe5; 32])
             },
-            true,
             1_006
         )
         .is_ok());
@@ -741,7 +736,6 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
                 limits: ro_limits,
                 ..make_grant(&key(16), [0x70; 32], [0xe6; 32])
             },
-            true,
             1_007
         )
         .is_ok());
@@ -880,12 +874,12 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
     assert_eq!(out_owner.disabled_bots, 1);
     assert_eq!(out_owner.unmapped_legacy_devices, 1);
     assert!(matches!(
-        store.open_or_bind(make_grant(&owner, [0x70; 32], [0xe1; 32]), true, 4_001),
+        store.open_or_bind(make_grant(&owner, [0x70; 32], [0xe1; 32]), 4_001),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
     let recovered = key(24);
     let rec_session = store
-        .open_or_bind(make_grant(&recovered, [0x70; 32], [0xe9; 32]), true, 4_002)
+        .open_or_bind(make_grant(&recovered, [0x70; 32], [0xe9; 32]), 4_002)
         .unwrap();
     let me = rec_session.view().unwrap().people.unwrap();
     assert_eq!(me.me, created.owner);
@@ -984,7 +978,7 @@ fn person_refs_cleanup_rejoin_and_active_duplicate_migration() {
         .revoke_endpoint(req.space_id, [0xee; 32], 999)
         .unwrap();
     assert!(matches!(
-        store.open_or_bind(make_grant(&key(31), [0x77; 32], [0xe2; 32]), true, 1_000),
+        store.open_or_bind(make_grant(&key(31), [0x77; 32], [0xe2; 32]), 1_000),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
     let db = Connection::open(&path).unwrap();
@@ -1270,4 +1264,820 @@ fn a_staged_space_has_the_right_total_from_its_first_row() {
     assert_eq!(full, req.limits.max_bytes);
     let count = "SELECT count(*) FROM temp.sqlite_schema WHERE name='usage_stale'";
     assert_eq!(total(count), 0, "the full count agrees");
+}
+
+// A roster is read in parts of only their own rows, members in personRef
+// order before bots in key order, with no total cap and no part that loads
+// or sorts the whole roster.
+#[test]
+fn a_roster_part_reads_only_its_own_rows() {
+    const MEMBERS: u32 = 10_000;
+    const BOTS: u32 = 5;
+    const PART: usize = 3_000;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let owner = key(5);
+    let grant = ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: owner.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+        endpoint_ref: [1; 32],
+    };
+    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
+    // Person refs in reverse of insertion, so the order comes from the read.
+    let person = |n: u32| {
+        let mut p = [0x80; 32];
+        p[..4].copy_from_slice(&(u32::MAX - n).to_be_bytes());
+        p
+    };
+    let id = |tag: u8, n: u32| {
+        let mut id = [tag; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        id
+    };
+    let bot_pub = |n: u32| {
+        let mut secret = [0x40; 32];
+        secret[..4].copy_from_slice(&n.to_be_bytes());
+        let k = crate::SoftwareKey::from_secret_bytes(&secret).unwrap();
+        k.public_key().as_bytes().to_vec()
+    };
+    store
+        .opened
+        .hold(req.space_id, |held| {
+            store.with_held(held, receipt, |db| {
+                let tx = db.transaction()?;
+                for n in 0..MEMBERS {
+                    tx.execute(
+                        "INSERT INTO members(id,display,role) VALUES(?1,'P','member')",
+                        [id(0xa0, n)],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO person_refs(member_id,person_ref) VALUES(?1,?2)",
+                        rusqlite::params![id(0xa0, n), person(n)],
+                    )?;
+                }
+                for n in 0..BOTS {
+                    let mut device = [0xd0; 65];
+                    device[..4].copy_from_slice(&n.to_be_bytes());
+                    tx.execute(
+                        "INSERT INTO devices(id,member_id,pub) VALUES(?1,?2,?3)",
+                        rusqlite::params![id(0xd0, n), id(0xa0, n), device.as_slice()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO bots(id,name,pub,owner,runner) VALUES(?1,'b',?2,?3,?4)",
+                        rusqlite::params![id(0xb0, n), bot_pub(n), id(0xa0, n), id(0xd0, n)],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let whole = store.roster(req.space_id).unwrap().unwrap();
+    assert_eq!(whole.members.len(), MEMBERS as usize + 1);
+    assert_eq!(whole.bots.len(), BOTS as usize);
+    let part = |cursor: u64| match store
+        .settle_roster_part(req.space_id, req.epoch, 0, cursor, PART)
+        .unwrap()
+    {
+        Settlement::RosterPart(p) => p,
+        _ => panic!("not a roster part"),
+    };
+    let cursor_part = |cursor: u64| match store
+        .settle_roster_part(req.space_id, req.epoch, 0, cursor, 2_001)
+        .unwrap()
+    {
+        Settlement::RosterPart(p) => p.unwrap(),
+        _ => panic!("not a roster part"),
+    };
+    // Every part, wherever it starts, seeks to its first row: its steps stay
+    // near those of the first part and never grow with what came before.
+    let read_all = || {
+        let (mut members, mut bots, mut cursor, mut steps) = (vec![], vec![], 0, vec![]);
+        let mut seq = None;
+        loop {
+            let p = part(cursor).unwrap();
+            assert_eq!(
+                *seq.get_or_insert(p.roster.seq),
+                p.roster.seq,
+                "one snapshot"
+            );
+            assert!(p.roster.members.len() + p.roster.bots.len() <= PART);
+            let (member_steps, sorts, returned) = part_reads::LAST.get();
+            assert_eq!(sorts, 0, "a part sorted the roster");
+            assert!(returned <= PART + 1);
+            steps.push(member_steps);
+            members.extend(p.roster.members);
+            bots.extend(p.roster.bots);
+            match p.next {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        (members, bots, steps)
+    };
+    let (members, bots, steps) = read_all();
+    assert_eq!(steps.len(), 4);
+    assert_eq!(members, whole.members, "complete, in order, once each");
+    assert_eq!(bots, whole.bots);
+    // About 16 steps a row returned: the late parts cost no more than the
+    // first, where OFFSET paging cost the first plus every row before.
+    let first = steps[0];
+    assert!(
+        first < 20 * (PART as i32 + 1),
+        "{first} steps for the first part"
+    );
+    assert!(
+        steps[2] <= first + 100,
+        "a late part took {} steps",
+        steps[2]
+    );
+    // A part that starts among the bots seeks there too, without counting
+    // members, and the last part's bot read stays small.
+    let (bot_steps, bot_sorts) = part_reads::BOTS.get();
+    assert_eq!(bot_sorts, 0);
+    assert!(bot_steps < 2_000, "{bot_steps} steps to read {BOTS} bots");
+
+    // Parts of 2,001 rows end inside the bots: the last part holds one bot
+    // and starts from a bot cursor.
+    let (mut cursor, mut tail) = (0, None);
+    while let Some(next) = cursor_part(cursor).next {
+        cursor = next;
+        tail = Some(cursor_part(cursor));
+    }
+    let tail = tail.unwrap();
+    assert!(tail.roster.members.is_empty());
+    assert_eq!(tail.roster.bots, whole.bots[4..]);
+    assert_eq!(part_reads::BOTS.get().1, 0);
+
+    // Cursors this roster never gave are refused, never read as a position.
+    assert_eq!(part(1 << 63), None, "above i64::MAX");
+    assert_eq!(part(u64::MAX), None);
+    assert_eq!(part((1 << 62) | (1 << 61)), None, "bot row 0");
+    assert_eq!(part((1 << 61) | 9_999_999), None, "no such member row");
+    // A row index from an older server is refused, never read as a rowid,
+    // even where a member with that rowid exists: the reader restarts at 0.
+    for legacy in [1, 3_000, 6_000, 10_000, 1 << 62] {
+        assert_eq!(part(legacy), None, "old cursor {legacy}");
+    }
+
+    // The roster changes between parts: `seq` moves, the old cursor may name
+    // a row that has gone, and a read from 0 again is whole and consistent.
+    let first_part = part(0).unwrap();
+    let cursor = first_part.next.unwrap();
+    store
+        .opened
+        .hold(req.space_id, |held| {
+            store.with_held(held, receipt, |db| {
+                let tx = db.transaction()?;
+                // The row the cursor names leaves, and someone joins.
+                tx.execute(
+                    "DELETE FROM person_refs WHERE rowid=?",
+                    [i64::try_from(cursor & ((1 << 61) - 1)).unwrap()],
+                )?;
+                tx.execute(
+                    "INSERT INTO members(id,display,role) VALUES(?1,'P','member')",
+                    [id(0xa0, MEMBERS)],
+                )?;
+                tx.execute(
+                    "INSERT INTO person_refs(member_id,person_ref) VALUES(?1,?2)",
+                    rusqlite::params![id(0xa0, MEMBERS), person(MEMBERS)],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert_eq!(part(cursor), None, "a cursor whose row went is refused");
+    let changed = store.roster(req.space_id).unwrap().unwrap();
+    assert!(changed.seq > first_part.roster.seq);
+    let (members, bots, _) = read_all();
+    assert_eq!(members, changed.members);
+    assert_eq!(bots, changed.bots);
+    assert_eq!(members.len(), MEMBERS as usize + 1);
+}
+
+/// Revoking a managed endpoint drops that device's seal key and moves every
+/// private conversation its member reads to a new epoch, as a standalone
+/// device revoke does. Nothing new is sealed to the revoked device.
+#[test]
+fn revoke_endpoint_starts_a_private_epoch_without_the_device() {
+    use spaces_core::wire::{owner::KeeperReceipt, Message};
+    struct Keeper;
+    impl crate::Releaser for Keeper {
+        fn release(
+            &mut self,
+            r: &crate::Release,
+        ) -> std::result::Result<Vec<u8>, crate::ConfirmError> {
+            Ok(KeeperReceipt {
+                group: r.group,
+                message: r.message,
+                content: r.content,
+                readers: r.readers.clone(),
+                head: [0; 32],
+                generation: 1,
+                position: 0,
+                signature: vec![0; 64],
+            }
+            .encode())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let grant = |k: &crate::SoftwareKey, ep: [u8; 32]| ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: k.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+        endpoint_ref: ep,
+    };
+    let (one, two) = (key(40), key(41));
+    let (ep1, ep2) = ([0xe1; 32], [0xe2; 32]);
+    let created = store
+        .initialize(grant(&one, ep1), [1; 16], "Atlas", "Ada")
+        .unwrap();
+    store.open_or_bind(grant(&two, ep2), 1_000).unwrap();
+    let session = |k: &crate::SoftwareKey, ep: [u8; 32]| crate::Session {
+        source: crate::Source::Managed(&store, grant(k, ep)),
+        group: req.space_id,
+        key: k.public_key(),
+    };
+    session(&one, ep1)
+        .private_enroll(&[1; 65], &[1; 8])
+        .unwrap();
+    session(&two, ep2)
+        .private_enroll(&[2; 65], &[2; 8])
+        .unwrap();
+
+    // A conversation under a general message, sealed to both devices.
+    let signed = |channel: Id, id: Id, text: &str| {
+        Message {
+            group: req.space_id,
+            channel,
+            id,
+            member: created.owner,
+            author: one.public_key(),
+            created: 1,
+            text: text.into(),
+        }
+        .signed(&one)
+        .unwrap()
+    };
+    session(&one, ep1)
+        .send_with(&signed(created.general, [9; 16], "parent"), None, 1)
+        .unwrap();
+    let conv = [0x63; 16];
+    let sealed_to = || -> Vec<Vec<u8>> {
+        let mut keys: Vec<_> = session(&one, ep1)
+            .private_devices(crate::PrivatePlace::Conversation(conv), &[created.owner])
+            .unwrap()
+            .into_iter()
+            .map(|d| d.seal_key)
+            .collect();
+        keys.sort();
+        keys
+    };
+    session(&one, ep1)
+        .private_start(
+            conv,
+            created.general,
+            Some([9; 16]),
+            &[],
+            &signed(conv, conv, "sealed"),
+            &crate::EpochKey {
+                readers: vec![created.owner],
+                bots: vec![],
+                devices: vec![vec![1; 65], vec![2; 65]],
+                record: vec![1; 8],
+            },
+            Some(&mut Keeper),
+        )
+        .unwrap();
+    assert_eq!(sealed_to(), vec![vec![1; 65], vec![2; 65]]);
+    let path = root
+        .join("spaces")
+        .join(hex::encode(req.space_id))
+        .join("space.sqlite");
+    let epoch = || -> i64 {
+        Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT epoch FROM private_conversations WHERE id=?",
+                [conv],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let before = epoch();
+
+    let out = store.revoke_endpoint(req.space_id, ep2, 2_000).unwrap();
+    assert_eq!(out.revoked_devices, 1);
+    assert_eq!(epoch(), before + 1, "the revocation starts a new epoch");
+    assert_eq!(
+        sealed_to(),
+        vec![vec![1; 65]],
+        "the revoked device is left out"
+    );
+    // A record still sealed to the revoked device is refused under the new epoch.
+    assert!(matches!(
+        session(&one, ep1).private_rekey(
+            conv,
+            epoch() as u64,
+            &crate::EpochKey {
+                readers: vec![created.owner],
+                bots: vec![],
+                devices: vec![vec![1; 65], vec![2; 65]],
+                record: vec![2; 8],
+            },
+        ),
+        Err(Error::ReadersChanged)
+    ));
+    // The revocation is in the enrollment log, naming the device.
+    let logged: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM enrollment_log WHERE event='revoke_endpoint'
+             AND device_id=(SELECT id FROM devices WHERE pub=?) AND endpoint_ref=?",
+            params![two.public_key().as_bytes().as_slice(), ep2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(logged, 1);
+}
+
+fn raw_disk_io_error() -> std::io::Error {
+    #[cfg(windows)]
+    {
+        std::io::Error::from_raw_os_error(1117)
+    }
+    #[cfg(unix)]
+    {
+        std::io::Error::from_raw_os_error(5)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::io::Error::from(std::io::ErrorKind::StorageFull)
+    }
+}
+
+fn open_managed(root: &Path) -> ManagedStore {
+    if !root.exists() {
+        fs::create_dir(root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    ManagedStore::open(root).unwrap()
+}
+
+#[test]
+fn initialize_recovers_after_post_commit_durability_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    let store = open_managed(&root);
+    let make_grant = |receipt: StageReceipt, limits: GroupLimits| ManagedGrant {
+        receipt,
+        limits,
+        device: key(5).public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+        endpoint_ref: [0x80; 32],
+    };
+
+    // Case 1: fail after tx.commit() before checkpoint/flush.
+    let req1 = request();
+    let receipt1 = store.stage(req1).unwrap();
+    let grant1 = make_grant(receipt1, req1.limits);
+    let err = store
+        .initialize_with_barriers(
+            grant1,
+            [3; 16],
+            "Team",
+            "Ada",
+            |_db, _dir| Err(Error::Io(raw_disk_io_error())),
+            files::sync_directory,
+        )
+        .unwrap_err();
+    assert!(err.is_disk_fault(), "{err:?}");
+    let init1 = store.initialization(req1.space_id).unwrap().unwrap();
+    drop(store);
+
+    let store = open_managed(&root);
+    let mut synced = false;
+    let mut flushed = false;
+    let created1 = store
+        .initialize_with_barriers(
+            grant1,
+            [3; 16],
+            "Team",
+            "Ada",
+            |db, dir| {
+                flushed = true;
+                files::flush_group(db, dir)
+            },
+            |dir| {
+                synced = true;
+                files::sync_directory(dir)
+            },
+        )
+        .unwrap();
+    assert!(flushed && synced);
+    assert_eq!(created1.general, init1.general);
+    assert_eq!(
+        store
+            .initialization(req1.space_id)
+            .unwrap()
+            .unwrap()
+            .initialized_at,
+        init1.initialized_at
+    );
+
+    // Case 2: fail after checkpoint/flush before directory sync.
+    let req2 = StageRequest {
+        space_id: [17; 16],
+        epoch: 12,
+        job_id: [18; 16],
+        limits: req1.limits,
+    };
+    let receipt2 = store.stage(req2).unwrap();
+    let grant2 = make_grant(receipt2, req2.limits);
+    let mut flushed_before_fail = false;
+    let err = store
+        .initialize_with_barriers(
+            grant2,
+            [4; 16],
+            "Team2",
+            "Ada",
+            |db, dir| {
+                flushed_before_fail = true;
+                files::flush_group(db, dir)
+            },
+            |_dir| Err(Error::Io(raw_disk_io_error())),
+        )
+        .unwrap_err();
+    assert!(flushed_before_fail);
+    assert!(err.is_disk_fault(), "{err:?}");
+    let init2 = store.initialization(req2.space_id).unwrap().unwrap();
+    drop(store);
+
+    let store = open_managed(&root);
+    let created2 = store.initialize(grant2, [4; 16], "Team2", "Ada").unwrap();
+    assert_eq!(created2.general, init2.general);
+    assert_eq!(
+        store
+            .initialization(req2.space_id)
+            .unwrap()
+            .unwrap()
+            .initialized_at,
+        init2.initialized_at
+    );
+}
+
+#[test]
+fn stage_recovers_after_post_commit_durability_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    let spaces = root.join("spaces");
+    let store = open_managed(&root);
+    let req = request();
+    let space_dir = spaces.join(hex::encode(req.space_id));
+
+    // Case 1: fail after file commit before checkpoint/flush.
+    let err = store
+        .stage_with_barriers(
+            req,
+            |_db, _dir| Err(Error::Io(raw_disk_io_error())),
+            files::sync_directory,
+        )
+        .unwrap_err();
+    assert!(err.is_disk_fault(), "{err:?}");
+    let (handle, complete) = state(&store);
+    assert!(!complete);
+    assert!(space_dir.join("space.sqlite").exists());
+    drop(store);
+
+    // Case 2: fail after checkpoint/flush before group directory sync.
+    let store = open_managed(&root);
+    let mut flushed = false;
+    let err = store
+        .stage_with_barriers(
+            req,
+            |db, path| {
+                flushed = true;
+                files::flush_group(db, path)
+            },
+            |path| {
+                if path == space_dir {
+                    return Err(Error::Io(raw_disk_io_error()));
+                }
+                files::sync_directory(path)
+            },
+        )
+        .unwrap_err();
+    assert!(flushed);
+    assert!(err.is_disk_fault(), "{err:?}");
+    assert_eq!(state(&store), (handle, false));
+    drop(store);
+
+    // Case 3: fail after file commit and directory sync before catalog completes
+    // via a real SQLITE_FULL on the catalog database.
+    let store = open_managed(&root);
+    {
+        let catalog = store.catalog();
+        catalog
+            .execute_batch(
+                "CREATE TEMP TABLE ballast(b BLOB);
+                 CREATE TEMP TRIGGER full_stages AFTER UPDATE ON main.stages
+                 BEGIN INSERT INTO ballast VALUES(zeroblob(65536)); END;",
+            )
+            .unwrap();
+        for schema in ["main", "temp"] {
+            let pages: i64 = catalog
+                .query_row(&format!("PRAGMA {schema}.page_count"), [], |r| r.get(0))
+                .unwrap();
+            catalog
+                .pragma_update(Some(schema), "max_page_count", pages)
+                .unwrap();
+        }
+    }
+    let mut synced = Vec::new();
+    let err = store
+        .stage_with_sync(req, |path| {
+            synced.push(path.to_owned());
+            files::sync_directory(path)
+        })
+        .unwrap_err();
+    assert!(err.is_disk_fault(), "{err:?}");
+    assert_eq!(synced, [root.clone(), space_dir.clone(), spaces.clone()]);
+    assert_eq!(state(&store), (handle, false));
+    assert_eq!(store.assignment(req.space_id).unwrap(), None);
+    drop(store);
+
+    // Restart and replay: original receipt recovered, catalog completed once.
+    let store = open_managed(&root);
+    let receipt = store.stage(req).unwrap();
+    assert_eq!(receipt.handle, handle);
+    assert_eq!(state(&store), (handle, true));
+    assert_eq!(store.assignment(req.space_id).unwrap(), Some(receipt));
+    assert_eq!(store.stage(req).unwrap(), receipt);
+}
+
+/// A managed Group staged with a small policy, frozen or not, initializes,
+/// takes many more people than `max_people` and far more bytes than
+/// `max_bytes`, and keeps its policy as staged. The grant must still name it.
+#[test]
+fn a_managed_group_takes_people_and_bytes_past_its_staged_policy() {
+    use spaces_core::{wire::Message, Command};
+    for (n, limits) in [
+        // The old Free plan's 3 people, with 1 KiB standing in for 100 MB.
+        GroupLimits {
+            version: 1,
+            max_people: 3,
+            max_bytes: 1024,
+            read_only: false,
+        },
+        GroupLimits {
+            version: 1,
+            max_people: 0,
+            max_bytes: 0,
+            read_only: true,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("volume");
+        fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = ManagedStore::open(&root).unwrap();
+        let req = StageRequest {
+            limits,
+            ..request()
+        };
+        let receipt = store.stage(req).unwrap();
+        let grant = |k: &crate::SoftwareKey, limits| ManagedGrant {
+            receipt,
+            limits,
+            device: k.public_key(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            person_ref: [0x70; 32],
+            endpoint_ref: [k.public_key().as_bytes()[1]; 32],
+        };
+        let owner = key(5);
+        let created = store
+            .initialize(grant(&owner, limits), [3; 16], "Team", "Ada")
+            .unwrap();
+        let session = |k: &crate::SoftwareKey| crate::Session {
+            source: crate::Source::Managed(&store, grant(k, limits)),
+            group: req.space_id,
+            key: k.public_key(),
+        };
+        let mut revision = 1;
+        for p in 0..10u8 {
+            let admit = Command::Admit {
+                display: format!("Person {p}"),
+                key: key(20 + p).public_key(),
+                admin: false,
+            };
+            revision = session(&owner)
+                .apply([40 + p; 16], revision, admit)
+                .unwrap()
+                .revision;
+        }
+        for m in 0..60u8 {
+            let raw = Message {
+                group: req.space_id,
+                channel: created.general,
+                member: created.owner,
+                author: owner.public_key(),
+                id: [m; 16],
+                created: 1,
+                text: "x".repeat(2000),
+            }
+            .signed(&owner)
+            .unwrap();
+            session(&owner).send(&raw, 1).unwrap();
+        }
+        let path = root
+            .join("spaces")
+            .join(hex::encode(req.space_id))
+            .join("space.sqlite");
+        let db = Connection::open(&path).unwrap();
+        let (people, messages): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM members WHERE active),
+                        (SELECT sum(length(signed)) FROM messages)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(people, 11, "{n}");
+        assert!(messages > 100 * 1024, "{n}");
+        // No policy rewrite: the file keeps what was staged.
+        assert_eq!(super::limits::current(&db).unwrap(), Some(limits), "{n}");
+        drop(db);
+        // A grant naming another policy is still refused, and so is a key
+        // that is nobody's.
+        let other = GroupLimits {
+            max_bytes: limits.max_bytes + 1,
+            ..limits
+        };
+        let stray = crate::Session {
+            source: crate::Source::Managed(&store, grant(&owner, other)),
+            group: req.space_id,
+            key: owner.public_key(),
+        };
+        assert!(matches!(
+            stray.apply([90; 16], revision, Command::Rename("Other".into())),
+            Err(crate::Error::Policy(spaces_core::Error::Denied))
+        ));
+        assert!(matches!(
+            session(&key(99)).apply([91; 16], revision, Command::Rename("Other".into())),
+            Err(crate::Error::Policy(spaces_core::Error::Denied))
+        ));
+    }
+}
+
+/// Revoking an endpoint revokes its devices for good: their mute receipts
+/// and tombstones go with them, and other devices keep theirs.
+#[test]
+fn revoking_an_endpoint_forgets_its_devices_mute_operations() {
+    use spaces_core::{
+        wire::{Action, Mutation},
+        Command,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let grant = |k: &crate::SoftwareKey, person: [u8; 32], ep: [u8; 32]| ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: k.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: person,
+        endpoint_ref: ep,
+    };
+    let owner = key(20);
+    let created = store
+        .initialize(
+            grant(&owner, [0x70; 32], [0xe1; 32]),
+            [1; 16],
+            "Atlas",
+            "Ada",
+        )
+        .unwrap();
+    let session = |k: &crate::SoftwareKey, person, ep| crate::Session {
+        source: crate::Source::Managed(&store, grant(k, person, ep)),
+        group: req.space_id,
+        key: k.public_key(),
+    };
+    let invite = session(&owner, [0x70; 32], [0xe1; 32])
+        .apply(
+            [3; 16],
+            1,
+            Command::Issue {
+                expires: 100_000,
+                now: 1_000,
+            },
+        )
+        .unwrap();
+    let cam = key(22);
+    let pending = store
+        .request_join(grant(&cam, [0x72; 32], [0xe2; 32]), invite.id, "Cam", 2_000)
+        .unwrap();
+    let approved = session(&owner, [0x70; 32], [0xe1; 32])
+        .apply(
+            [4; 16],
+            2,
+            Command::Decide {
+                id: pending.id,
+                applicant: cam.public_key(),
+                approve: true,
+                expires: 100_000,
+                now: 2_500,
+            },
+        )
+        .unwrap();
+    let mute = |k: &crate::SoftwareKey, member: Id, op: u8| {
+        Mutation {
+            op: [op; 16],
+            revision: Some(approved.revision),
+            action: Action::Mute {
+                channel: created.general,
+                muted: true,
+            },
+        }
+        .signed(k, Some(req.space_id), Some(member), 1_700_000_060_000)
+    };
+    let now = 1_700_000_000_000;
+    session(&cam, [0x72; 32], [0xe2; 32])
+        .apply_signed(&mute(&cam, approved.id, 0x51), now)
+        .unwrap();
+    session(&owner, [0x70; 32], [0xe1; 32])
+        .apply_signed(&mute(&owner, created.owner, 0x52), now)
+        .unwrap();
+    let path = root
+        .join("spaces")
+        .join(hex::encode(req.space_id))
+        .join("space.sqlite");
+    let db = Connection::open(&path).unwrap();
+    // Tombstones of earlier mutes, as pruning leaves them.
+    for (k, op) in [(&cam, 0x61u8), (&cam, 0x62), (&owner, 0x63)] {
+        db.execute(
+            "INSERT INTO retired_ops VALUES(?,?,'channel.mute')",
+            params![k.public_key().as_bytes().as_slice(), [op; 16]],
+        )
+        .unwrap();
+    }
+    let rows = |k: &crate::SoftwareKey| -> i64 {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM retired_ops WHERE actor=?1)
+                  + (SELECT count(*) FROM mute_receipts WHERE actor=?1)",
+            [k.public_key().as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!((rows(&cam), rows(&owner)), (3, 2));
+    let out = store
+        .revoke_endpoint(req.space_id, [0xe2; 32], 3_000)
+        .unwrap();
+    assert_eq!(out.revoked_devices, 1);
+    assert_eq!((rows(&cam), rows(&owner)), (0, 2));
 }

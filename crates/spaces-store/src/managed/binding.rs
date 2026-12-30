@@ -260,8 +260,9 @@ pub struct RevokeEndpointOutcome {
 /// Durably revoke `endpoint_ref` in one managed Space in a single `IMMEDIATE`
 /// transaction: record `revoked_endpoints`, revoke matching devices (including
 /// the owner's last device), disable orphan runner bots, drop device-add
-/// requests, cancel pending join requests for that endpoint, and append
-/// `enrollment_log` rows.
+/// requests, drop their private seal keys (a new private epoch for each
+/// conversation their member reads), cancel pending join requests for that
+/// endpoint, and append `enrollment_log` rows.
 pub(crate) fn revoke_endpoint_in(
     store: &super::ManagedStore,
     held: &crate::opened::Held<'_>,
@@ -304,6 +305,10 @@ pub(crate) fn revoke_endpoint_in(
         for &(dev_id, member_id) in &to_revoke {
             tx.execute("UPDATE devices SET revoked=1 WHERE id=?", [dev_id])?;
             crate::devices::drop_requests_of(&tx, dev_id)?;
+            // As a device revoke does: its seal key goes, and each private
+            // conversation its member reads moves to a new epoch without it.
+            crate::private::forget_device(&tx, dev_id)?;
+            crate::channel_prefs::forget_signer(&tx, "id=?", dev_id)?;
             log_enrollment(
                 &tx,
                 "revoke_endpoint",
@@ -393,15 +398,15 @@ pub(crate) fn revoke_endpoint_in(
 type KnownDevice = (Id, Id, String, bool, bool, Option<[u8; 32]>);
 
 /// Authorize a managed `open` session, atomically backfilling legacy `NULL`
-/// `endpoint_ref` rows and (only when `auto_bind` is true) binding a fresh
-/// device key to the single active member owning `grant.person_ref`.
+/// `endpoint_ref` rows and (when `bind` is true, as on `open`) binding a
+/// fresh device key to the single active member owning `grant.person_ref`.
 ///
 /// Revoked device keys are refused without binding so the caller can still
 /// check `departed(grant)` for a departure receipt.
 pub(crate) fn open_or_bind_tx(
     db: &mut Connection,
     grant: ManagedGrant,
-    auto_bind: bool,
+    bind: bool,
     now_ms: u64,
 ) -> Result<Principal> {
     let key = grant.device.as_bytes().as_slice();
@@ -511,8 +516,8 @@ pub(crate) fn open_or_bind_tx(
         }
     }
 
-    // Unknown device key: auto-bind only when the server-side flag is ON.
-    if !auto_bind {
+    // Unknown device key: only `open` binds it; per-request rechecks refuse.
+    if !bind {
         return Err(Denied.into());
     }
 

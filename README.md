@@ -10,7 +10,7 @@ for signed messages and explicit invitation approval.
 Use Rust 1.96, Cargo, a C compiler for bundled SQLite and the build tools
 for AWS-LC (including CMake on Windows). Check out
 [mousse-net](https://github.com/mousse-agent/mousse-net) beside this repository
-at `8230f2da447d8bef8a006c600f2223288b6ecf57`. Cargo resolves the sibling
+at `dc7b0ee5076c1ff6cf005f1d1706a75e6bae400d`. Cargo resolves the sibling
 `mousse-net-core` by path, so check the revision separately. Both endpoints
 use the AWS-LC provider in Rustls for TLS 1.3.
 
@@ -179,7 +179,10 @@ A member can add another device. On the new device, call
 existing device. It returns a `DeviceRequest` that lasts ten minutes and
 opens no session. On an existing active device of the same member,
 `Client::devices(after, revoked)` lists one page of up to 64 of that member's
-active (or revoked) devices, and its open requests. Follow `next` until absent. Compare
+active (or revoked) devices, and up to 64 of its open requests. A member may
+have any number of open requests: follow `requests_next` with
+`Client::devices_with` to list them all. An older server lists only the
+newest 64. Follow `next` until absent. Compare
 `DeviceRequest::comparison(group, member)` on both devices, then send
 `Action::ApproveDevice { request, applicant }`. The reply carries the new
 device ID. The new key can then `open`. Nobody else can approve, including
@@ -194,6 +197,10 @@ and applicant key at keys 1 and 2 and returns revision and device ID.
 `device.list` takes an optional cursor at key 1 and a revoked flag at key 2.
 It returns `([device], [request], next?)`, where a device is
 `(deviceId, revoked, current)` and a request `(requestId, applicant, expires)`.
+A client that declares `device-request-pages`, when the server echoes it,
+gets up to 64 requests by ID after the optional request cursor at key 3,
+with the next request cursor at key 4. Other clients get the member's 64
+newest requests and no key 4.
 
 ### Checking or cancelling a join
 
@@ -294,8 +301,14 @@ revision at key 3: pages of different revisions are not one list.
 `Client::channel_info` joins these pages; `Client::channel_state` reads the
 channel without them. Without key 2, `channel.info` and `bot.pending` answer
 `update_required` once a list passes 256 entries, the most an older client
-reads. A list is never cut short. Reading pages does not count toward a
-socket's 256 messages.
+reads. A list is never cut short.
+
+A server that names `unread-own` in `challenge` key 2 answers
+`channel.unread` `{1: [[channelId, after], ...]}` (1–512 entries) with
+`{1: [count, ...]}` in the same order: the messages above both `after` and
+the retention floor that the caller's member did not write as a person, from
+any of its devices. A bot's message is never its owner's own. A channel the
+caller cannot see counts 0; bots are refused. Clients never declare the name.
 
 A summary is `(channelId, name, isGeneral, head)`. The head is the latest
 channel sequence, zero when empty. It advances independently of the Group
@@ -366,7 +379,9 @@ and a retry of a message that already committed still gets its receipt.
 caller's preference, never the Group revision, and replies `{1:muted}`.
 `channel.info` keys 6 and 7 report both. Mutes and other commands share one
 operation ID space per device; pruned mute receipts leave a permanent
-tombstone, and a device may make at most 16,384 mutes.
+tombstone. A device may make any number of mutes. A device keeps its last
+64 mute receipts and those of the last ten minutes; tombstones last while
+the device can sign, and go when it is revoked or its member removed.
 
 ### Sending messages
 
@@ -400,20 +415,35 @@ requires a temporary copy of the database and any journal or write-ahead
 log in the same directory. Allow disk space for several such copies when
 many Groups reconnect together.
 
+Watch disk use. The server reserves no disk space and does not stop a Group
+from filling the disk, so plan for the whole volume being used. A managed
+host's volume may share a disk with other services, such as the Plus
+database; a full disk then stops those too. When the disk is full or fails,
+a write that fails inside a transaction rolls back whole; if a failure happens
+after commit during flush, checkpoint, or directory sync (such as managed
+initialization or staging), the error reply means the outcome is unknown, and
+retrying the same operation recovers the original receipt and repeats the
+durability barriers. Established sessions (and `pending.find`) get
+`storage_unavailable` with retry 1; requests without an established session
+(such as join or device requests) still get `access_denied` so storage faults
+do not reveal whether a Group exists. Reads go on. The same operation ID
+commits once when retried after space returns. Clients do not retry by
+themselves.
+
 The server has 64 sign-in slots. Other connections wait, even if they are
 for a different Group. There is no fixed limit on signed-in or live devices.
 When sizing the file descriptor limit (`ulimit -n`, `LimitNOFILE=`), count
 one per socket and allow for each open database and its `-wal` and `-shm`
 files. If the system runs out of descriptors, new sockets wait and connected
-devices stay. Each socket allows 256 messages besides list pages, one outstanding
-request, a 60-second idle timeout and a 5-second write timeout.
-It caps creation at 64 catalog entries. A Group has no limit on people, bots,
-devices, messages or live invites. A standalone Group without an installed
-policy can be written in for as long as the disk has room; a host policy sets
-a logical byte budget. Up to 4,096 applications may wait for a decision at once. Denial or cancellation frees
-an open slot and blocks that key on the same invite. Open applications and
-retained closures together have a hard limit of 8,192 rows per Group. At that limit
-withdraw an invite or wait for expiry before accepting more applications.
+devices stay. A socket has no limit on how many requests it sends; it has one
+outstanding request at a time, a 60-second idle timeout and a 5-second write timeout.
+A server takes any number of Groups. A Group has no limit on people, bots,
+devices, messages or live invites. A Group can be written in for as long as
+the disk has room, with or without a host policy: the policy is reported,
+never enforced. Any number of applications may wait for a decision, and
+moderators page through them. Denial or cancellation blocks that key on the
+same invite. Applications and denials go with their invite when it expires
+(at most a day after issue), is withdrawn or is used up by an approval.
 
 Approval, withdrawal and loss of issuer authority retire the invite and
 all its applications together. Issuing an invite or submitting, listing,
@@ -449,6 +479,37 @@ optional signed message annotations in field 6 of live `message` events (the
 same signed annotation record carried in `history` row field 4). Clients that
 do not declare `live-annotations` receive the five-field `message` event
 unchanged.
+
+### Mentions past 32 (`unbounded-v1`, Stage W)
+
+The v1 annotation keeps at most 32 mentions, so every older reader still
+verifies it and shows authorship. A message that mentions more bots carries
+the rest in a separate signed record, `mousse-spaces-message-mentions-v1`
+{1 domain, 2 version 1, 3 group, 4 channel, 5 message ID, 6 SHA-256 of the
+message record, 7 SHA-256 of the annotation record, 8 author key, 9 mentions},
+signed by the message's author. Its mentions are strictly increasing, not
+empty and disjoint from the annotation's; a server records and invokes each bot
+once per message. Digests are of the signed records, not of their envelopes.
+
+- A client declares `unbounded-v1` in `hello` field 3 (after today's names, in
+  the `hello-names-v1` order). A server's echo means it enforces no count
+  caps: mentions past 32 in the extension, no store count caps, and rosters and
+  device requests read by page (`docs/groups-wire-caps.md`, section 3). Every
+  server echoes it. Records still fit one `send` frame (`wire::SEND`); records
+  larger than a frame will use parts, under their own future feature
+  `parts-v1`. Integration tests can act as an older server without the echo
+  (`Server::without_unbounded_echo`, feature `test-legacy-server`).
+- `send` field 5 (person or bot) carries the extension, accepted only on a
+  connection that declared the feature to a server that echoed it. Clients
+  refuse such a draft locally (`update_required`) on any other connection.
+- Declared connections receive it in `history` row field 5, live `message`
+  event field 7 and bot `mentions` row field 8. Others get the annotation only;
+  an undeclared bot named only in the extension gets `update_required`.
+- From the first message with an extension, the server keeps a message
+  identity over all of its records (`message_identity`) and raises the Group
+  file's reader floor (`user_version` + 16), so older builds refuse the file.
+  Messages without one keep today's retry rules and leave the file readable by
+  older builds.
 
 ### Invitation retirement across versions
 
@@ -561,8 +622,8 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
 - `show` and `info` return the current revision. After `stale_revision`, reload
   and review the selection before submitting a fresh operation. Channel edits
   replace the complete name, member list and bot list atomically. Include
-  yourself. Use `-` for no bots. A Group takes any number of members and bots,
-  and up to 256 channels including `general`.
+  yourself. Use `-` for no bots. A Group takes any number of members, bots
+  and channels.
 - Only an included creator or included owner/admin may change a private
   channel. A forced removal can leave it without a manager. The owner can
   promote an existing participant through `Command::SetAdmin` in the store API.
@@ -594,7 +655,8 @@ let receipt = store.stage(StageRequest {
 
 Space and job IDs are externally assigned 16-byte arrays. Epoch and policy
 version are positive `u64` values. All counters fit signed 64-bit SQLite
-integers. Zero capacity and read-only policies can stage an empty file.
+integers. Any policy can stage an empty file, including zero capacity,
+read-only, and the largest values Plus signs for an unlimited Group.
 The first reservation binds the Space, epoch, volume-unique job and all
 policy fields. A lower epoch returns `stale_revision`. Changed intent,
 including a higher epoch, returns `id_conflict`. Staging cannot reassign
@@ -607,8 +669,12 @@ short-lived `ManagedGrant` from the receipt, policy, device public key and
 monotonic deadline. Call `store.initialize(grant, op, name, display)` only
 for the verified creator. This commits the owner and `general` together.
 Retry the same operation to obtain the same IDs. After the host confirms
-activation it can use `store.authorized(grant)` for enrolled devices. Each
-transaction checks the grant deadline and current device permissions.
+activation it calls `store.open_or_bind(grant, now)` when a device opens a
+session. It binds a new key of the pass's Mousse ID (`person_ref`) to that
+person's one active member, as [`spec/pass.md`](spec/pass.md) describes;
+there is no setting to turn this off. `store.authorized(grant)` rechecks an
+enrolled device and never binds. Each transaction checks the grant deadline
+and current device permissions.
 
 After interruption, repeat the exact request. The store resumes the reserved
 slot, checks the file binding, policy and stage or creation receipt, and repeats pending
@@ -651,7 +717,7 @@ those that `listen`. Unknown fields in a request are refused.
 |---|---|
 | stage | `{1: "stage", 2: spaceId (16 bytes), 3: epoch (uint), 4: receipt (bytes, at most 2048)}` |
 | settle | `{1: "settle", 2: spaceId, 3: epoch, 4: "inspect" or "roster" or "cancel" or "expire"}` |
-| settle (roster part) | `{1: "settle", 2: spaceId, 3: epoch, 4: "roster", 5: from (uint)}` |
+| settle (roster part) | `{1: "settle", 2: spaceId, 3: epoch, 4: "roster", 5: cursor (uint)}` |
 | deny | `{1: "deny", 2: endpointRef (32 bytes), 3: untilMs (uint)}` |
 | undeny | `{1: "undeny", 2: endpointRef (32 bytes)}` |
 | listen | `{1: "listen"}` |
@@ -681,7 +747,7 @@ way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 
 Error codes: `invalid_request`, `invalid_receipt`, `stage_refused` (the
 store refused it, for example another epoch or job for this Space), `busy`,
-`storage_unavailable`, `deny_list_full`, `too_large`, `invalid_files` and `not_managed`.
+`storage_unavailable`, `too_large`, `invalid_files` and `not_managed`.
 Except for `deny` and `reload`, a request that could not start within 5 seconds, as its Space or every
 thread was in use, answers `busy`: it did nothing and won't later. One that
 started is answered when it ends. `reload` waits for a thread however long it takes. Retry `stage` with the same receipt
@@ -742,9 +808,10 @@ until it answers `denied`. `untilMs` must
 lie in the future and at most 30 days ahead. A later `deny` can only extend
 a denial; `undeny` lifts it for new passes only. Every `deny` gets a
 sequence number, and a session admitted before it closes even if the
-denial is lifted again before the session notices. At most 4096 denials are kept; expired ones are
-dropped first, and `deny_list_full` is returned when none can be. The list
-is held in memory: the supervisor re-sends live denials after a restart.
+denial is lifted again before the session notices. There is no limit on how
+many denials are held: each is dropped once it ends, and its sequence number
+11 minutes after it was made (a session renews its pass within 10 minutes and
+then needs only later denials). The list is held in memory: the supervisor re-sends live denials after a restart.
 
 The roster lists active
 members by the pass `personRef` (key 7) recorded when they were admitted (the
@@ -756,11 +823,17 @@ when its owner is removed, it is disabled or its runner device is revoked.
 leave, removal, role change, bot registration or removal, device revocation,
 recording or removing a person reference)
 and never decreases; `epoch`, `seq` and both lists are read in one store
-transaction. A roster larger than 256 KiB answers `too_large`, never a
-truncated list. Read it in parts then: ask with key 5 set to 0, and again with
-the `next` at key 7 of each reply until a reply has none. A part holds up to
-3,000 rows, members before bots. Parts with the same `seq` make up one
-snapshot; when `seq` changes in between, start again at 0. Person references are never shown to clients. Space files
+transaction. A roster has no size limit. Asked whole, one whose reply would
+pass 256 KiB answers `too_large`, never a truncated list. Read it in parts
+then: ask with key 5 set to 0, and again with the `next` at key 7 of each
+reply until a reply has none; every row comes back once, in order. A part holds up to
+3,000 rows, members before bots, and costs the same wherever it starts. The
+cursor is opaque: pass `next` back unchanged and never compute one (a row
+count is not a cursor). Any non-zero cursor may answer `invalid_request`:
+one the roster did not give, one from an older server, or one above
+2^63 − 1. Then start again at 0.
+Parts with the same `seq` make up one snapshot; when `seq` changes in
+between, or a cursor answers `invalid_request` after a change, start again at 0. Person references are never shown to clients. Space files
 staged or initialized before this bookkeeping existed gain it the next time
 the store opens them; their earlier members have no person reference.
 
@@ -803,9 +876,10 @@ sealed file has been accepted, later unsealed files are refused for the rest
 of the run, so a torn file can never downgrade the server. Plus's supervisor
 will switch to sealed files; unsealed support will then be removed.
 
-### Optional per-Group admission limits
+### Optional per-Group host policy
 
 An embedding host can install a `spaces_store::GroupLimits` policy. The
+store keeps and reports it, and decides no write with it. The
 host authenticates the owner and verifies device possession before creation.
 Resolve limits for the Group as a whole through a trusted host source.
 Never accept policy or a claimed identity from a client.
@@ -828,31 +902,23 @@ host policy before resuming writes. Opening a file does not install limits.
 Ordinary creation stays v2. Legacy v1 stays local-only and cannot opt in.
 
 An early v3 file may lack the message size index or the running total.
-A successful write that checks the byte limit adds the missing parts in
-the same transaction. On a standalone `Service`, calling `set_limits`
-also does this, even with identical limits. Neither the index nor the
-total counts toward the byte limit.
+Calling `set_limits` adds the missing parts, even with identical limits.
+Writes never need them. Neither the index nor the total counts as usage.
 
 Send a complete new policy to the owning `Service` on each refresh. Versions
 start at 1 and increase independently of the Group revision. Identical
 updates succeed, older versions return `stale_revision`, and a different
 policy at the same version returns `id_conflict`. Numeric values must fit
-nonnegative signed 64-bit integers. `max_people` is kept and reported but
-never enforced, in new and existing Groups alike. Zero bytes is enforced. The last
-installed policy persists until replaced. The host owns freshness and must
-fence writes if current authority cannot be established. A v3 file missing
-its policy cannot admit writes. There is no policy-setting wire command.
+nonnegative signed 64-bit integers; Plus sends 2^63−1 for a Group without
+limits. `max_people`, `max_bytes` and `read_only` are kept and reported but
+never enforced, in new and existing Groups alike: a Group takes any number of
+people and bytes, and a read-only policy freezes nothing. The last installed
+policy persists until replaced. There is no policy-setting wire command.
 
-Limits and content writes serialize through immediate SQLite transactions.
-Current authorization and receipt checks precede admission. A new write
-must fit the inclusive byte limit, including its receipt and related rows,
-or the transaction rolls back with `limit`. Pending joins consume bytes,
-and the separate application cap still applies.
-Downgrading below current usage or setting `read_only` freezes ordinary writes
-without evicting people or deleting history. Reads, authorized retries,
-revocations, removals, strict permission reductions, invite withdrawals,
-denials, cancellations and expiry cleanup remain available. Required cleanup
-receipts still count and may increase usage above the limit.
+Authorization, validation and receipt checks decide every write as in any
+other Group. Usage above `max_bytes` is reported by `Service::usage` and
+refuses nothing. Retention, invite and request expiry bound what a Group
+keeps.
 
 #### Logical accounting v1
 
@@ -888,8 +954,8 @@ is 319 bytes plus Group and owner names. Catalog, policy, schema, indexes,
 page overhead, journals and backups are outside this measure. Budget disk
 space separately.
 
-`Service::usage` counts the retained rows. To check a write against the
-byte limit, the store uses the logical byte total in `usage_total`. SQLite
+`Service::usage` counts the retained rows. The store also keeps the logical
+byte total in `usage_total`, which no write reads. SQLite
 triggers (`usage_v1_*`) update it in the transaction that changes the rows.
 The rows and the total commit or roll back together. The file stays v3.
 
@@ -897,15 +963,12 @@ The rows and the total commit or roll back together. The file stays v3.
   checks an existing total against a full count. If they disagree, the
   store ignores the total until it can rebuild it.
 - An older server also runs the triggers stored in the file. If it creates
-  a table without them, for example on the first bot mention, the next
-  byte limit check counts all rows again.
-- A successful write that checks the byte limit saves the rebuilt total
-  and triggers. A standalone host can also call `Service::set_limits`.
-  Managed Spaces have no policy refresh. A full older Space can therefore
-  need a recount on every size refusal until a write fits.
-- Reads, receipt replays and refused writes leave the schema unchanged.
-  Cleanup commands that skip the limit check still update an existing
-  total but do not install a missing one.
+  a table without them, for example on the first bot mention, the total is
+  set aside until `Service::set_limits` rebuilds it. Managed Spaces have no
+  policy refresh, so theirs can stay set aside; nothing reads it there.
+- Writes, reads and receipt replays never install a missing total or its
+  triggers, and leave the schema unchanged. They still update an existing
+  total.
 
 Deleting many rows at once, by retention or with the Group, updates an
 existing total for each row.

@@ -7,8 +7,7 @@ use crate::{decode_record, Draft, Error, Result, Row};
 use sha2::{Digest, Sha256};
 use spaces_core::{
     wire::{
-        bytes, count, key, optional_id, pack, public, text, Fields, Message, Meta, SpaceSigner,
-        Value::*,
+        bytes, count, key, optional_id, pack, public, text, Fields, Message, SpaceSigner, Value::*,
     },
     Id, PublicKey,
 };
@@ -49,7 +48,7 @@ impl Draft {
             member: m.member,
             author: m.author,
             created: m.created,
-            mentions: self.mentions().to_vec(),
+            mentions: self.mentions(),
             bot: self.meta.as_ref().and_then(|(meta, _)| meta.bot),
         }
     }
@@ -58,8 +57,8 @@ impl Draft {
 impl Outline {
     /// The outline of a message an earlier version stored whole ([`Draft::record`]).
     pub fn of_record(record: &[u8]) -> Result<Self> {
-        let (server, signed, meta) = decode_record(record, crate::RECORD)?;
-        Ok(Draft::open(server, signed, meta)?.outline())
+        let (server, signed, meta, extension) = decode_record(record, crate::RECORD)?;
+        Ok(Draft::open(server, signed, meta, extension)?.outline())
     }
 
     /// The fields and their checksum. A damaged ID would otherwise be sent as a message of its own.
@@ -132,10 +131,8 @@ impl Outline {
     /// Whether this verified row is the message, in everything but its text.
     pub(crate) fn is<K: SpaceSigner + ?Sized>(&self, by: &Author<'_, K>, row: &Row) -> bool {
         let m = &row.message;
-        let (mentions, bot) = row
-            .meta
-            .as_ref()
-            .map_or((&[][..], None), |meta| (&meta.mentions[..], meta.bot));
+        let mentions = row.mentions();
+        let bot = row.meta.as_ref().and_then(|meta| meta.bot);
         self.is_by(by)
             && self.id == m.id
             && self.group == m.group
@@ -166,19 +163,14 @@ impl Outline {
             text: text.into(),
         };
         let signed = message.signed_with(by.key)?;
-        let meta = if self.mentions.is_empty() && self.bot.is_none() {
-            None
-        } else {
-            let meta = Meta::for_message(&signed, self.mentions, self.bot)?;
-            let raw = meta.signed_with(by.key)?;
-            Some((meta, raw))
-        };
-        Ok(Draft {
-            server: self.server,
+        Draft::sign(
+            self.server,
             message,
             signed,
-            meta,
-        })
+            self.mentions,
+            self.bot,
+            by.key,
+        )
     }
 }
 
@@ -210,7 +202,9 @@ mod tests {
             };
             let signed = message.signed(&device).unwrap();
             Row {
-                meta: Some(Meta::for_message(&signed, vec![], bot).unwrap()),
+                meta: Some(spaces_core::wire::Meta::for_message(&signed, vec![], bot).unwrap()),
+                extension: None,
+                files: None,
                 message,
                 seq: 1,
                 committed: 6,

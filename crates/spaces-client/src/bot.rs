@@ -1,14 +1,14 @@
 //! A registered bot's connection: its channels, mentions of it and replies.
 use crate::{
-    decode_history, history_request, outline, random, transport::Transport, verified, Ack, Draft,
-    Endpoint, Error, History, InFlight, Outline, Result, Row,
+    decode_history, history_request, outline, random, transport::Transport, Ack, Draft, Endpoint,
+    Error, History, InFlight, Outline, Result, Row,
 };
 use mousse_net_core::identity::SoftwareKey;
 use spaces_core::{
     wire::{
         bytes, count,
         directory::{ChannelSummary, Item, Page, PAGE_LIMIT},
-        pack, Fields, Login, Message, Meta,
+        pack, Fields, Login, Message,
         Value::*,
     },
     Id, PublicKey,
@@ -187,7 +187,8 @@ impl BotClient<'_> {
             .transport
             .exchange("history", history_request(channel, before), "ok")
             .await?;
-        decode_history(f, self.group, channel, before)
+        let files = self.transport.server_files;
+        decode_history(f, self.group, channel, before, files)
     }
 
     /// The newest mention cursor. A runner starting for the first time reads
@@ -246,26 +247,38 @@ impl BotClient<'_> {
             let channel: Id = row.fixed(2)?;
             let seq = count(&mut row, 3)?;
             let committed = count(&mut row, 4)?;
-            let (message, meta) = verified(&row.bytes(5)?, Some(row.bytes(6)?))?;
+            let signed = row.bytes(5)?;
             let allowed = match row.optional(7) {
                 None => None,
                 Some(Uint(n)) if n <= 1 => Some(n == 1),
                 Some(_) => return Err(Error::Invalid),
             };
+            let extension = crate::optional_bytes(&mut row, 8)?;
+            let (message, meta, extension) =
+                crate::verified_extended(&signed, Some(row.bytes(6)?), extension)?;
             let root = match row.optional(9) {
                 None => None,
                 Some(value) if bots => {
                     let mut f = Fields::from_value(value)?;
-                    let root = verified(&f.bytes(1)?, Some(f.bytes(2)?))?;
+                    let (root, root_meta, _) =
+                        crate::verified_extended(&f.bytes(1)?, Some(f.bytes(2)?), None)?;
                     f.finish()?;
-                    Some(root)
+                    Some((root, root_meta))
                 }
                 Some(_) => return Err(Error::Invalid),
             };
+            // The mention's file record (`files-v1`), read with `file_read`.
+            let record = match (self.transport.server_files, row.optional(10)) {
+                (_, None) => None,
+                (true, Some(Bytes(raw))) => Some(raw),
+                _ => return Err(Error::Invalid),
+            };
+            let files = crate::files::verified_files(&signed, record)?;
             row.finish()?;
-            let named = meta
-                .as_ref()
-                .is_some_and(|m| m.mentions.contains(&self.bot));
+            // Named in the annotation or the extension.
+            let named = meta.as_ref().is_some_and(|m| {
+                spaces_core::wire::mentions::merged(m, extension.as_ref()).contains(&self.bot)
+            });
             let by = meta.as_ref().and_then(|m| m.bot);
             let ask = match (by, root) {
                 (None, None) => None,
@@ -301,6 +314,8 @@ impl BotClient<'_> {
                 row: Row {
                     message,
                     meta,
+                    extension,
+                    files,
                     seq,
                     committed,
                 },
@@ -326,14 +341,7 @@ impl BotClient<'_> {
             text: text.into(),
         };
         let signed = message.signed(key)?;
-        let meta = Meta::for_message(&signed, mentions, Some(self.bot))?;
-        let raw = meta.signed_with(key)?;
-        Ok(Draft {
-            server: self.server,
-            message,
-            signed,
-            meta: Some((meta, raw)),
-        })
+        Draft::sign(self.server, message, signed, mentions, Some(self.bot), key)
     }
 
     fn check(&self, draft: &Draft) -> Result<()> {
@@ -352,8 +360,8 @@ impl BotClient<'_> {
     /// ([`Draft::record`]), to read its status or send it again. The record
     /// must be this bot's, for the same channel and text.
     pub fn restore_reply(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
-        let (server, signed, meta) = crate::decode_record(record, crate::RECORD)?;
-        let draft = Draft::open(server, signed, meta)?;
+        let (server, signed, meta, extension) = crate::decode_record(record, crate::RECORD)?;
+        let draft = Draft::open(server, signed, meta, extension)?;
         self.check(&draft)?;
         if draft.message.channel != channel || draft.message.text != text {
             return Err(Error::Conflict);
@@ -404,6 +412,7 @@ impl BotClient<'_> {
         authorization: Option<&[u8]>,
     ) -> Result<InFlight<'_>> {
         self.check(draft)?;
+        crate::check_unbounded(&self.transport, draft)?;
         let request = random()?;
         if authorization.is_some_and(|a| a.len() > spaces_core::wire::answer::MAX) {
             return Err(Error::Invalid);
@@ -426,9 +435,13 @@ impl BotClient<'_> {
                 if let Some(a) = authorization {
                     fields.push((4, bytes(a)));
                 }
+                if let Some(Bytes(raw)) = f.optional(5) {
+                    fields.push((5, bytes(&raw)));
+                }
                 pack(fields)
             }
         };
+        crate::check_send_frame(self.group, &body, false)?;
         self.transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,
@@ -477,4 +490,21 @@ impl BotClient<'_> {
 
 fn wire_flag(f: &mut Fields) -> Result<bool> {
     Ok(spaces_core::wire::flag(f, 5)?)
+}
+
+impl BotClient<'_> {
+    /// Bytes of file `index` of a message that mentions this bot. The server
+    /// serves no other message's files to a bot.
+    pub async fn file_read(
+        &mut self,
+        channel: Id,
+        message: Id,
+        index: u64,
+        offset: u64,
+    ) -> Result<crate::FileBytes> {
+        if !self.transport.server_files {
+            return Err(Error::UpdateRequired);
+        }
+        crate::files::read(&mut self.transport, channel, message, index, offset).await
+    }
 }

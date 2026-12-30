@@ -1,5 +1,7 @@
 //! Live delivery for an open Group session.
-use crate::{count, random, renew, transport::LiveFrame, Client, Error, Result, Transport};
+use crate::{
+    count, random, renew, transport::LiveFrame, Client, Error, Extension, Result, Transport,
+};
 use spaces_core::{
     wire::{bytes, pack, Fields, Message, Meta, SpaceSigner, Value::*},
     Id,
@@ -15,6 +17,8 @@ pub enum Event {
         committed: u64,
         message: Message,
         meta: Option<Box<Meta>>,
+        /// Mentions beyond the annotation's (Stage W).
+        extension: Option<Box<Extension>>,
     },
     /// The roster, channels, permissions or Group settings changed. Re-read
     /// what you show.
@@ -77,6 +81,8 @@ pub enum LiveEvent {
         committed: u64,
         message: Message,
         meta: Option<Box<Meta>>,
+        /// Mentions beyond the annotation's (Stage W).
+        extension: Option<Box<Extension>>,
     },
     Changed {
         revision: u64,
@@ -101,6 +107,22 @@ pub enum LiveEvent {
         channel: Id,
         floor: u64,
     },
+    /// The reactions of `message` changed to `version`. Only servers with
+    /// `reactions-v1` send it, and never with emojis or people: read them
+    /// with [`Client::reactions`]. Changes while no watch ran are not sent.
+    Reaction {
+        channel: Id,
+        message: Id,
+        version: u64,
+    },
+}
+
+/// The pages of one `changed` event so far: the revision they run up to and
+/// the channels gained and lost. Each page names other channels.
+struct Paged {
+    revision: u64,
+    added: Vec<Id>,
+    removed: Vec<Id>,
 }
 
 /// A socket dedicated to events. Send and read on another session.
@@ -115,6 +137,9 @@ pub struct Subscription {
     pass_schedule: Option<(u64, u64)>,
     /// Events received while waiting for an in-place `reauth` reply.
     buffered: VecDeque<LiveEvent>,
+    /// Channels gained and lost in the pages of a `changed` event so far,
+    /// from a server with `watch-changes`. Told as one event after the last.
+    paged: Option<Paged>,
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
@@ -214,6 +239,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if opts.revision.is_some_and(|r| r > revision) {
             return Err(Error::ResetRequired);
         }
+        // A `watch-changes` server resumes from the baseline: the changes
+        // since it follow as events, so the watch is at the baseline now.
+        let at = match opts.revision {
+            Some(r) if watch_resume && transport.server_watch_changes => r,
+            _ => revision,
+        };
         // The server checked access only to the channels it watches. Something
         // changed since the others were listed, maybe access to one of them.
         if !not_live.is_empty() && revision != listed {
@@ -276,12 +307,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 group: self.group,
                 cursors,
                 read_marks,
-                revision,
+                revision: at,
                 pass_schedule: self.pass_schedule,
                 buffered: VecDeque::new(),
+                paged: None,
             },
+            // The checkpoint a caller may save: what this watch was told,
+            // never further than the changes it has yet to be told.
             SubscribeAck {
-                revision,
+                revision: at,
                 channels: ack_channels,
                 not_live,
             },
@@ -311,6 +345,14 @@ impl Subscription {
     }
 
     /// Last acknowledged Group revision.
+    /// Decode exactly one event frame: `None` for a page of a change that
+    /// more pages follow. For tests that stop a watch between pages.
+    #[cfg(feature = "test-hooks")]
+    pub async fn next_frame(&mut self) -> Result<Option<LiveEvent>> {
+        let f = self.transport.event(self.request).await?;
+        self.decode_live(f)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -335,8 +377,9 @@ impl Subscription {
         loop {
             match self.transport.event_or_reply(self.request, req_id).await? {
                 LiveFrame::Event(f) => {
-                    let ev = self.decode_live(f)?;
-                    self.buffered.push_back(ev);
+                    if let Some(ev) = self.decode_live(f)? {
+                        self.buffered.push_back(ev);
+                    }
                 }
                 LiveFrame::Reply(mut f) => {
                     let end = count(&mut f, 1)?;
@@ -353,8 +396,12 @@ impl Subscription {
         if let Some(ev) = self.buffered.pop_front() {
             return Ok(ev);
         }
-        let f = self.transport.event(self.request).await?;
-        self.decode_live(f)
+        loop {
+            let f = self.transport.event(self.request).await?;
+            if let Some(ev) = self.decode_live(f)? {
+                return Ok(ev);
+            }
+        }
     }
 
     /// The next event. Waits without a time limit. [`Error::Denied`] means
@@ -364,13 +411,16 @@ impl Subscription {
     pub async fn next(&mut self) -> Result<Event> {
         loop {
             match self.next_live().await? {
-                LiveEvent::Floor { .. } | LiveEvent::Private { .. } => continue,
+                LiveEvent::Floor { .. }
+                | LiveEvent::Private { .. }
+                | LiveEvent::Reaction { .. } => continue,
                 LiveEvent::Message {
                     channel,
                     seq,
                     committed,
                     message,
                     meta,
+                    extension,
                 } => {
                     return Ok(Event::Message {
                         channel,
@@ -378,6 +428,7 @@ impl Subscription {
                         committed,
                         message,
                         meta,
+                        extension,
                     });
                 }
                 LiveEvent::Changed { revision, .. } => return Ok(Event::Changed { revision }),
@@ -388,7 +439,8 @@ impl Subscription {
         }
     }
 
-    fn decode_live(&mut self, mut f: Fields) -> Result<LiveEvent> {
+    /// `None` for a page of a `changed` event that more pages follow.
+    fn decode_live(&mut self, mut f: Fields) -> Result<Option<LiveEvent>> {
         // Retention purged messages: the next one follows this sequence.
         let kind = f.text(1)?;
         if kind == "floor" {
@@ -404,15 +456,73 @@ impl Subscription {
                 return Err(Error::Invalid);
             }
             cursor.1 = floor;
-            return Ok(LiveEvent::Floor { channel, floor });
+            return Ok(Some(LiveEvent::Floor { channel, floor }));
         }
-        self.event_live(&kind, f)
+        if kind == "changed" {
+            return self.changed(f);
+        }
+        self.event_live(&kind, f).map(Some)
+    }
+
+    /// A `changed` event, or `None` for a page that more pages follow.
+    fn changed(&mut self, mut f: Fields) -> Result<Option<LiveEvent>> {
+        let revision = count(&mut f, 6)?;
+        let parse_ids = |val: Option<spaces_core::wire::Value>| -> Result<Vec<Id>> {
+            match val {
+                None => Ok(Vec::new()),
+                Some(Array(items)) => items
+                    .into_iter()
+                    .map(|v| match v {
+                        Bytes(b) => b.try_into().map_err(|_| Error::Invalid),
+                        _ => Err(Error::Invalid),
+                    })
+                    .collect(),
+                _ => Err(Error::Invalid),
+            }
+        };
+        let channels_added = parse_ids(f.optional(7))?;
+        let channels_removed = parse_ids(f.optional(8))?;
+        let more = match f.optional(9) {
+            None => false,
+            Some(Uint(1)) => true,
+            _ => return Err(Error::Invalid),
+        };
+        f.finish()?;
+        if revision == self.revision {
+            return Err(Error::Invalid);
+        }
+        for id in &channels_removed {
+            self.cursors.retain(|(c, _)| c != id);
+            self.read_marks.retain(|(c, _)| c != id);
+        }
+        // Every page of one change runs up to the same revision.
+        let mut paged = match self.paged.take() {
+            Some(p) if p.revision != revision => return Err(Error::Invalid),
+            Some(p) => p,
+            None => Paged {
+                revision,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+        };
+        paged.added.extend(channels_added);
+        paged.removed.extend(channels_removed);
+        if more {
+            self.paged = Some(paged);
+            return Ok(None);
+        }
+        self.revision = revision;
+        Ok(Some(LiveEvent::Changed {
+            revision,
+            channels_added: paged.added,
+            channels_removed: paged.removed,
+        }))
     }
 
     fn event_live(&mut self, kind: &str, mut f: Fields) -> Result<LiveEvent> {
         match kind {
             "message" => {
-                let (channel, seq, committed, message, meta) = decode_message(f)?;
+                let (channel, seq, committed, message, meta, extension) = decode_message(f)?;
                 let cursor = self
                     .cursors
                     .iter_mut()
@@ -429,38 +539,7 @@ impl Subscription {
                     committed,
                     message,
                     meta: meta.map(Box::new),
-                })
-            }
-            "changed" => {
-                let revision = count(&mut f, 6)?;
-                let parse_ids = |val: Option<spaces_core::wire::Value>| -> Result<Vec<Id>> {
-                    match val {
-                        None => Ok(Vec::new()),
-                        Some(Array(items)) => items
-                            .into_iter()
-                            .map(|v| match v {
-                                Bytes(b) => b.try_into().map_err(|_| Error::Invalid),
-                                _ => Err(Error::Invalid),
-                            })
-                            .collect(),
-                        _ => Err(Error::Invalid),
-                    }
-                };
-                let channels_added = parse_ids(f.optional(7))?;
-                let channels_removed = parse_ids(f.optional(8))?;
-                f.finish()?;
-                if revision == self.revision {
-                    return Err(Error::Invalid);
-                }
-                self.revision = revision;
-                for id in &channels_removed {
-                    self.cursors.retain(|(c, _)| c != id);
-                    self.read_marks.retain(|(c, _)| c != id);
-                }
-                Ok(LiveEvent::Changed {
-                    revision,
-                    channels_added,
-                    channels_removed,
+                    extension: extension.map(Box::new),
                 })
             }
             "private" => {
@@ -473,6 +552,17 @@ impl Subscription {
                 Ok(LiveEvent::Private {
                     channel,
                     conversation,
+                })
+            }
+            spaces_core::wire::reactions::EVENT if self.transport.server_reactions => {
+                let event = spaces_core::wire::reactions::Event::decode(f)?;
+                if !self.cursors.iter().any(|(id, _)| *id == event.channel) {
+                    return Err(Error::Invalid);
+                }
+                Ok(LiveEvent::Reaction {
+                    channel: event.channel,
+                    message: event.message,
+                    version: event.version,
                 })
             }
             "read" => {
@@ -494,18 +584,19 @@ impl Subscription {
     }
 }
 
-fn decode_message(mut f: Fields) -> Result<(Id, u64, u64, Message, Option<Meta>)> {
+/// A live message: channel, sequence, commit time, message, annotation and
+/// mentions extension.
+type Decoded = (Id, u64, u64, Message, Option<Meta>, Option<Extension>);
+
+fn decode_message(mut f: Fields) -> Result<Decoded> {
     let channel: Id = f.fixed(2)?;
     let seq = count(&mut f, 3)?;
     let committed = count(&mut f, 4)?;
-    let raw_meta = match f.optional(6) {
-        None => None,
-        Some(Bytes(raw)) => Some(raw),
-        Some(_) => return Err(Error::Invalid),
-    };
-    let (message, meta) = crate::verified(&f.bytes(5)?, raw_meta)?;
+    let raw_meta = crate::optional_bytes(&mut f, 6)?;
+    let extension = crate::optional_bytes(&mut f, 7)?;
+    let (message, meta, extension) = crate::verified_extended(&f.bytes(5)?, raw_meta, extension)?;
     f.finish()?;
-    Ok((channel, seq, committed, message, meta))
+    Ok((channel, seq, committed, message, meta, extension))
 }
 
 #[cfg(test)]
@@ -559,12 +650,12 @@ mod tests {
         };
 
         // Absent annotation is accepted.
-        let (_, seq, _, decoded, got_meta) = decode_message(encode(None)).unwrap();
+        let (_, seq, _, decoded, got_meta, _) = decode_message(encode(None)).unwrap();
         assert_eq!((seq, decoded.text.as_str()), (1, "Build, check this"));
         assert!(got_meta.is_none());
 
         // Valid signed annotation is accepted and verified.
-        let (_, _, _, _, got_meta) =
+        let (_, _, _, _, got_meta, _) =
             decode_message(encode(Some(Bytes(annotation.clone())))).unwrap();
         assert_eq!(got_meta, Some(meta));
 
@@ -671,7 +762,7 @@ mod tests {
         for count in [33, 320] {
             let (m, signed) = wide_message(&key, 1);
             let meta = wide_annotation(&key, &signed, ids(count));
-            let (_, _, _, message, got) = event(&signed, meta).unwrap();
+            let (_, _, _, message, got, _) = event(&signed, meta).unwrap();
             assert_eq!((message.id, message.text), (m.id, m.text));
             assert_eq!(got.unwrap().mentions, ids(count));
         }
@@ -691,7 +782,13 @@ mod tests {
                 })
                 .collect();
             let page = pack(vec![(1, Array(data)), (3, Uint(head)), (4, Uint(1))]);
-            crate::decode_history(Fields::decode(&page).unwrap(), [1; 16], [2; 16], None)
+            crate::decode_history(
+                Fields::decode(&page).unwrap(),
+                [1; 16],
+                [2; 16],
+                None,
+                false,
+            )
         };
         let rows = |counts: &[u16]| {
             counts

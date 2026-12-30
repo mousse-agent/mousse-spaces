@@ -117,7 +117,7 @@ pub(super) async fn save(profile: &mut Profile, input: &str) -> Result<Value> {
         None => derived_role(&req.group_id, &req.op_id),
     };
     let members = ids(&req.member_ids)?;
-    let name = spaces_core::rights::role_name(&req.name).map_err(|_| Failure("invalid_name"))?;
+    let name = spaces_core::read_label(&req.name).map_err(|_| Failure("invalid_name"))?;
     let request = json!({"kind":"roles.save","expectedVersion":expected,"roleId":hex::encode(role),
         "name":name,"memberIds":members.iter().map(hex::encode).collect::<Vec<_>>()});
     commands::execute(
@@ -471,6 +471,10 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     let runs = super::owner_ops::runs_personal(&profile.db, &req.group_id);
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let mut methods = vec!["groups.features", "groups.audience"];
+    // Only when this Group's server echoed `reactions-v1`.
+    if super::reactions::offered(&client) {
+        methods.extend(super::reactions::METHODS);
+    }
     let mut personal = false;
     if client.supports_roles() {
         methods.extend(["groups.roles.list", "groups.rights.read"]);
@@ -550,6 +554,10 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
                 methods.push("groups.owner.access");
             }
         }
+    }
+    // Files, only where this Group's server echoed `files-v1`.
+    if client.supports_files() {
+        methods.extend(super::files::METHODS);
     }
     let mut out = json!({ "methods": methods });
     if owner_tools {

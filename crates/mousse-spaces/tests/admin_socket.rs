@@ -36,6 +36,22 @@ fn receipt(issuer: &SoftwareKey, space: Id) -> Vec<u8> {
 }
 
 fn receipt_until(issuer: &SoftwareKey, space: Id, until: u64) -> Vec<u8> {
+    receipt_with(
+        issuer,
+        space,
+        JOB,
+        until,
+        (LIMITS.max_people, LIMITS.max_bytes),
+    )
+}
+
+fn receipt_with(
+    issuer: &SoftwareKey,
+    space: Id,
+    job: Id,
+    until: u64,
+    (max_people, max_bytes): (u64, u64),
+) -> Vec<u8> {
     let record = cbor::encode(&Value::Map(vec![
         (1, Value::Text("mousse-spaces-assignment-v1".into())),
         (
@@ -50,14 +66,14 @@ fn receipt_until(issuer: &SoftwareKey, space: Id, until: u64) -> Vec<u8> {
         (
             8,
             Value::Map(vec![
-                (1, Value::Uint(LIMITS.max_people)),
-                (2, Value::Uint(LIMITS.max_bytes)),
+                (1, Value::Uint(max_people)),
+                (2, Value::Uint(max_bytes)),
             ]),
         ),
         (9, Value::Uint(1)),
         (10, Value::Uint(until)),
         (11, Value::Uint(1)),
-        (12, Value::Bytes(JOB.to_vec())),
+        (12, Value::Bytes(job.to_vec())),
     ]));
     SignedEnvelope::sign(record, issuer).encode()
 }
@@ -146,7 +162,6 @@ async fn start(dir: &Path) -> Running {
             assignments: assignments.clone(),
             node_id: node_id(),
             boot_id: BOOT,
-            auto_bind_devices: false,
         },
         cert.clone(),
         leaf_key.serialize_der(),
@@ -537,6 +552,40 @@ async fn a_denied_endpoint_loses_its_sessions_and_passes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_denial_holds_however_many_there_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    initialize(&r).await;
+    let owner = key(0x33);
+    let open = |endpoint: [u8; 32]| pass_by(&key(0x11), &owner, "open", endpoint);
+    let until = now().unwrap() + 60_000;
+    // Above the 4,096 a server once held, the session's own endpoint last.
+    let nth = |i: u64| {
+        let mut e = [2; 32];
+        e[..8].copy_from_slice(&i.to_be_bytes());
+        e
+    };
+    for i in 0..5_000 {
+        let reply = admin_call(&r.admin, &deny(nth(i), until)).await.unwrap();
+        assert_eq!(outcome(&reply), "denied", "denial {i}");
+    }
+    let reply = admin_call(&r.admin, &deny([0xe0; 32], until))
+        .await
+        .unwrap();
+    assert_eq!(outcome(&reply), "denied");
+    assert_eq!(r.denials.len(), 5_001);
+    assert!((0..5_000).all(|i| r.denials.denied(&nth(i), now().unwrap())));
+    // The denied endpoint is still refused.
+    assert!(r
+        .e
+        .open_managed(&owner, SPACE, open([0xe0; 32]))
+        .await
+        .is_err());
+    r.server.abort();
+    r.listener.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stage_while_serving_then_initialize() {
     let dir = tempfile::tempdir().unwrap();
     let r = start(dir.path()).await;
@@ -872,7 +921,6 @@ async fn a_node_id_that_is_not_the_signing_key_hash_refuses_to_start() {
         assignments: Assignments::default(),
         node_id,
         boot_id: BOOT,
-        auto_bind_devices: false,
     };
     let bind = |node_id| {
         Server::bind_managed(
@@ -931,6 +979,103 @@ async fn roster_lists_person_refs_after_initialization() {
     r.listener.abort();
 }
 
+/// The SQLite file of `SPACE` under the managed root in `root`.
+fn space_file(root: &Path) -> PathBuf {
+    let mut dirs = vec![root.join("managed")];
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(d).unwrap() {
+            let path = entry.unwrap().path();
+            let of_space = path.to_string_lossy().contains(&hex::encode(SPACE));
+            if path.is_dir() {
+                dirs.push(path);
+            } else if of_space && path.extension().is_some_and(|e| e == "sqlite") {
+                return path;
+            }
+        }
+    }
+    panic!("the Space's file")
+}
+
+/// Far above the 256 KiB a whole roster reply once had to fit.
+const MEMBERS: u32 = 10_000;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roster_of_any_size_is_read_whole_in_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    initialize(&r).await;
+    let person = |n: u32| {
+        let mut p = [0x80; 32];
+        p[..4].copy_from_slice(&(0x8000_0000 | n).to_be_bytes());
+        p
+    };
+    {
+        let mut db = rusqlite::Connection::open(space_file(dir.path())).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let tx = db.transaction().unwrap();
+        for n in 0..MEMBERS {
+            let mut id = [0xa0; 16];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            tx.execute(
+                "INSERT INTO members(id,display,role) VALUES(?1,?2,'member')",
+                rusqlite::params![id.as_slice(), format!("Person {n}")],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO person_refs(member_id,person_ref) VALUES(?1,?2)",
+                rusqlite::params![id.as_slice(), person(n).as_slice()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    // Asked whole, it is too large for one reply and says so, never cut short.
+    let whole = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
+    assert_eq!(outcome(&whole), "error:too_large");
+    // Read in parts, every member comes back once, in order.
+    let (mut people, mut from, mut seq, mut parts) = (vec![], 0, None, 0);
+    loop {
+        let reply = admin_call(&r.admin, &roster_request_from(SPACE, Some(from)))
+            .await
+            .unwrap();
+        // `admin_call` reads a part only within the reply bound.
+        let mut f = Fields::decode(&reply).unwrap();
+        assert_eq!(f.text(1).unwrap(), "roster");
+        f.fixed::<16>(2).unwrap();
+        f.uint(3).unwrap();
+        let s = f.uint(4).unwrap();
+        assert_eq!(*seq.get_or_insert(s), s, "one snapshot");
+        for m in f.array(5).unwrap() {
+            people.push(Fields::from_value(m).unwrap().fixed::<32>(1).unwrap());
+        }
+        assert!(f.array(6).unwrap().is_empty());
+        parts += 1;
+        match f.optional(7) {
+            Some(Value::Uint(next)) => from = next,
+            None => break,
+            Some(other) => panic!("next is {other:?}"),
+        }
+    }
+    let expected: Vec<[u8; 32]> = std::iter::once([7; 32])
+        .chain((0..MEMBERS).map(person))
+        .collect();
+    assert_eq!(people.len(), expected.len());
+    assert!(people == expected, "complete, in order, without duplicates");
+    assert!(parts > 1);
+    // A cursor the roster never gave is refused, never an empty roster, and
+    // so is one above i64::MAX, before the store is asked.
+    for bad in [9_999_999, 1 << 63, u64::MAX] {
+        let past = roster_request_from(SPACE, Some(bad));
+        assert_eq!(
+            outcome(&admin_call(&r.admin, &past).await.unwrap()),
+            "error:invalid_request",
+            "cursor {bad}"
+        );
+    }
+    r.server.abort();
+    r.listener.abort();
+}
+
 /// The supervisor never asks again by itself: it is told when a Space whose
 /// file could not be read was read for someone else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -939,20 +1084,7 @@ async fn a_space_that_could_not_be_read_is_told_once_it_was() {
     let r = start(dir.path()).await;
     initialize(&r).await;
     let mut changes = mousse_spaces::admin_changes(&r.admin).await.unwrap();
-    let mut file = None;
-    let mut dirs = vec![dir.path().join("managed")];
-    while let Some(d) = dirs.pop() {
-        for entry in std::fs::read_dir(d).unwrap() {
-            let path = entry.unwrap().path();
-            let of_space = path.to_string_lossy().contains(&hex::encode(SPACE));
-            if path.is_dir() {
-                dirs.push(path);
-            } else if of_space && path.extension().is_some_and(|e| e == "sqlite") {
-                file = Some(path);
-            }
-        }
-    }
-    let file = file.expect("the Space's file");
+    let file = space_file(dir.path());
     let whole = std::fs::read(&file).unwrap();
     let mut broken = whole.clone();
     broken[..16].fill(0xff);
@@ -1126,6 +1258,35 @@ async fn revoke_endpoint_admin_op_revokes_durably_and_reports_outcomes() {
     let mut rf = Fields::decode(&retry).unwrap();
     assert_eq!(rf.uint(4).unwrap(), 0);
     assert_eq!(rf.uint(5).unwrap(), 1);
+    r.server.abort();
+    r.listener.abort();
+}
+
+/// Limits are stored as Plus signs them, never refused: none at all, the
+/// largest Plus sends for an unlimited Group, and anything between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stage_takes_any_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    let call = |body: Vec<u8>| {
+        let path = r.admin.clone();
+        async move { outcome(&admin_call(&path, &body).await.unwrap()) }
+    };
+    let until = now().unwrap() + 20_000;
+    let unlimited = i64::MAX as u64;
+    for (n, (people, bytes)) in [(0, 0), (0, 1 << 20), (10, 0), (unlimited, unlimited)]
+        .into_iter()
+        .enumerate()
+    {
+        let space = [0x60 + n as u8; 16];
+        let raw = receipt_with(&key(0x11), space, space, until, (people, bytes));
+        assert_eq!(call(stage(space, raw)).await, "staged", "{people} {bytes}");
+    }
+    // The issuer is still checked, whatever the limits.
+    let space = [0x70; 16];
+    let raw = receipt_with(&key(0x22), space, space, until, (0, 0));
+    assert_eq!(call(stage(space, raw)).await, "error:invalid_receipt");
+    assert_eq!(call(status(space)).await, "pending");
     r.server.abort();
     r.listener.abort();
 }

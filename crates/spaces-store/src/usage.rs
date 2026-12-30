@@ -6,19 +6,22 @@
 //! transaction of the change. They are part of the file, so an older server
 //! that writes to it runs them too.
 //!
+//! No write reads the total: the policy decides nothing, and
+//! [`crate::Service::usage`] reports the full count. It is kept for older
+//! servers that open the file and still enforce a budget with it.
+//!
 //! An older server can also add one of the tables that come with first use,
 //! and that table has no triggers then. That is seen before the total is used,
 //! and all is counted once more. When a file is opened, the full count checks
-//! the total. If they differ, the next admitted write replaces it.
-//!
-//! Only a write that commits changes any of this: a refused one is rolled
-//! back, and reads and replays never get here.
+//! the total. If they differ, it is set aside until a policy refresh replaces
+//! it.
 use crate::{limits::measure, Connection, Result};
 use rusqlite::OptionalExtension;
 
 /// Counted tables, the fixed bytes of a row and the column whose length is
-/// added. Must charge what `usage_v1.sql` and `bots::usage_bytes` count.
-const CHARGES: [(&str, u32, Option<&str>); 16] = [
+/// added. Must charge what `usage_v1.sql`, `bots::usage_bytes` and
+/// `message_files::usage_bytes` and `reactions::usage_bytes` count.
+const CHARGES: [(&str, u32, Option<&str>); 21] = [
     ("space", 26, Some("name")),
     ("members", 18, Some("display")),
     ("devices", 98, None),
@@ -35,6 +38,12 @@ const CHARGES: [(&str, u32, Option<&str>); 16] = [
     ("message_meta", 32, Some("signed")),
     ("mentions", 40, None),
     ("bot_receipts", 80, None),
+    // Files (`message_files::usage_bytes`), added with first use.
+    ("file_uploads", 271, Some("name")),
+    ("file_chunks", 24, Some("bytes")),
+    ("message_files", 16, Some("signed")),
+    ("reactions", crate::reactions::REACTION_BYTES, Some("emoji")),
+    ("reaction_versions", crate::reactions::VERSION_BYTES, None),
     ("bot_asks", 72, None),
 ];
 

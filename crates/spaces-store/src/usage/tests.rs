@@ -1,11 +1,12 @@
-//! The total must equal the full count after every change, whoever made it.
+//! The total is never wrong: after every change, whoever made it, it equals
+//! the full count or is marked as not to be relied on. No write reads it, so
+//! nothing here is ever refused for its size.
 use super::*;
-use crate::{Error::Policy, GroupLimits, Service, Session, SoftwareKey};
+use crate::{GroupLimits, Service, Session, SoftwareKey};
 use rusqlite::params;
 use spaces_core::{
     wire::{Message, Meta},
     Command::{self, *},
-    Error::Limit,
     Id, Selection,
 };
 use std::{collections::BTreeSet, path::PathBuf};
@@ -70,6 +71,22 @@ impl Atlas {
         assert_eq!(total, Some(count));
         count
     }
+    /// Never a wrong total. A table that came with first use has no
+    /// triggers until the total is taken again, as a policy refresh does.
+    fn settle(&self, step: &str) -> u64 {
+        let (kept, count) = self.both();
+        if let Some(kept) = kept {
+            assert_eq!(kept, count, "{step}");
+        } else {
+            self.with(|db| {
+                let tx = db.transaction()?;
+                total(&tx)?;
+                tx.commit()?;
+                Ok(())
+            });
+        }
+        self.agree()
+    }
     fn message(&self, id: u8, text: &str) -> Vec<u8> {
         let message = Message {
             group: self.group,
@@ -121,8 +138,7 @@ fn every_change_keeps_the_total_equal_to_the_full_count() {
     a.limit(1, ROOMY);
     let mut seen = BTreeSet::new();
     let mut check = |step: &str| {
-        let (total, count) = a.both();
-        assert_eq!(total, Some(count), "{step}");
+        a.settle(step);
         a.with(|db| {
             for (table, ..) in CHARGES {
                 let rows = format!("SELECT EXISTS(SELECT 1 FROM {table})");
@@ -246,6 +262,41 @@ fn every_change_keeps_the_total_equal_to_the_full_count() {
         Ok(())
     });
     check("invoked");
+    // A reaction, with the tables that come with the first one. Its message
+    // is purged below, and the reaction with it.
+    mina.react(a.general, [1; 16], Some("👍"), old).unwrap();
+    check("reacted");
+    // Files: one sent with a message that retention purges, one left unsent.
+    let file = "Grüße".as_bytes().to_vec();
+    let sha: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&file).into();
+    let up = mina
+        .file_begin(
+            a.general,
+            "grüße.txt",
+            "text/plain",
+            file.len() as u64,
+            sha,
+            old,
+        )
+        .unwrap();
+    mina.file_part(up.id, 0, &file, old).unwrap();
+    let left = mina
+        .file_begin(a.general, "left.txt", "text/plain", 2, [1; 32], old)
+        .unwrap();
+    mina.file_part(left.id, 0, b"x", old).unwrap();
+    let raw = a.message(6, "Datei");
+    let entry = spaces_core::wire::files::File {
+        name: "grüße.txt".into(),
+        r#type: "text/plain".into(),
+        size: file.len() as u64,
+        sha256: sha,
+    };
+    let record = spaces_core::wire::files::MessageFiles::for_message(&raw, vec![entry], false)
+        .unwrap()
+        .signed_with(&key(1))
+        .unwrap();
+    mina.send_files(&raw, None, &record, &[up.id], old).unwrap();
+    check("files");
 
     // Retention deletes the messages, and their triggers what hangs on them.
     a.apply(SetRetention { days: 1, now }).unwrap();
@@ -267,20 +318,20 @@ fn every_change_keeps_the_total_equal_to_the_full_count() {
     a.apply(demote).unwrap();
     a.apply(RemoveMember(jo)).unwrap();
     check("removed");
-    // Cleanup goes on over the limit, and still counts.
+    // A budget of one byte stops nothing, and every write still counts.
     a.limit(2, 1);
     let before = a.agree();
-    assert!(matches!(a.apply(bot(12, "Late")), Err(Policy(Limit))));
-    assert_eq!(a.agree(), before);
+    a.apply(bot(12, "Late")).unwrap();
+    assert_eq!(a.agree(), before + 114 + 4 + 137);
     a.apply(RemoveBot(build)).unwrap();
-    assert_eq!(a.agree(), before + 137 - 32);
+    assert_eq!(a.agree(), before + 114 + 4 + 137 + 137 - 32);
     a.apply(DeleteGroup).unwrap();
     check("deleted");
     assert_eq!(seen, CHARGES.map(|(table, ..)| table).into());
 }
 
 #[test]
-fn the_last_byte_fits_and_a_refusal_changes_nothing() {
+fn a_first_mention_past_the_budget_is_kept_and_counted() {
     let a = atlas();
     a.limit(1, ROOMY);
     let bot = RegisterBot {
@@ -293,20 +344,18 @@ fn the_last_byte_fits_and_a_refusal_changes_nothing() {
     let meta = meta.signed_with(&key(1)).unwrap();
     let start = a.agree();
     let full = start + 169 + raw.len() as u64 + 32 + meta.len() as u64 + 40;
-    a.limit(2, full - 1);
-    let schema = a.schema();
-    for _ in 0..2 {
-        // The first mention would also add tables.
-        let refused = a.person(1).send_with(&raw, Some(&meta), 1);
-        assert!(matches!(refused, Err(Policy(Limit))));
-        assert_eq!(a.agree(), start);
-        assert_eq!(a.schema(), schema);
-    }
-    a.limit(3, full);
-    a.person(1).send_with(&raw, Some(&meta), 1).unwrap();
+    a.limit(2, start);
+    // The first mention also adds tables, which a refresh brings into the
+    // total.
+    let ack = a.person(1).send_with(&raw, Some(&meta), 1).unwrap();
+    assert_eq!(a.both().1, full);
+    a.limit(3, 1);
     assert_eq!(a.agree(), full);
-    let more = a.person(1).send(&a.message(2, "x"), 1);
-    assert!(matches!(more, Err(Policy(Limit))));
+    assert_eq!(a.person(1).send_with(&raw, Some(&meta), 2).unwrap(), ack);
+    assert_eq!(a.agree(), full, "a retry is charged once");
+    let more = a.message(2, "x");
+    a.person(1).send(&more, 1).unwrap();
+    let full = full + 169 + more.len() as u64;
     assert_eq!(a.agree(), full);
 
     // The same after a restart, which reads the total from the file.
@@ -317,13 +366,14 @@ fn the_last_byte_fits_and_a_refusal_changes_nothing() {
     let store = Service::open(root.path()).unwrap();
     let total = store.with(group, |db| kept(db)).unwrap();
     assert_eq!(total, Some(full));
+    assert_eq!(store.usage(group).unwrap().logical_bytes, full);
 }
 
-/// Otherwise a write would still count the whole Group.
+/// A write never reads the total, and usage reports the full count.
 #[test]
-fn admission_reads_the_total_and_does_not_count() {
+fn a_write_never_reads_the_total() {
     let a = atlas();
-    a.limit(1, ROOMY);
+    a.limit(1, 1);
     let mina = a.person(1);
     mina.send(&a.message(1, "One"), 1).unwrap();
     let set = |bytes: u64| {
@@ -334,17 +384,17 @@ fn admission_reads_the_total_and_does_not_count() {
     };
     let right = a.agree();
     set(ROOMY);
-    let refused = mina.send(&a.message(2, "Two"), 1);
-    assert!(matches!(refused, Err(Policy(Limit))));
-    set(5);
-    mina.send(&a.message(2, "Two"), 1).unwrap();
+    let two = a.message(2, "Two");
+    mina.send(&two, 1).unwrap();
     let (total, count) = a.both();
-    assert!(total.unwrap() < right && right < count);
+    assert_eq!(count, right + 169 + two.len() as u64);
+    assert_eq!(total, Some(ROOMY + 169 + two.len() as u64));
+    assert_eq!(a.store.usage(a.group).unwrap().logical_bytes, count);
 }
 
 /// What the check at opening is for: nothing here can make the total wrong.
 #[test]
-fn a_wrong_total_is_replaced_by_the_next_admitted_write() {
+fn a_wrong_total_is_set_aside_and_replaced_by_the_next_refresh() {
     for damage in [
         "UPDATE usage_total SET logical_bytes=logical_bytes-1000000",
         "UPDATE usage_total SET logical_bytes=5",
@@ -355,23 +405,27 @@ fn a_wrong_total_is_replaced_by_the_next_admitted_write() {
         let mina = a.person(1);
         mina.send(&a.message(1, "One"), 1).unwrap();
         let right = a.agree();
-        a.limit(2, right);
+        a.limit(2, 1);
         a.offline().execute_batch(damage).unwrap();
         let before = std::fs::read(a.file()).unwrap();
 
-        // Reading, repeating and being refused leave the file as it is.
+        // Reading and repeating leave the file as it is.
         for _ in 0..2 {
             assert_eq!(mina.history(a.general, None, 12).unwrap().head, 1);
             assert_eq!(mina.send(&a.message(1, "One"), 9).unwrap().seq, 1);
-            assert_eq!(a.both(), (None, right));
-            let refused = mina.send(&a.message(2, "Two"), 1);
-            assert!(matches!(refused, Err(Policy(Limit))), "{damage}");
             assert_eq!(a.both(), (None, right));
         }
         a.store.close(a.group);
         assert!(std::fs::read(a.file()).unwrap() == before, "{damage}");
 
-        a.limit(3, ROOMY);
+        // A new write is kept past the budget, and the total stays set aside.
+        let two = a.message(2, "Two");
+        assert_eq!(mina.send(&two, 1).unwrap().seq, 2, "{damage}");
+        let right = right + 169 + two.len() as u64;
+        assert_eq!(a.both(), (None, right), "{damage}");
+        assert_eq!(a.store.usage(a.group).unwrap().logical_bytes, right);
+
+        a.limit(3, 1);
         assert_eq!(a.agree(), right);
         a.store.close(a.group);
         assert_eq!(a.agree(), right, "repaired in the file");
@@ -379,47 +433,32 @@ fn a_wrong_total_is_replaced_by_the_next_admitted_write() {
 }
 
 #[test]
-fn an_older_file_gets_its_total_with_the_first_admitted_write() {
+fn an_older_file_takes_writes_and_gets_its_total_with_a_refresh() {
     let a = atlas();
     a.limit(1, ROOMY);
     let mina = a.person(1);
     mina.send(&a.message(1, "One"), 1).unwrap();
     let right = a.agree();
-    a.limit(2, right);
+    a.limit(2, 1);
     forget(&a.offline());
     let schema = a.schema();
-    a.store.close(a.group);
-    let before = std::fs::read(a.file()).unwrap();
     assert_eq!(mina.history(a.general, None, 12).unwrap().head, 1);
     assert_eq!(a.store.usage(a.group).unwrap().logical_bytes, right);
     assert_eq!(mina.send(&a.message(1, "One"), 9).unwrap().seq, 1);
-    for _ in 0..2 {
-        let refused = mina.send(&a.message(2, "Two"), 1);
-        assert!(matches!(refused, Err(Policy(Limit))));
-        assert!(matches!(
-            a.apply(Rename("Other".into())),
-            Err(Policy(Limit))
-        ));
-    }
-    assert_eq!(a.schema(), schema);
-    a.store.close(a.group);
-    assert!(std::fs::read(a.file()).unwrap() == before);
-
-    // Cleanup is admitted over the limit without needing a total.
-    let withdrawn = a.apply(SetRetention {
-        days: 9,
-        now: crate::retention::now(),
-    });
-    withdrawn.unwrap();
-    assert_eq!(a.both().0, None);
-    // The host's policy, or a write that fits, brings it.
+    // Writes past the budget are kept, and add no triggers of their own.
     let two = a.message(2, "Two");
-    let one_purged = a.both().1;
-    a.limit(3, one_purged + 169 + two.len() as u64);
-    assert_eq!(a.agree(), one_purged);
-    forget(&a.offline());
-    mina.send(&two, crate::retention::now()).unwrap();
-    assert_eq!(a.agree(), one_purged + 169 + two.len() as u64);
+    mina.send(&two, 1).unwrap();
+    a.apply(Rename("Other".into())).unwrap();
+    assert_eq!(a.schema(), schema);
+    assert_eq!(a.both().0, None);
+    let counted = a.both().1;
+    assert_eq!(a.store.usage(a.group).unwrap().logical_bytes, counted);
+    // The host's policy brings it.
+    a.limit(3, 1);
+    assert_eq!(a.agree(), counted);
+    let three = a.message(3, "Three");
+    mina.send(&three, 1).unwrap();
+    assert_eq!(a.agree(), counted + 169 + three.len() as u64);
 }
 
 /// An older server runs the triggers in the file, but gives a table that it
@@ -471,9 +510,50 @@ fn a_table_added_by_an_older_server_is_counted() {
     assert_eq!(a.both(), (None, right));
     let next = a.message(2, "Two");
     let fits = right + 169 + next.len() as u64;
-    a.limit(2, fits - 1);
-    assert!(matches!(mina.send(&next, 1), Err(Policy(Limit))));
-    a.limit(3, fits);
     mina.send(&next, 1).unwrap();
+    assert_eq!(a.both(), (None, fits));
+    a.limit(2, 1);
     assert_eq!(a.agree(), fits);
+}
+
+#[test]
+fn reactions_are_charged_and_the_total_follows_every_change() {
+    let a = atlas();
+    a.limit(1, ROOMY);
+    let jo = a
+        .apply(Admit {
+            display: "Jo".into(),
+            key: key(2).public_key(),
+            admin: false,
+        })
+        .unwrap();
+    let mina = a.person(1);
+    let now = crate::retention::now();
+    mina.send(&a.message(1, "Hej"), now).unwrap();
+    let before = a.agree();
+    // Created with the first reaction: one row and one version.
+    a.person(2)
+        .react(a.general, [1; 16], Some("👍"), now)
+        .unwrap();
+    let thumbs = "👍".len() as u64;
+    assert_eq!(a.agree(), before + 40 + thumbs + 32);
+    mina.react(a.general, [1; 16], Some("🎉"), now).unwrap();
+    a.agree();
+    // Removal by losing access, then by the message's purge.
+    a.apply(RemoveMember(jo)).unwrap();
+    a.agree();
+    a.apply(SetRetention {
+        days: 1,
+        now: now + 3 * DAY,
+    })
+    .unwrap();
+    a.agree();
+    let left: i64 = a.with(|db| {
+        Ok(db.query_row(
+            "SELECT (SELECT count(*) FROM reactions)+(SELECT count(*) FROM reaction_versions)",
+            [],
+            |r| r.get(0),
+        )?)
+    });
+    assert_eq!(left, 0);
 }
