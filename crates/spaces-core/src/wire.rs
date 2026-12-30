@@ -144,6 +144,9 @@ pub const FEATURE_ROLE_PAGES: &str = "role-pages";
 /// ([`private::DevicesPage`]); clients do not declare it. A client asks for
 /// pages only where it was echoed, and for the whole list elsewhere.
 pub const FEATURE_PRIVATE_PAGES: &str = "private-pages";
+/// Echoed by every server that serves `private.keys` ([`private::Keys`]);
+/// clients do not declare it.
+pub const FEATURE_PRIVATE_KEYS: &str = "private-keys";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

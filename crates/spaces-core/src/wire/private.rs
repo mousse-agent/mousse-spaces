@@ -23,6 +23,8 @@ pub const MAX_PEOPLE: usize = MAX_NAMED;
 pub const MAX_DEVICES: usize = 16 * MAX_PEOPLE;
 /// The most device keys one `private.devices` page asks for.
 pub const DEVICE_PAGE: u64 = 1024;
+/// The most epochs one `private.keys` page looks at.
+pub const KEY_PAGE: u64 = 256;
 
 fn id(i: &Id) -> Value {
     Bytes(i.to_vec())
@@ -1146,6 +1148,112 @@ fn read_devices(listed: Vec<Fields>, after: Option<(Id, PublicKey)>) -> Result<V
     Ok(devices)
 }
 
+/// `private.keys`, to a server that echoed [`super::FEATURE_PRIVATE_KEYS`]:
+/// the key records of conversation 1 this reader may use, for the epochs
+/// past 2 (absent: from the first), looking at most at 3 epochs. The reply
+/// is a [`KeysPage`]. Its reader checks are those of `private.open`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keys {
+    pub id: Id,
+    pub after: Option<u64>,
+    pub limit: u64,
+}
+
+impl Keys {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut fields = vec![(1, id(&self.id)), (3, Uint(self.limit))];
+        if let Some(after) = self.after {
+            fields.push((2, Uint(after)));
+        }
+        pack(fields)
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let id = f.fixed(1)?;
+        let after = match f.optional(2) {
+            None => None,
+            Some(Uint(n)) if n <= super::MAX => Some(n),
+            Some(_) => return Err(Invalid),
+        };
+        let limit = f.uint(3)?;
+        ensure((1..=KEY_PAGE).contains(&limit))?;
+        f.finish()?;
+        Ok(Self { id, after, limit })
+    }
+}
+
+/// One epoch's key record: 1 epoch, 2 record, and for a connection that
+/// declared [`SEALED_UNBOUNDED`], 3 the epoch's abilities record when it
+/// has one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochRecord {
+    pub epoch: u64,
+    pub record: Vec<u8>,
+    pub abilities: Option<Vec<u8>>,
+}
+
+/// One `private.keys` item.
+pub fn key_item(r: &EpochRecord) -> Value {
+    let mut item = vec![(1, Uint(r.epoch)), (2, Bytes(r.record.clone()))];
+    if let Some(a) = &r.abilities {
+        item.push((3, Bytes(a.clone())));
+    }
+    Map(item)
+}
+
+/// The `private.keys` reply: 1 records, by epoch, past the asked epoch;
+/// 2 the epoch to ask past next, while more may follow. A page may hold
+/// fewer records than it looked at: epochs this reader was not sealed to
+/// are left out, so a page may even be empty and still say where to go on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeysPage {
+    pub records: Vec<EpochRecord>,
+    pub next: Option<u64>,
+}
+
+impl KeysPage {
+    pub fn encode(&self) -> Vec<u8> {
+        let records = self.records.iter().map(key_item).collect();
+        let mut fields = vec![(1, Array(records))];
+        if let Some(next) = self.next {
+            fields.push((2, Uint(next)));
+        }
+        pack(fields)
+    }
+
+    /// A page that answers [`Keys`] past `after` (0: from the first), with
+    /// at most `limit` records.
+    pub fn decode(fields: Fields, after: u64, limit: u64) -> Result<Self> {
+        let mut f = fields;
+        let listed = items(&mut f, 1)?;
+        ensure(listed.len() as u64 <= limit)?;
+        let mut records: Vec<EpochRecord> = Vec::with_capacity(listed.len());
+        for mut r in listed {
+            let record = EpochRecord {
+                epoch: positive(&mut r, 1)?,
+                record: blob(&mut r, 2)?,
+                abilities: optional_blob(&mut r, 3)?,
+            };
+            r.finish()?;
+            let before = records.last().map_or(after, |last| last.epoch);
+            ensure(record.epoch > before)?;
+            records.push(record);
+        }
+        let next = match f.optional(2) {
+            None => None,
+            Some(Uint(n)) if n <= super::MAX => Some(n),
+            Some(_) => return Err(Invalid),
+        };
+        f.finish()?;
+        // Going on moves forward, and never back before a record given.
+        if let Some(next) = next {
+            ensure(next > after && records.last().is_none_or(|r| r.epoch <= next))?;
+        }
+        Ok(Self { records, next })
+    }
+}
+
 /// `private.find`: 1 message ID. Where a reply with that ID is, among the
 /// conversations the caller reads, from where they read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1579,6 +1687,44 @@ mod tests {
             (4, key(pk(1))),
         ]);
         assert!(DevicesPage::parse(&no_limit).is_err());
+    }
+
+    #[test]
+    fn key_pages_go_on_past_their_cursor_and_may_skip_epochs() {
+        let record = |epoch: u64| EpochRecord {
+            epoch,
+            record: vec![epoch as u8],
+            abilities: (epoch == 3).then(|| vec![9]),
+        };
+        let page = |records: Vec<EpochRecord>, next: Option<u64>| KeysPage { records, next };
+        let read = |p: &KeysPage, after, limit| KeysPage::decode(fields(&p.encode()), after, limit);
+        let first = page(vec![record(1), record(3)], Some(4));
+        assert_eq!(read(&first, 0, 4).unwrap(), first);
+        // Epochs this reader was not sealed to leave a page short or empty,
+        // and the cursor still moves on.
+        let empty = page(vec![], Some(8));
+        assert_eq!(read(&empty, 4, 4).unwrap(), empty);
+        let last = page(vec![record(9)], None);
+        assert_eq!(read(&last, 8, 4).unwrap(), last);
+        // At or before the cursor, out of order, past the limit, or a
+        // cursor that goes back is refused.
+        assert!(read(&page(vec![record(4)], None), 4, 4).is_err());
+        assert!(read(&page(vec![record(3), record(2)], None), 0, 4).is_err());
+        assert!(read(&page(vec![record(1), record(2)], None), 0, 1).is_err());
+        assert!(read(&page(vec![record(5)], Some(4)), 0, 4).is_err());
+        assert!(read(&page(vec![], Some(4)), 4, 4).is_err());
+        // Requests: a limit in range, the cursor optional.
+        let ask = Keys {
+            id: [3; 16],
+            after: Some(7),
+            limit: 2,
+        };
+        assert_eq!(Keys::decode(&ask.encode()).unwrap(), ask);
+        let from_first = Keys { after: None, ..ask };
+        assert_eq!(Keys::decode(&from_first.encode()).unwrap(), from_first);
+        for limit in [0, KEY_PAGE + 1] {
+            assert!(Keys::decode(&Keys { limit, ..ask }.encode()).is_err());
+        }
     }
 
     #[test]
