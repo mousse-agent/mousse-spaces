@@ -70,9 +70,13 @@ struct Group {
     group_id: String,
 }
 
+/// Any length a name may have; past the old 120 characters only where the
+/// server echoes `long-names-v1` (spaces-client checks that).
 fn bot_name(name: &str) -> bool {
-    let chars = name.chars().count();
-    (1..=120).contains(&chars) && name.trim() == name && !name.chars().any(char::is_control)
+    !name.is_empty()
+        && name.len() <= spaces_core::MAX_LABEL_BYTES
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
 }
 
 /// A fresh bot key. Kept only together with the journal entry of the

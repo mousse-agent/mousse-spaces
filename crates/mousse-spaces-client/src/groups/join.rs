@@ -297,7 +297,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
         return managed::resume(profile, op, saved, managed::Action::Apply).await;
     }
     let req: Join = object(input)?;
-    let display = spaces_core::label(&req.display_name).map_err(|_| INVALID)?;
+    let display = spaces_core::read_label(&req.display_name).map_err(|_| INVALID)?;
     if !token(&req.operation_id) || display != req.display_name {
         return Err(INVALID);
     }
