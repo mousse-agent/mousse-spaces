@@ -9431,3 +9431,41 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// `groups.names` is advertised, takes only `{"long":true}` and answers it
+/// again when repeated; anything else is refused and the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_opts_in_to_long_names_only_with_long_true() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert!(mousse_spaces_client::CAPABILITIES.contains(&"groups.names"));
+    for bad in [
+        json!({}),
+        json!({"long": false}),
+        json!({"long": "yes"}),
+        json!({"long": true, "roles": true}),
+        json!([true]),
+    ] {
+        assert_eq!(
+            p.call("groups.names", &bad)["error"],
+            "invalid_request",
+            "{bad}"
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            p.call("groups.names", &json!({"long": true}))["result"],
+            json!({"long": true})
+        );
+    }
+    assert!(p.call("groups.list", &json!({}))["result"]["groups"].is_array());
+    p.0.stdin.take();
+    p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
