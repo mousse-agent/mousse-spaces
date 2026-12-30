@@ -266,3 +266,25 @@ fn an_unpaged_pending_bots_read_that_would_not_fit_is_update_required() {
     let rows = Fields::decode(&reply.body).unwrap().array(1).unwrap();
     assert_eq!(rows.len(), 80);
 }
+
+/// `pending.list` needs no filling: the store gives at most 16 rows a page
+/// (`Session::pending`), and 16 of the largest rows fit one frame. Its
+/// cursor is the last row's ID, so it is keyset too.
+#[test]
+fn sixteen_join_requests_with_the_longest_names_fit_one_frame() {
+    let display = "\u{1f980}".repeat(spaces_core::MAX_LABEL_BYTES / 4);
+    let rows = (0..16u8)
+        .map(|n| {
+            Map(vec![
+                (1, bytes(&[n; 16])),
+                (2, Text("join".into())),
+                (3, Text(display.clone())),
+                (4, Bytes(key(1).public_key().as_bytes().to_vec())),
+                (6, Uint(u64::MAX >> 1)),
+            ])
+        })
+        .collect();
+    let body = pack(vec![(2, bytes(&[15; 16])), (1, Array(rows))]);
+    let reply = frame(5, Some([1; 16]), "ok", body);
+    assert!(reply.encode().len() <= wire::FRAME - 1024);
+}
