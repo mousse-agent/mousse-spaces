@@ -63,6 +63,18 @@ struct Group {
     group_id: String,
 }
 
+/// `groups.features`: a Group, and the opt-ins that add reply keys.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FeaturesRequest {
+    group_id: String,
+    /// Opt in to `accountDevices` in the reply: whether this Group's server
+    /// echoed `account-devices`. Without it the reply keeps its earlier
+    /// shape, which strict readers check key by key.
+    #[serde(default)]
+    account_devices: bool,
+}
+
 /// Whether this member is the owner or an admin, read on `client`.
 async fn editor(client: &mut spaces_client::Client<'_, crate::profile::Binding>) -> Result<bool> {
     let d = client.group_directory().await?;
@@ -461,7 +473,7 @@ pub const METHODS: [&str; 27] = [
 /// `groups.features`: what works in this Group for this person now. Only
 /// what this Group's own server has; edits only for the owner and admins.
 pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value> {
-    let req: Group = object(input)?;
+    let req: FeaturesRequest = object(input)?;
     // Approvals need the Group's policy state to verify now; read it before
     // this Group's session holds the profile.
     let now = spaces_client::now()?;
@@ -565,6 +577,9 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     }
     if let Some(offer) = offer {
         out["private"] = json!(offer);
+    }
+    if req.account_devices {
+        out["accountDevices"] = json!(client.serves_account_devices());
     }
     Ok(out)
 }
