@@ -35,6 +35,8 @@ pub(crate) const METHODS: [&str; 4] = [
 ];
 
 pub(crate) const DAY: u64 = 86_400_000;
+/// What older desktops read of a card: words and files past these go only
+/// where every device of the owner announced `approvals-uncapped`.
 const MAX_CHARS: usize = 4000;
 const MAX_FILES: usize = 10;
 
@@ -314,6 +316,10 @@ pub(crate) trait Ports {
     /// The owner's personal bot `bot` as this device runs it, for a draft:
     /// its Mousse bot, key and runner. `None`: not run here for this owner.
     async fn runner(&mut self, bot: &str) -> Result<Option<Value>>;
+    /// Whether every device of this owner enrolled now announced
+    /// `approvals-uncapped` (`abilities`): only then may a card pass the old
+    /// caps. Any doubt: no.
+    async fn uncapped(&mut self) -> bool;
     /// Seal the reply under the conversation's epoch key and sign it with the
     /// bot's key: the encoded `wire::approvals::Publication`.
     async fn prepare(&mut self, delivery: &Delivery) -> Result<Vec<u8>>;
@@ -411,8 +417,13 @@ fn empty(nothing: Nothing) -> Answer {
     }
 }
 
-fn answer_of(text: String, files: Vec<File>) -> Answer {
-    if files.len() > MAX_FILES || text.chars().count() > MAX_CHARS {
+/// Past the old caps unless `uncapped`: "too long".
+fn over_caps(text: &str, files: &[File]) -> bool {
+    files.len() > MAX_FILES || text.chars().count() > MAX_CHARS
+}
+
+fn answer_of(text: String, files: Vec<File>, uncapped: bool) -> Answer {
+    if !uncapped && over_caps(&text, &files) {
         return empty(Nothing::TooLong);
     }
     let named = |f: &File| {
@@ -1236,9 +1247,10 @@ impl<'p, P: Ports> Approvals<'p, P> {
             (row.answer.clone(), row.draft.clone())
         };
         if let Some(text) = r.text {
+            let over = text.chars().count() > MAX_CHARS;
             if answer.nothing.is_some()
                 || !visible_answer(&text)
-                || text.chars().count() > MAX_CHARS
+                || (over && !self.ports.uncapped().await)
                 || (text.trim().is_empty() && answer.files.is_empty())
             {
                 return Err(VOID);
@@ -1692,7 +1704,9 @@ impl<'p, P: Ports> Approvals<'p, P> {
             _ => return Err(NOT_AVAILABLE),
         }
         let (row, _) = self.live(row).await?;
-        let answer = answer_of(s.text, s.files);
+        // Asked only past the old caps: within them, nothing to check.
+        let uncapped = over_caps(&s.text, &s.files) && self.ports.uncapped().await;
+        let answer = answer_of(s.text, s.files, uncapped);
         let failed = answer.nothing.is_some();
         let mut next = row.clone();
         next.state = if failed { State::Nothing } else { State::Open };
@@ -1951,6 +1965,8 @@ mod tests {
         message: Option<usize>,
         /// Files are not carried (as `approval.publish` today): `limit`.
         no_files: bool,
+        /// Every device of the owner announced `approvals-uncapped`.
+        uncapped: bool,
     }
 
     fn fake() -> Fake {
@@ -2028,6 +2044,9 @@ mod tests {
                 }
             }
             Ok(self.contexts.get(request).cloned())
+        }
+        async fn uncapped(&mut self) -> bool {
+            self.uncapped
         }
         async fn runner(&mut self, bot: &str) -> Result<Option<Value>> {
             Ok(self
@@ -3115,6 +3134,103 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(f.publishes, 2);
+        });
+    }
+
+    fn files(n: usize) -> Value {
+        Value::Array(
+            (0..n)
+                .map(|i| json!({"name": format!("f{i}.txt"), "base64": "cGxhbg==", "photo": false}))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn past_the_old_caps_only_when_every_device_announced() {
+        run(async {
+            // Past 4,000 characters and 10 files, and ten times that.
+            for (chars, count) in [(4_001, 11), (40_000, 110)] {
+                let text = "é".repeat(chars);
+                // A device without the ability: the old caps hold.
+                let mut held = fake();
+                drawn(&mut held, "r1").await;
+                supply(&mut held, "r1", &text, &files(count)).await.unwrap();
+                assert_eq!(held.rows["r1"].state, State::Nothing);
+                assert_eq!(held.rows["r1"].answer.nothing, Some(Nothing::TooLong));
+                // Every device announced it: the words open and go out whole.
+                let mut f = fake();
+                f.uncapped = true;
+                drawn(&mut f, "r1").await;
+                supply(&mut f, "r1", &text, &files(count)).await.unwrap();
+                assert_eq!(f.rows["r1"].state, State::Open, "{chars}");
+                once(&mut f, "r1").await;
+                assert_eq!(f.publishes, 1);
+                let sent = f.prepared.last().unwrap();
+                assert_eq!(
+                    (sent.text.as_str(), sent.files.len()),
+                    (text.as_str(), count)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_revise_past_the_old_caps_follows_the_gate_and_the_checks_still_refuse() {
+        run(async {
+            let long = "a".repeat(4_001);
+            let mut held = fake();
+            let card = open_card(&mut held).await;
+            let refused = call(
+                &mut held,
+                "groups.approvals.revise",
+                &revise(&card, "rv1", &long),
+            )
+            .await;
+            assert_eq!(refused.unwrap_err(), VOID);
+            let mut f = fake();
+            f.uncapped = true;
+            let card = open_card(&mut f).await;
+            let (a, _) = call(
+                &mut f,
+                "groups.approvals.revise",
+                &revise(&card, "rv1", &long),
+            )
+            .await
+            .unwrap();
+            assert_eq!(a["text"], long.as_str());
+            // Hidden characters, at any length, still refused.
+            let hidden = format!("{}\u{202E}", "a".repeat(40_000));
+            let bad = call(
+                &mut f,
+                "groups.approvals.revise",
+                &revise(&a, "rv2", &hidden),
+            )
+            .await;
+            assert_eq!(bad.unwrap_err(), VOID);
+            // And bad answers stay failed, not too long.
+            let mut g = fake();
+            g.uncapped = true;
+            drawn(&mut g, "r1").await;
+            let named = json!([{"name": "../x", "base64": "eA==", "photo": false}]);
+            supply(&mut g, "r1", &"a".repeat(40_000), &named)
+                .await
+                .unwrap();
+            assert_eq!(g.rows["r1"].answer.nothing, Some(Nothing::Failed));
+        });
+    }
+
+    #[test]
+    fn uncapped_words_still_close_at_too_long_past_one_message() {
+        run(async {
+            let mut f = fake();
+            f.uncapped = true;
+            f.message = Some(16 * 1024);
+            drawn(&mut f, "r1").await;
+            supply(&mut f, "r1", &"a".repeat(20_000), &json!([]))
+                .await
+                .unwrap();
+            let answered = once(&mut f, "r1").await;
+            closed_too_long(&mut f, &answered).await;
         });
     }
 }

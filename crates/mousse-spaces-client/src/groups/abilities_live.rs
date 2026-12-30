@@ -87,6 +87,22 @@ async fn a_device_announces_once_withdraws_and_the_gate_follows() {
         .await
         .unwrap());
     assert!(abilities::uncapped_in(&mut mina, &handle, APPROVALS_UNCAPPED).await);
+    // The approvals engine's ports read the same gate.
+    {
+        use super::approvals::Ports;
+        let seal = super::private::seal_key(&mina.db, &handle).unwrap();
+        let mut client = super::connect(&mina.groups, &handle).await.unwrap();
+        let place = super::owner_ops::general(&mut client).await.unwrap();
+        let io = super::owner_stream::OwnerIo::new(
+            &mut client,
+            handle.clone(),
+            seal,
+            place,
+            super::authority::Authority::Unknown,
+        );
+        let mut ports = super::owner_stream::ApprovalIo::new(io, vec![], Some(0), None);
+        assert!(ports.uncapped().await);
+    }
 
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
