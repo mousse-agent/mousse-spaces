@@ -166,6 +166,7 @@ impl BotSession<'_> {
         let extra = crate::exchange::Extra {
             extension,
             files: None,
+            body: None,
         };
         self.0.send_records(
             signed,

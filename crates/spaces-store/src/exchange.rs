@@ -26,6 +26,9 @@ pub(crate) struct Extra<'a> {
     /// Always refused: a `mousse-spaces-message-files-v1` record comes with its
     /// uploads through `Session::send_files`, which fills the identity's slot.
     pub files: Option<&'a [u8]>,
+    /// A long body (`parts-v1`): its signed body record and the upload that
+    /// holds its bytes.
+    pub body: Option<(&'a [u8], Id)>,
 }
 
 fn integer(n: u64) -> Result<i64> {
@@ -791,6 +794,8 @@ pub struct Entry {
     pub extension: Option<Vec<u8>>,
     /// The signed file record (`files-v1`), if the message has files.
     pub files: Option<Vec<u8>>,
+    /// The signed body record (`parts-v1`), if the message has a long body.
+    pub body: Option<Vec<u8>>,
 }
 pub struct Page {
     /// Sequences up to this one are purged or hidden by retention.
@@ -1444,6 +1449,7 @@ impl Session<'_> {
         let extra = Extra {
             extension,
             files: None,
+            body: None,
         };
         self.send_records(signed, meta, extra, None, None, None, now)
     }
@@ -1487,6 +1493,31 @@ impl Session<'_> {
         self.send_files_with(signed, meta, None, record, uploads, now)
     }
 
+    /// A person's send of a long body (`parts-v1`, Stage L): the lead-in
+    /// message, the signed body record and the upload holding the body's
+    /// bytes, with any annotation, extension and files. The message commits
+    /// only when the upload is complete, matches the record and the lead-in
+    /// is its canonical one; else nothing does. The body record is part of
+    /// the message identity, so a retry with another body is `id_conflict`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_body(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        files: Option<(&[u8], &[Id])>,
+        record: &[u8],
+        upload: Id,
+        now: u64,
+    ) -> Result<Ack> {
+        let extra = Extra {
+            extension,
+            files: None,
+            body: Some((record, upload)),
+        };
+        self.send_full(signed, meta, extra, files, None, None, None, now)
+    }
+
     /// [`Self::send_files`] with the mentions extension (Stage W) too.
     pub fn send_files_with(
         &self,
@@ -1500,6 +1531,7 @@ impl Session<'_> {
         let extra = Extra {
             extension,
             files: None,
+            body: None,
         };
         let files = Some((record, uploads));
         self.send_full(signed, meta, extra, files, None, None, None, now)
@@ -1523,7 +1555,9 @@ impl Session<'_> {
         }
         // The files record fills the identity's files slot (`files-v1`).
         let record = files.map(|(record, _)| record);
-        let records = Records::of(meta, extra.extension, None, record).map_err(|_| Denied)?;
+        let body_record = extra.body.map(|(record, _)| record);
+        let records =
+            Records::of(meta, extra.extension, body_record, record).map_err(|_| Denied)?;
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
         if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
@@ -1532,6 +1566,10 @@ impl Session<'_> {
             .map(|(record, uploads)| {
                 crate::message_files::Attach::verify(record, uploads, &m, digest)
             })
+            .transpose()?;
+        let body = extra
+            .body
+            .map(|(record, upload)| crate::message_body::Attach::verify(record, upload, &m, digest))
             .transpose()?;
         let files_digest = files
             .as_ref()
@@ -1669,6 +1707,9 @@ impl Session<'_> {
             if let Some(files) = &files {
                 crate::message_files::attach(db, &actor, &m, files, now)?;
             }
+            if let Some(body) = &body {
+                crate::message_body::attach(db, &actor, &m, body)?;
+            }
             Ok(Ack {
                 id: m.id,
                 seq: counter(seq)?,
@@ -1699,11 +1740,12 @@ impl Session<'_> {
             // them. The floor is a prefix, shared with live delivery.
             let floor = crate::retention::floor(db, channel, now)?;
             let mut q = db.prepare(&format!(
-                "SELECT seq,committed,signed,{},{},{} FROM messages
+                "SELECT seq,committed,signed,{},{},{},{} FROM messages
                 WHERE channel=? AND seq<? AND seq>? ORDER BY seq DESC LIMIT ?",
                 crate::bots::meta_column(db)?,
                 crate::bots::extension_column(db)?,
-                crate::message_files::record_column_for(db, "messages", &actor)?
+                crate::message_files::record_column_for(db, "messages", &actor)?,
+                crate::message_body::record_column(db, "messages")?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1720,6 +1762,7 @@ impl Session<'_> {
                     meta: r.get(3)?,
                     extension: r.get(4)?,
                     files: r.get(5)?,
+                    body: r.get(6)?,
                 });
             }
             Ok(Page {
@@ -1741,11 +1784,12 @@ impl Session<'_> {
             // Never deliver a message that retention purged or hides.
             let floor = crate::retention::floor(db, channel, now)?;
             let mut q = db.prepare(&format!(
-                "SELECT seq,committed,signed,{},{},{} FROM messages
+                "SELECT seq,committed,signed,{},{},{},{} FROM messages
                 WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
                 crate::bots::meta_column(db)?,
                 crate::bots::extension_column(db)?,
-                crate::message_files::record_column_for(db, "messages", &actor)?
+                crate::message_files::record_column_for(db, "messages", &actor)?,
+                crate::message_body::record_column(db, "messages")?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1761,6 +1805,7 @@ impl Session<'_> {
                     meta: r.get(3)?,
                     extension: r.get(4)?,
                     files: r.get(5)?,
+                    body: r.get(6)?,
                 });
             }
             Ok(Page {

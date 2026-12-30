@@ -565,6 +565,7 @@ impl Session<'_> {
                     crate::bots::forget_receipts(db)?;
                     // Uploads not yet sent; attached files went with their messages.
                     crate::message_files::forget(db)?;
+                    crate::message_body::forget(db)?;
                     // A hosted roster lists no one, not even the structural
                     // owner row; its delete trigger bumps the roster sequence.
                     let tracked: bool = db.query_row(
