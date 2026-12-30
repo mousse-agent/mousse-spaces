@@ -2,6 +2,7 @@
 pub mod account;
 pub mod answer;
 pub mod approvals;
+pub mod body;
 pub mod bot_keys;
 pub mod directory;
 pub mod files;
@@ -120,6 +121,10 @@ pub const FEATURE_UNBOUNDED: &str = "unbounded-v1";
 /// a `send` with files, and only a declared connection gets file records on
 /// history and mention rows.
 pub const FEATURE_FILES: &str = "files-v1";
+/// Stage L (`docs/groups-wire-caps.md`, section 3; #208): content larger than
+/// one frame, first message bodies over [`MESSAGE`] ([`body`]), carried by
+/// files' uploads. Neither declared nor echoed until Stage L is complete.
+pub const FEATURE_PARTS: &str = "parts-v1";
 /// Declared by a client whose host reads names past the old writer limits
 /// (120 characters, 64 for roles) and directory pages shorter than their
 /// limit that still end at their cursor. `unbounded-v1` does not imply it:

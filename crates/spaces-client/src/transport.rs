@@ -934,7 +934,7 @@ pub(crate) mod names {
     /// connection carries them. The first ten were declared before
     /// `hello-names-v1`. A new name joins the end, after these in this order
     /// (docs/groups-wire-caps.md section 3): `unbounded-v1`,
-    /// `device-request-pages`, the watch-changes feature, `long-body-v1`,
+    /// `device-request-pages`, the watch-changes feature, `parts-v1`,
     /// `files-v1`, `reactions-v1`, `account-devices`, `long-names-v1` (only
     /// for a host that opted in, [`ORDER_LONG_NAMES`]), `sealed-unbounded-v1`,
     /// `sealed-long-v1`.
