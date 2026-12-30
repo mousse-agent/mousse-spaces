@@ -1189,6 +1189,11 @@ impl Engine {
                 if features.long_names {
                     echoed.push(Text(wire::FEATURE_LONG_NAMES.into()));
                 }
+                // Device abilities and epoch abilities records (S1, 8.1), to
+                // a client that declared them: it reads and sends them here.
+                if features.sealed_unbounded {
+                    echoed.push(Text(wire::private::SEALED_UNBOUNDED.into()));
+                }
                 // Always: only a bot that opts in per request gets bots' mentions.
                 echoed.push(Text(wire::FEATURE_BOT_ASKS.into()));
                 let body = pack(vec![
