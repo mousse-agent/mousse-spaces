@@ -80,7 +80,7 @@ the one before it is in.
 - A device that flips between old and new builds advances its conversations' epochs each time.
 
 **Decisions needed.**
-1. Feature names: `unbounded-v1`, `long-body-v1`, `sealed-unbounded-v1` and `sealed-long-v1`, each echoed only
+1. Feature names: `unbounded-v1`, `parts-v1` (was `long-body-v1`, #208), `sealed-unbounded-v1` and `sealed-long-v1`, each echoed only
    once its stage is complete.
 2. The degrade rule (section 4).
 3. Messages over 16 KiB: Option A (recommended), B or C (section 6).
@@ -221,13 +221,34 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
   (`wire::SEND`): a record larger than one frame needs parts, which get their own feature, `parts-v1`, later. That
   is not part of `unbounded-v1`, and a client never needs this echo to know whether parts exist, because
   `send_fits` refuses an oversized frame locally.
-- `FEATURE_LONG_BODY = "long-body-v1"`. Declared and echoed only once Stage L is complete on that end. A server may
-  echo `unbounded-v1` without it, never the reverse.
+- `FEATURE_PARTS = "parts-v1"` (Stage L, #208; it replaces the earlier `long-body-v1` and takes its place in the
+  hello order below). Content larger than one frame, starting with message bodies over 16 KiB. It **reuses the files
+  transport** (`docs/groups-files-reactions.md`): no second upload or part mechanism.
+  - **Upload:** the body's UTF-8 bytes go up as one upload with files' `file.begin` / `file.part` (128 KiB chunks,
+    resumable, checked against its SHA-256 and length when the message commits), on the same signed-in connection
+    and under the same `read_bound` (`FRAME` for `file.part` and `send` on a `files-v1` session).
+  - **Reference:** the message carries a small signed body record (section 6) naming the body by length and
+    SHA-256, and its upload ID, inline in `send` beside the lead-in. The body itself never rides inline, so every
+    `send` frame still fits `wire::send_bound`.
+  - **Read:** `body.read` {channel, message, offset} returns up to 128 KiB at a time, paged like `file.read`, with
+    access rechecked on every call. Readers check the SHA-256 and length when the last page arrives.
+  - **Old readers (the bounded form):** every reader verifies the lead-in, an ordinary `mousse-spaces-message-v1`
+    record of at most 16 KiB: the body's start, cut at a character boundary, and a fixed line saying the rest needs an
+    update. Connections without `parts-v1` get only the lead-in, never the body record.
+  - **Echo:** a server echoes `parts-v1` only when it also has files' upload store and serves `body.read`; it may
+    echo `unbounded-v1` without it, never the reverse. A client sends a long body only on a connection that got the
+    echo, and refuses it locally otherwise (`update_required`), keeping the draft.
+  - **App signal:** `limits.longBody` (opted-in `groups.watch` replies) is true only when that watch's connection got
+    `parts-v1` and the bundled client reads and writes bodies.
+  - **Format floor:** the first stored body record raises the Group file's floor to the next free value when
+    Stage L ships (W 1, files 2, so 3 if L ships after files), in the same transaction.
+  - **Identity:** the body record fills `slot(body)` of the W identity (content digest, signature excluded). It binds
+    the body's length and SHA-256, so a retry with another body is `id_conflict`, also after retention.
 
 **Hello name budget.** Old servers refuse a `hello` with more than 16 names (`dispatch.rs:820`).
 - **Count once all planned features exist: 19.**
   - 10 declared today (`spaces-client/src/transport.rs:573-588`).
-  - 4 from this plan: `unbounded-v1`, `long-body-v1`, `sealed-unbounded-v1`, `sealed-long-v1`.
+  - 4 from this plan: `unbounded-v1`, `parts-v1` (was `long-body-v1`), `sealed-unbounded-v1`, `sealed-long-v1`.
   - `device-request-pages` (store PR #165).
   - 1 watch-changes feature (being designed).
   - `files-v1` and `reactions-v1` (#166).
@@ -244,7 +265,7 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
     1. `unbounded-v1`
     2. `device-request-pages`
     3. the watch-changes feature
-    4. `long-body-v1`
+    4. `parts-v1` (the place reserved for `long-body-v1`)
     5. `files-v1`
     6. `reactions-v1`
     7. `account-devices`
@@ -452,7 +473,16 @@ cannot shorten a page for them. So, in order:
 5. Clients: a client writes a longer name only on a connection whose server echoed `long-names-v1`.
    `unbounded-v1` is not reused: today's `unbounded-v1` clients still refuse long names.
 
-## 6. Messages over 16 KiB (Stage L, `long-body-v1`)
+## 6. Messages over 16 KiB (Stage L, `parts-v1`)
+
+**Decision (#208):** Option A, with the body carried by files' upload transport instead of the part chain of
+section 7.3 (section 3, `FEATURE_PARTS`). The body record is
+`mousse-spaces-message-body-v1` {1 domain, 2 version 1, 3 group, 4 channel, 5 message ID, 6 lead-in digest,
+7 author, 8 length, 9 SHA-256 of the body's UTF-8 bytes}. A body of at most 16 KiB is an ordinary message with no
+body record. A longer one has exactly one lead-in: the longest prefix that ends on a character boundary and fits
+16 KiB together with the fixed line `\n\n… continued: update Mousse to read the rest.`, so the server and every
+reader recompute and compare it. Wire fields: `send` 6 (body record) and 7 (its upload ID); history row 6, live
+event 8, bot `mentions` row 11, only to `parts-v1` connections.
 
 Today 16 KiB is both what a person may write in one message and the size of one signed record. The record must
 fit one `send` frame, and 12 of them must fit one history page.
@@ -516,6 +546,9 @@ reference's own rule:
 - Nothing is shared or looked up across Groups, so a digest leaks nothing.
 
 ### 7.3 Canonical parts and the chain
+
+Superseded for message bodies (#208, section 6): they reuse files' uploads, checked against their whole SHA-256
+and length at commit and when read. Kept as the design record.
 
 - **Boundaries:** the body's UTF-8 bytes (length ≥ 1) are cut into parts of exactly `COMMAND_PART` bytes, the
   last one 1..`COMMAND_PART`. Then `count = ceil(length / COMMAND_PART)`. Any other split is refused. Parts are
