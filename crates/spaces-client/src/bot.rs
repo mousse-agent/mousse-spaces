@@ -411,9 +411,39 @@ impl BotClient<'_> {
         reply_to: Option<Id>,
         authorization: Option<&[u8]>,
     ) -> Result<InFlight<'_>> {
+        let body = self.reply_body(draft, reply_to, authorization)?;
+        let request = random()?;
+        self.transport.write("send", request, body).await?;
+        Ok(InFlight {
+            transport: &mut self.transport,
+            request,
+            id: draft.id(),
+        })
+    }
+
+    /// Whether [`Self::transmit_authorized`] would send this reply: every
+    /// check it makes before writing, and nothing sent. `update_required`
+    /// when the reply needs the mentions extension and the server did not
+    /// echo `unbounded-v1`, `limit` when its frame would pass the session's
+    /// `send` bound.
+    pub fn ready_reply(
+        &self,
+        draft: &Draft,
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+    ) -> Result<()> {
+        self.reply_body(draft, reply_to, authorization).map(|_| ())
+    }
+
+    /// The `send` body of a reply, after every local check.
+    fn reply_body(
+        &self,
+        draft: &Draft,
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
         self.check(draft)?;
         crate::check_unbounded(&self.transport, draft)?;
-        let request = random()?;
         if authorization.is_some_and(|a| a.len() > spaces_core::wire::answer::MAX) {
             return Err(Error::Invalid);
         }
@@ -442,12 +472,7 @@ impl BotClient<'_> {
             }
         };
         crate::check_send_frame(self.group, &body, false)?;
-        self.transport.write("send", request, body).await?;
-        Ok(InFlight {
-            transport: &mut self.transport,
-            request,
-            id: draft.id(),
-        })
+        Ok(body)
     }
 
     /// Whether a reply committed, by its message ID. Never sends it. Only
