@@ -276,6 +276,13 @@ fn registration_and_removal_through_frames() {
     let (mut s1, _) = h.open(&owner);
     let reply = h.request(&mut s1, "account.remove", Remove { tag: [11; 16] }.encode());
     assert_eq!(reply.kind, "ok");
+    // The answer names the device it revoked; a repeat revokes nothing.
+    let mut f = Fields::decode(&reply.body).unwrap();
+    assert_eq!(f.fixed::<16>(1).unwrap(), device);
+    f.finish().unwrap();
+    let reply = h.request(&mut s1, "account.remove", Remove { tag: [11; 16] }.encode());
+    assert_eq!(reply.kind, "ok");
+    Fields::decode(&reply.body).unwrap().finish().unwrap();
     // The removed device's open session fails on its next request.
     let reply = h.request(&mut s2, "device.list", pack(vec![]));
     assert_eq!(reply.kind, "error");

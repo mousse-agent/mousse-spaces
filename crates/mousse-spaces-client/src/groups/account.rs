@@ -99,11 +99,24 @@ enum Request {
     },
 }
 
-/// A failure of an account action, keeping the server's named refusal.
+/// A failure of an account action, keeping the server's named refusal. A
+/// server this computer could not reach is `unreachable` here, and only
+/// here: every other operation keeps its earlier codes.
 fn named(e: spaces_client::Error) -> Failure {
     match e {
         spaces_client::Error::Account(code) => Failure(code),
+        spaces_client::Error::Transport => Failure("unreachable"),
         other => other.into(),
+    }
+}
+
+/// The same for a failure of `connect`, already a [`Failure`]: the
+/// operation could not open a session with the server.
+fn reach(f: Failure) -> Failure {
+    if f.code() == "unavailable" {
+        Failure("unreachable")
+    } else {
+        f
     }
 }
 
@@ -163,7 +176,7 @@ pub(super) async fn account(profile: &mut Profile, input: &str) -> Result<Value>
                 .iter()
                 .find(|g| g.handle == group_id)
                 .ok_or(crate::DENIED)?;
-            let mut client = connect(&profile.groups, &group_id).await?;
+            let mut client = connect(&profile.groups, &group_id).await.map_err(reach)?;
             if !client.serves_account_devices() {
                 return Err(Failure("unsupported"));
             }
@@ -257,7 +270,7 @@ pub(super) async fn account(profile: &mut Profile, input: &str) -> Result<Value>
                 id: fixed(&ticket_id)?,
                 hash: ticket_hash(&*secret),
             };
-            let mut client = connect(&profile.groups, &group_id).await?;
+            let mut client = connect(&profile.groups, &group_id).await.map_err(reach)?;
             client.account_ticket(&issue).await.map_err(named)?;
             Ok(json!({"groupId":group_id,"group":hex::encode(group),"ticketId":ticket_id}))
         }
@@ -345,9 +358,10 @@ pub(super) async fn account(profile: &mut Profile, input: &str) -> Result<Value>
         Request::Remove { group_id, tag } => {
             let (group, _) = private(profile, &group_id)?;
             let tag = fixed(&tag)?;
-            let mut client = connect(&profile.groups, &group_id).await?;
-            client.account_remove(tag).await.map_err(named)?;
-            Ok(json!({"groupId":group_id,"group":hex::encode(group)}))
+            let mut client = connect(&profile.groups, &group_id).await.map_err(reach)?;
+            let revoked = client.account_remove(tag).await.map_err(named)?;
+            Ok(json!({"groupId":group_id,"group":hex::encode(group),
+                "revoked":revoked.map(hex::encode)}))
         }
         Request::SignoutCheck { group_id, plan } => {
             let (group, endpoint) = private(profile, &group_id)?;

@@ -1715,7 +1715,8 @@ impl Engine {
                         let request = wire::account::Remove::decode(&r.body)?;
                         // The gate refuses the revoked device at once, as for
                         // `RevokeDevice`.
-                        if let Some(device) = session.remove_account_device(request.tag)? {
+                        let revoked = session.remove_account_device(request.tag)?;
+                        if let Some(device) = revoked {
                             if let Some((member, key)) = session.device_key(device)? {
                                 crate::gate::device_pending(
                                     r.group.ok_or(wire::Invalid)?,
@@ -1725,7 +1726,11 @@ impl Engine {
                                 );
                             }
                         }
-                        pack(vec![])
+                        // Field 1: the device this call revoked, if any.
+                        match revoked {
+                            Some(device) => pack(vec![(1, bytes(&device))]),
+                            None => pack(vec![]),
+                        }
                     }
                     "device.list" => {
                         let mut f = Fields::decode(&r.body)?;

@@ -712,3 +712,122 @@ mod real {
         assert_eq!(err, "fresh_proof_invalid");
     }
 }
+
+/// The keys of a reply, sorted.
+fn keys(v: &Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    k.sort();
+    k
+}
+
+/// `remove` answers `{groupId, group, revoked}`: the device it revoked as
+/// 32 hex characters, or `null` when nothing was revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_answers_the_revoked_device_or_null() {
+    let mut w = World::new(true).await;
+    w.with_ticket().await;
+    let second = key(4);
+    let mut p2 = w.second_device(&second);
+    let groups = p2.request(Operation::List, "{}").await.unwrap();
+    let handle = groups["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let both = list(
+        3,
+        w.not_after,
+        &[endpoint_of(&key(3)), endpoint_of(&second), R],
+    );
+    let input = json!({"action":"register","groupId":handle,"tag":hex::encode([11; 16]),
+        "tagKeyId":hex::encode([7; 16]),
+        "binding":b64(&binding(endpoint_of(&second), w.group, second.public_key())),
+        "list":b64(&both),"chain":chain()});
+    call(&mut p2, input).await.unwrap();
+    let input = json!({"action":"remove","groupId":w.handle,"tag":hex::encode([11; 16])});
+    let reply = call(&mut w.desktop, input).await.unwrap();
+    assert_eq!(keys(&reply), ["group", "groupId", "revoked"]);
+    assert_eq!(reply["revoked"], json!(hex::encode([0x44u8; 16])));
+    // Again, or a tag with no device: nothing revoked.
+    for tag in [[11u8; 16], [99; 16]] {
+        let input = json!({"action":"remove","groupId":w.handle,"tag":hex::encode(tag)});
+        let reply = call(&mut w.desktop, input).await.unwrap();
+        assert_eq!(keys(&reply), ["group", "groupId", "revoked"]);
+        assert_eq!(reply["revoked"], Value::Null);
+    }
+}
+
+/// Codes only `groups.account` answers. Older desktops read any code they
+/// do not know as a protocol failure, so no other operation may answer one.
+fn account_only(code: &str) -> bool {
+    spaces_core::wire::account::CODES.contains(&code) || code == "unreachable"
+}
+
+/// Existing operations keep their earlier codes in every account state: a
+/// suspended device, a revoked one, one whose registration met another tag
+/// key, and a server this computer cannot reach. `groups.account` names
+/// the same states.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_operations_answer_only_their_earlier_codes() {
+    let mut w = World::new(true).await;
+    w.with_ticket().await;
+    let devices = |handle: &str| json!({"action":"list","groupId":handle}).to_string();
+    // A second device whose registration meets another tag key: refused by
+    // name in `groups.account`; existing operations still work for it.
+    let second = key(4);
+    let mut p2 = w.second_device(&second);
+    let groups = p2.request(Operation::List, "{}").await.unwrap();
+    let handle = groups["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let both = list(
+        3,
+        w.not_after,
+        &[endpoint_of(&key(3)), endpoint_of(&second), R],
+    );
+    let register = |tag_key: [u8; 16]| {
+        json!({"action":"register","groupId":handle,"tag":hex::encode([11; 16]),
+            "tagKeyId":hex::encode(tag_key),
+            "binding":b64(&binding(endpoint_of(&second), w.group, second.public_key())),
+            "list":b64(&both),"chain":chain()})
+    };
+    assert_eq!(
+        call(&mut p2, register([8; 16])).await.unwrap_err(),
+        "tag_key_mismatch"
+    );
+    p2.request(Operation::Devices, &devices(&handle))
+        .await
+        .unwrap();
+    // Suspended: registered, its fresh until cleared.
+    call(&mut p2, register([7; 16])).await.unwrap();
+    w.file()
+        .execute(
+            "UPDATE account_devices SET fresh_until=NULL WHERE device=?",
+            [[0x44u8; 16]],
+        )
+        .unwrap();
+    let err = p2
+        .request(Operation::Devices, &devices(&handle))
+        .await
+        .unwrap_err();
+    assert!(!account_only(err.code()), "{}", err.code());
+    // Revoked: removed by the owner's device.
+    let input = json!({"action":"remove","groupId":w.handle,"tag":hex::encode([11; 16])});
+    call(&mut w.desktop, input).await.unwrap();
+    let err = p2
+        .request(Operation::Devices, &devices(&handle))
+        .await
+        .unwrap_err();
+    assert!(!account_only(err.code()), "{}", err.code());
+    // Unreachable: the server is gone.
+    if let Some(stop) = w.stop.take() {
+        let _ = stop.send(());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let owner_devices = devices(&w.handle);
+    let err = w
+        .desktop
+        .request(Operation::Devices, &owner_devices)
+        .await
+        .unwrap_err();
+    assert!(!account_only(err.code()), "{}", err.code());
+    let input = json!({"action":"remove","groupId":w.handle,"tag":hex::encode([12; 16])});
+    assert_eq!(
+        call(&mut w.desktop, input).await.unwrap_err(),
+        "unreachable"
+    );
+}

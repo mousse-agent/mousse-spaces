@@ -47,6 +47,12 @@ Codes the account operations answer:
 - the client's own: `unsupported` (no `account-devices` echo), `unreachable`,
   `invalid`, `storage_unavailable`.
 
+`unreachable` means the server could not be reached at all. These codes come
+only in `groups.account` replies: every other operation keeps its earlier
+codes in the same states (a suspended or revoked device answers
+`access_denied`, a server that cannot be reached `unavailable`), since older
+desktops read an unknown code as a protocol failure.
+
 The client keeps each server code as the same string (both places in
 `spaces-client`'s `transport.rs` that read a server error), and stdio tests
 assert the exact `error` string for every code above.
