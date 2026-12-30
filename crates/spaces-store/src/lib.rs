@@ -5,7 +5,7 @@ mod account;
 #[cfg(any(test, feature = "test-verifier"))]
 pub use account::testing;
 pub use account::{
-    AccountVerifier, Endpoint, Last, Linked, ListEvidence, ListRefusal, Redemption,
+    AccountVerifier, Endpoint, Last, Linked, ListEvidence, ListRefusal, NetVerifier, Redemption,
     Refusal as AccountRefusal, Revoked, Unavailable, CHALLENGE_LIFETIME, COMPUTER, GRACE,
 };
 mod apply;

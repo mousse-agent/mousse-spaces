@@ -10,7 +10,7 @@ for signed messages and explicit invitation approval.
 Use Rust 1.96, Cargo, a C compiler for bundled SQLite and the build tools
 for AWS-LC (including CMake on Windows). Check out
 [mousse-net](https://github.com/mousse-agent/mousse-net) beside this repository
-at `8230f2da447d8bef8a006c600f2223288b6ecf57`. Cargo resolves the sibling
+at `dc7b0ee5076c1ff6cf005f1d1706a75e6bae400d`. Cargo resolves the sibling
 `mousse-net-core` by path, so check the revision separately. Both endpoints
 use the AWS-LC provider in Rustls for TLS 1.3.
 

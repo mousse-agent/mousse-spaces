@@ -210,7 +210,11 @@ fn the_feature_is_echoed_only_with_the_net_checks_in_place() {
     let h = Harness::new(Box::new(Double));
     let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
     assert!(echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
-    // The server's verifier until Net lands (TODO(mousse-net#231)).
+    // The server's own verifier: not ready until account lists of any size
+    // follow the login (#197).
+    let h = Harness::new(Box::new(spaces_store::NetVerifier));
+    let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
+    assert!(!echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
     let h = Harness::new(Box::new(spaces_store::Unavailable));
     let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
     assert!(!echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
@@ -905,5 +909,244 @@ fn an_unknown_key_gets_access_denied() {
     for features in [&[FEATURE_ACCOUNT_DEVICES][..], &[][..]] {
         let (_, reply) = h.open_with(&stranger, features);
         assert_eq!(code(&reply), "access_denied");
+    }
+}
+
+/// The real account checks (`NetVerifier`) end to end, with a Plus-signed
+/// list of 100 computers: well past the 64 Net once capped, and past one
+/// login frame, so it follows the login in parts.
+mod real_list {
+    use super::*;
+    use mousse_net_core::{
+        account::{
+            fresh::Fresh, key_id, AccountId, AccountKind, DeviceList, EndpointId, KeyLink,
+            ListMember, MemberStatement, Order, SignedMember,
+        },
+        groups_device::{GroupsDevice, SignedGroupsDevice},
+        identity::IdentitySigner,
+        time::UnixTime,
+    };
+    use sha2::{Digest, Sha256};
+
+    const ACCOUNT: [u8; 16] = [0xA1; 16];
+
+    struct Plus {
+        key: SoftwareKey,
+        chain: Vec<Vec<u8>>,
+        /// Each computer's identity key and endpoint, in endpoint order.
+        computers: Vec<(SoftwareKey, [u8; 16])>,
+        list: Vec<u8>,
+        now: u64,
+    }
+
+    fn endpoint(i: u8) -> [u8; 16] {
+        let mut e = [0x10; 16];
+        e[15] = i;
+        e
+    }
+
+    impl Plus {
+        fn new(n: u8) -> Self {
+            let key = SoftwareKey::from_secret_bytes(&[0x31; 32]).unwrap();
+            let public = key.public_key();
+            let now = now_ms() / 1000;
+            let chain = vec![KeyLink {
+                signer: key_id(&public),
+                generation: 1,
+                key: public,
+                issued_at: UnixTime(now - 3600),
+                previous_until: UnixTime(now - 3600),
+            }
+            .sign(&key)];
+            let computers: Vec<(SoftwareKey, [u8; 16])> = (0..n)
+                .map(|i| {
+                    let mut secret = [0x40; 32];
+                    secret[31] = i;
+                    (
+                        SoftwareKey::from_secret_bytes(&secret).unwrap(),
+                        endpoint(i),
+                    )
+                })
+                .collect();
+            let members = computers
+                .iter()
+                .map(|(k, e)| ListMember {
+                    member: SignedMember::sign(
+                        MemberStatement {
+                            account: AccountId(ACCOUNT),
+                            endpoint: EndpointId(*e),
+                            plus_key: k.public_key(),
+                            identity: IdentitySigner::public_key(k),
+                            agreement: k.public_key(),
+                            kind: AccountKind::Computer,
+                            issued_at: UnixTime(now - 600),
+                        },
+                        k,
+                    )
+                    .unwrap(),
+                    platform: "test".into(),
+                })
+                .collect();
+            let list = DeviceList {
+                key_id: key_id(&public),
+                account: AccountId(ACCOUNT),
+                order: Order {
+                    epoch: 1,
+                    sequence: 1,
+                },
+                issued_at: UnixTime(now - 60),
+                not_after: UnixTime(now + 20 * 3600),
+                members,
+            }
+            .sign(&key);
+            Self {
+                key,
+                chain,
+                computers,
+                list,
+                now,
+            }
+        }
+
+        /// The binding of `device` to computer `identity` at `endpoint`.
+        fn binding(
+            &self,
+            identity: &SoftwareKey,
+            endpoint: [u8; 16],
+            group: Id,
+            device: &SoftwareKey,
+        ) -> Vec<u8> {
+            SignedGroupsDevice::sign(
+                GroupsDevice {
+                    account: AccountId(ACCOUNT),
+                    endpoint: EndpointId(endpoint),
+                    identity: IdentitySigner::public_key(identity),
+                    device_key: device.public_key(),
+                    group,
+                },
+                identity,
+            )
+            .unwrap()
+            .envelope()
+            .to_vec()
+        }
+
+        /// Plus's freshness proof over `challenge` for `endpoint`.
+        fn fresh(&self, challenge: [u8; 32], endpoint: [u8; 16]) -> Vec<u8> {
+            Fresh {
+                key_id: key_id(&self.key.public_key()),
+                challenge,
+                list_digest: Sha256::digest(&self.list).into(),
+                issued_at: UnixTime(self.now),
+                endpoint: EndpointId(endpoint),
+            }
+            .sign(&self.key)
+        }
+    }
+
+    #[test]
+    fn a_list_of_100_computers_links_a_listed_computer_and_refuses_another() {
+        let h = Harness::new(Box::new(spaces_store::NetVerifier));
+        let plus = Plus::new(100);
+        assert!(plus.list.len() > 2 * wire::CONTROL);
+        let owner = key(1);
+        let device = owner_device(&h, &owner);
+        let (computer0, e0) = &plus.computers[0];
+        // The owner's device registers with its real binding...
+        let (mut state, _) = h.open(&owner);
+        let register = Register {
+            tag: [10; 16],
+            tag_key_id: [7; 16],
+            statement: RevokeStatement {
+                group: h.group,
+                member: h.owner,
+                device,
+            }
+            .signed(&owner),
+            binding: plus.binding(computer0, *e0, h.group, &owner),
+        };
+        let reply = h.request(&mut state, "account.register", register.encode());
+        assert_eq!(reply.kind, "ok", "{}", code(&reply));
+        // ...and opens with the whole list, in parts.
+        let by_digest = |list: &[u8]| Refresh {
+            list: Vec::new(),
+            chain: plus.chain.clone(),
+            list_digest: Some(wire::account::list_digest(list)),
+        };
+        let (mut owner_state, replies) = h.login_in_parts(
+            &owner,
+            Login::AccountOpen(by_digest(&plus.list)),
+            &plus.list,
+        );
+        let last = replies.last().unwrap();
+        assert_eq!(last.kind, "ok", "{}", code(last));
+        let reply = h.request(
+            &mut owner_state,
+            "account.ticket",
+            Issue {
+                tag: [20; 16],
+                id: [30; 16],
+                hash: ticket_hash(&[31; 32]),
+            }
+            .encode(),
+        );
+        assert_eq!(reply.kind, "ok", "{}", code(&reply));
+        let reply = h.request(
+            &mut owner_state,
+            "account.ticket",
+            Issue {
+                tag: [21; 16],
+                id: [32; 16],
+                hash: ticket_hash(&[33; 32]),
+            }
+            .encode(),
+        );
+        assert_eq!(reply.kind, "ok", "{}", code(&reply));
+
+        let redeem = |k: &SoftwareKey,
+                      computer: &SoftwareKey,
+                      at: [u8; 16],
+                      ticket: Id,
+                      secret: [u8; 32]| {
+            let (_, reply) = h.login(
+                k,
+                Login::TicketChallenge {
+                    member: h.owner,
+                    ticket,
+                },
+            );
+            assert_eq!(reply.kind, "ok", "{}", code(&reply));
+            let challenge = TicketChallenge::decode(&reply.body).unwrap().challenge;
+            let body = Redeem {
+                member: h.owner,
+                ticket,
+                secret,
+                list: Vec::new(),
+                list_digest: Some(wire::account::list_digest(&plus.list)),
+                chain: plus.chain.clone(),
+                binding: plus.binding(computer, at, h.group, k),
+                fresh: Some(plus.fresh(challenge, at)),
+            };
+            h.login_in_parts(k, Login::DeviceTicket(body), &plus.list)
+        };
+        // Computer 73 (past the old cap of 64) is on the list: it links.
+        let (computer73, e73) = &plus.computers[73];
+        let r = key(50);
+        let (mut linked, replies) = redeem(&r, computer73, *e73, [30; 16], [31; 32]);
+        let last = replies.last().unwrap();
+        assert_eq!(last.kind, "ok", "{}", code(last));
+        assert_eq!(
+            Fields::decode(&last.body).unwrap().fixed::<16>(1).unwrap(),
+            h.owner
+        );
+        assert_eq!(
+            h.request(&mut linked, "device.list", pack(vec![])).kind,
+            "ok"
+        );
+        // A computer the list does not name is refused, with a valid proof.
+        let stranger = SoftwareKey::from_secret_bytes(&[0x77; 32]).unwrap();
+        let x = key(51);
+        let (_, replies) = redeem(&x, &stranger, endpoint(200), [32; 16], [33; 32]);
+        assert_eq!(code(replies.last().unwrap()), "fresh_proof_invalid");
     }
 }
