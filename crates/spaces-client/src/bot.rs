@@ -380,7 +380,7 @@ impl BotClient<'_> {
                 pack(fields)
             }
         };
-        crate::check_send_frame(self.group, &body)?;
+        crate::check_send_frame(self.group, &body, false)?;
         self.transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,
@@ -429,4 +429,21 @@ impl BotClient<'_> {
 
 fn wire_flag(f: &mut Fields) -> Result<bool> {
     Ok(spaces_core::wire::flag(f, 5)?)
+}
+
+impl BotClient<'_> {
+    /// Bytes of file `index` of a message that mentions this bot. The server
+    /// serves no other message's files to a bot.
+    pub async fn file_read(
+        &mut self,
+        channel: Id,
+        message: Id,
+        index: u64,
+        offset: u64,
+    ) -> Result<crate::FileBytes> {
+        if !self.transport.server_files {
+            return Err(Error::UpdateRequired);
+        }
+        crate::files::read(&mut self.transport, channel, message, index, offset).await
+    }
 }

@@ -1,7 +1,7 @@
 //! Files in Group channel messages (`files-v1`): upload, send with a signed
 //! file record, and read back. Only when the server echoed `files-v1`;
 //! else each call answers `update_required` and sends nothing.
-use crate::{random, Client, Draft, Error, InFlight, Result};
+use crate::{random, transport::Transport, Client, Draft, Error, InFlight, Result};
 use spaces_core::{
     wire::{
         bytes, count,
@@ -43,6 +43,40 @@ fn upload(mut f: Fields, size: Option<u64>) -> Result<Upload> {
         return Err(Error::Invalid);
     }
     Ok(up)
+}
+
+/// One `file.read`, checked against the request.
+pub(crate) async fn read(
+    transport: &mut Transport,
+    channel: Id,
+    message: Id,
+    index: u64,
+    offset: u64,
+) -> Result<FileBytes> {
+    let body = pack(vec![
+        (1, bytes(&channel)),
+        (2, bytes(&message)),
+        (3, Uint(index)),
+        (4, Uint(offset)),
+    ]);
+    let mut f = transport.exchange("file.read", body, "ok").await?;
+    let out = FileBytes {
+        offset: count(&mut f, 1)?,
+        size: count(&mut f, 2)?,
+        sha256: f.fixed(3)?,
+        data: f.bytes(4)?,
+        more: flag(&mut f, 5)?,
+    };
+    f.finish()?;
+    let end = out.offset.checked_add(out.data.len() as u64);
+    if out.offset != offset
+        || out.data.len() > CHUNK
+        || end.is_none_or(|end| end > out.size || out.more != (end < out.size))
+        || (out.more && out.data.is_empty())
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(out)
 }
 
 /// A history or mention row's file record, checked against its message.
@@ -127,34 +161,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         offset: u64,
     ) -> Result<FileBytes> {
         self.files_ready()?;
-        let body = pack(vec![
-            (1, bytes(&channel)),
-            (2, bytes(&message)),
-            (3, Uint(index)),
-            (4, Uint(offset)),
-        ]);
-        let mut f = self
-            .ready()
-            .await?
-            .exchange("file.read", body, "ok")
-            .await?;
-        let out = FileBytes {
-            offset: count(&mut f, 1)?,
-            size: count(&mut f, 2)?,
-            sha256: f.fixed(3)?,
-            data: f.bytes(4)?,
-            more: flag(&mut f, 5)?,
-        };
-        f.finish()?;
-        let end = out.offset.checked_add(out.data.len() as u64);
-        if out.offset != offset
-            || out.data.len() > CHUNK
-            || end.is_none_or(|end| end > out.size || out.more != (end < out.size))
-            || (out.more && out.data.is_empty())
-        {
-            return Err(Error::Invalid);
-        }
-        Ok(out)
+        read(self.ready().await?, channel, message, index, offset).await
+    }
+
+    /// Test only: one request of any kind on this session, as built, with
+    /// none of this client's checks. Lets server tests send what a correct
+    /// client never would.
+    #[doc(hidden)]
+    pub async fn raw_exchange_for_tests(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
+        self.ready().await?.exchange(kind, body, "ok").await
     }
 
     /// The signed file record for a prepared message. Any number of files;
@@ -189,15 +204,41 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         body.push((3, bytes(record)));
         body.push((4, Array(uploads.iter().map(|id| bytes(id)).collect())));
+        // The mentions extension rides along as on any send (Stage W).
+        if let Some(raw) = draft.extension() {
+            body.push((5, bytes(raw)));
+        }
+        let body = pack(body);
+        crate::check_send_frame(self.group, &body, true)?;
         let request = random()?;
-        self.ready()
-            .await?
-            .write("send", request, pack(body))
-            .await?;
+        let transport = self.ready().await?;
+        crate::check_unbounded(transport, draft)?;
+        transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,
             request,
             id: draft.id(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use spaces_core::wire::{self, bytes, pack};
+
+    /// A send with its file record may pass `SEND` only on a `files-v1`
+    /// connection, and never `FRAME`; a plain send keeps `SEND`.
+    #[test]
+    fn only_a_send_with_files_takes_the_wider_bound() {
+        let group = [1; 16];
+        let body = |n: usize| pack(vec![(1, bytes(&vec![0; n]))]);
+        let over_send = body(wire::SEND);
+        assert!(crate::check_send_frame(group, &over_send, false).is_err());
+        assert!(crate::check_send_frame(group, &over_send, true).is_ok());
+        let over_frame = body(wire::FRAME);
+        assert!(matches!(
+            crate::check_send_frame(group, &over_frame, true),
+            Err(crate::Error::Limit)
+        ));
     }
 }

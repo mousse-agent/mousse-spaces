@@ -320,6 +320,9 @@ impl Profile {
                 | Operation::Open
                 | Operation::History
                 | Operation::Send
+                | Operation::FilesBegin
+                | Operation::FilesPart
+                | Operation::FilesRead
                 | Operation::PendingList
                 | Operation::PendingDecide
                 | Operation::Devices
