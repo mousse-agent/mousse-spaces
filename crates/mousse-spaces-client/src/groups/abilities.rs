@@ -23,7 +23,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spaces_core::wire::Hash;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 
 /// The owner stream the records go in. Older builds never open it.
 pub(crate) const STREAM: &str = "devices.abilities";
@@ -207,56 +206,26 @@ pub(crate) async fn publish(io: &mut OwnerIo<'_, '_>, wanted: &BTreeSet<String>)
     }
 }
 
-// ——— What the desktop declared, and publishing on start ———
+// ——— Publishing on start ———
 
-/// The abilities this device announces: what the desktop declared in
-/// `hello` that this build knows. Nothing until a desktop declares.
-static DECLARED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-/// Groups this process has published in, once each.
-static PUBLISHED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-
-/// Record what the desktop declared; returns what will be announced.
-pub(crate) fn declare(declared: &[String]) -> BTreeSet<String> {
-    let wanted = known(declared);
-    if let Ok(mut d) = DECLARED.lock() {
-        d.clone_from(&wanted);
-    }
-    if let Ok(mut p) = PUBLISHED.lock() {
-        p.clear();
-    }
-    wanted
-}
-
-fn declared() -> BTreeSet<String> {
-    DECLARED.lock().map(|d| d.clone()).unwrap_or_default()
-}
-
-/// On a Group's first verified watch: publish this device's record there,
-/// once per process. Not fatal, and nothing at all for a desktop that
-/// declared nothing. A failure is tried again at the next watch.
-/// The database is read before the returned future starts, which holds no
+/// On a Group's first verified watch for this profile: publish this
+/// device's record announcing `wanted` (what the host declared,
+/// [`crate::Profile::declare_abilities`]). Not fatal; `true` once written
+/// or already current, so the caller asks no more in this session. The
+/// database is read before the returned future starts, which holds no
 /// reference to it (as [`super::private::enroll`]).
 pub(super) fn on_start<'a>(
     db: &Connection,
     groups: &'a [Binding],
     handle: &'a str,
-) -> impl std::future::Future<Output = ()> + use<'a> {
-    let wanted = declared();
-    let due = !wanted.is_empty() && !PUBLISHED.lock().is_ok_and(|p| p.contains(handle));
-    let seal = if due {
-        super::private::seal_key(db, handle).ok()
-    } else {
-        None
-    };
+    wanted: BTreeSet<String>,
+) -> impl std::future::Future<Output = bool> + use<'a> {
+    let seal = super::private::seal_key(db, handle).ok();
     async move {
         let Some(seal) = seal else {
-            return;
+            return false;
         };
-        if publish_with(seal, groups, handle, &wanted).await.is_ok() {
-            if let Ok(mut p) = PUBLISHED.lock() {
-                p.insert(handle.to_owned());
-            }
-        }
+        publish_with(seal, groups, handle, &wanted).await.is_ok()
     }
 }
 
@@ -287,6 +256,36 @@ async fn publish_with(
         super::authority::Authority::Unknown,
     );
     publish(&mut io, wanted).await
+}
+
+/// Both gates in `handle`, read once: (approvals, bot text). Any failure:
+/// neither. The database is read before the returned future starts.
+pub(super) fn state<'a>(
+    db: &Connection,
+    groups: &'a [Binding],
+    handle: &'a str,
+) -> impl std::future::Future<Output = (bool, bool)> + use<'a> {
+    let seal = super::private::seal_key(db, handle).ok();
+    async move {
+        let Some(seal) = seal else {
+            return (false, false);
+        };
+        let Ok(mut client) = super::connect(groups, handle).await else {
+            return (false, false);
+        };
+        let Ok(place) = super::owner_ops::general(&mut client).await else {
+            return (false, false);
+        };
+        let mut io = OwnerIo::new(
+            &mut client,
+            handle.to_owned(),
+            seal,
+            place,
+            super::authority::Authority::Unknown,
+        );
+        let a = announced(&mut io).await;
+        (a.all(APPROVALS_UNCAPPED), a.all(BOT_TEXT_UNCAPPED))
+    }
 }
 
 /// Whether every device of `profile`'s member in `handle` announces
