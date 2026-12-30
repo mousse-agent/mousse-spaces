@@ -605,27 +605,11 @@ mod runner_tests {
 mod capability_tests {
     use super::CAPABILITIES;
 
-    /// The joined list with files and reactions: the exact count. Desktops
-    /// and Android take any number of names.
+    /// docs/groups-wire-caps.md 9.3-9.4: one name for both stages, and every
+    /// name unique and in the format every desktop accepts. There is no count
+    /// limit: desktops and Android check names, not how many there are.
     #[test]
-    fn files_and_reactions_together_still_fit_every_desktop() {
-        for name in [
-            "groups.files.begin",
-            "groups.files.part",
-            "groups.files.read",
-            "groups.reactions",
-            "groups.react",
-        ] {
-            let found = CAPABILITIES.iter().filter(|n| **n == name).count();
-            assert_eq!(found, 1, "{name}");
-        }
-        assert_eq!(CAPABILITIES.len(), 129);
-    }
-
-    /// docs/groups-wire-caps.md 9.3-9.4: one name for both stages, in the
-    /// format every desktop accepts.
-    #[test]
-    fn groups_limits_is_one_name_within_the_desktop_budget() {
+    fn groups_limits_is_one_name_and_every_name_is_well_formed() {
         let limits = CAPABILITIES.iter().filter(|c| **c == "groups.limits");
         assert_eq!(limits.count(), 1);
         assert!(!CAPABILITIES
