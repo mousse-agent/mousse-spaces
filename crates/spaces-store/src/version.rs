@@ -29,8 +29,11 @@ pub(crate) const FLOOR_FILES: i64 = 2;
 /// Readers of long message bodies (Stage L, `parts-v1`), the format that
 /// shipped after files: raised with the first stored body record.
 pub(crate) const FLOOR_L: i64 = 3;
+/// Readers of private device abilities (S1, `sealed-unbounded-v1`), the
+/// format that shipped after L: raised with the first stored declaration.
+pub(crate) const FLOOR_S: i64 = 4;
 /// The highest floor this build reads.
-pub(crate) const READS: i64 = FLOOR_L;
+pub(crate) const READS: i64 = FLOOR_S;
 
 /// The file's base (with the rights mark) and floor.
 pub(crate) fn read(db: &Connection) -> Result<(i64, i64)> {
@@ -114,14 +117,15 @@ mod tests {
 
     #[test]
     fn this_build_reads_floors_up_to_its_own() {
-        // Floors 0 (legacy), 1 (W), 2 (files) and 3 (L), each on bases 1..=5.
-        for v in [
-            1, 2, 3, 4, 5, 17, 18, 19, 20, 21, 33, 34, 35, 36, 37, 49, 50, 51, 52, 53,
-        ] {
-            assert!(readable(v), "{v}");
+        // Floors 0 (legacy), 1 (W), 2 (files), 3 (L) and 4 (S), each on
+        // bases 1..=5.
+        for floor in 0..=FLOOR_S {
+            for base in 1..=5 {
+                assert!(readable(base + STEP * floor), "{base} {floor}");
+            }
         }
-        // Bad bases, and floor 4 and up: formats that ship after L.
-        for v in [0, 6, 15, 16, 22, 32, 38, 48, 54, 65, 66, -1] {
+        // Bad bases, and floor 5 and up: formats that ship after S.
+        for v in [0, 6, 15, 16, 22, 32, 38, 48, 54, 64, 70, 81, 82, -1] {
             assert!(!readable(v), "{v}");
         }
         assert!(raise(&db(3), READS + 1).is_err());

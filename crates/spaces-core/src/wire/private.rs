@@ -594,21 +594,181 @@ impl Enrolled {
     }
 }
 
-/// One enrolled device: 1 member, 2 device, 3 seal, 4 proof.
+/// Domain of the record in which a device declares which sealed content it
+/// reads (`docs/groups-wire-caps.md` 8.1).
+pub const ABILITIES_DOMAIN: &str = "mousse.spaces.private.abilities.v1";
+/// The device ability, and the `hello` feature, for sealed content past the
+/// old count caps (S1). Neither declared nor echoed until S1 is complete.
+pub const SEALED_UNBOUNDED: &str = "sealed-unbounded-v1";
+/// The device ability for sealed bodies larger than one frame (S2).
+pub const SEALED_LONG: &str = "sealed-long-v1";
+
+fn ability_name(s: &str) -> bool {
+    let allowed = |b: u8| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-');
+    !s.is_empty() && s.bytes().all(allowed)
+}
+
+/// Whether `names` are ability names (lowercase letters, digits, `.` and
+/// `-`), sorted, without repeats. Names a reader does not know still count
+/// as names: they never match what it needs.
+pub fn ability_names(names: &[String]) -> bool {
+    names.iter().all(|n| ability_name(n)) && names.windows(2).all(|w| w[0] < w[1])
+}
+
+fn names(f: &mut Fields, n: u64) -> Result<Vec<String>> {
+    let out = f
+        .array(n)?
+        .into_iter()
+        .map(|v| match v {
+            Text(t) => Ok(t),
+            _ => Err(Invalid),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure(ability_names(&out))?;
+    Ok(out)
+}
+
+/// The canonical record in which a device declares the sealed content it
+/// reads: 1 domain, 2 group, 3 member, 4 device, 5 seal, 6 abilities
+/// (sorted names), 7 counter. The counter rises with every declaration the
+/// device signs, so an older one can never be replayed over a newer one.
+pub fn abilities_record(
+    group: Id,
+    member: Id,
+    device: PublicKey,
+    seal: PublicKey,
+    abilities: &[String],
+    counter: u64,
+) -> Vec<u8> {
+    pack(vec![
+        (1, text(ABILITIES_DOMAIN)),
+        (2, id(&group)),
+        (3, id(&member)),
+        (4, key(device)),
+        (5, key(seal)),
+        (
+            6,
+            Array(abilities.iter().map(|a| Text(a.clone())).collect()),
+        ),
+        (7, Uint(counter)),
+    ])
+}
+
+/// The device's signed declaration over [`abilities_record`].
+pub fn sign_abilities(
+    signer: &(impl SpaceSigner + ?Sized),
+    group: Id,
+    member: Id,
+    seal: PublicKey,
+    abilities: &[String],
+    counter: u64,
+) -> Result<Vec<u8>> {
+    ensure(ability_names(abilities) && counter <= super::MAX)?;
+    let device = signer.public_key();
+    let record = abilities_record(group, member, device, seal, abilities, counter);
+    super::signer::envelope(signer, device, group, Purpose::Enroll, record)
+}
+
+/// A checked abilities declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declaration {
+    pub member: Id,
+    pub seal: PublicKey,
+    pub abilities: Vec<String>,
+    pub counter: u64,
+}
+
+/// Check `declaration` is `device`'s signed, canonical abilities record in
+/// `group`, and return what it says. The caller checks the member and seal.
+pub fn declared(declaration: &[u8], group: Id, device: PublicKey) -> Result<Declaration> {
+    let record = super::checked(declaration, device)?;
+    let mut f = Fields::decode(&record)?;
+    ensure(f.text(1)? == ABILITIES_DOMAIN)?;
+    let member: Id = f.fixed(3)?;
+    let seal = public(&mut f, 5)?;
+    let abilities = names(&mut f, 6)?;
+    let counter = count(&mut f, 7)?;
+    let canonical = abilities_record(group, member, device, seal, &abilities, counter);
+    ensure(record == canonical)?;
+    Ok(Declaration {
+        member,
+        seal,
+        abilities,
+        counter,
+    })
+}
+
+/// `private.abilities`: 1 declaration (from [`sign_abilities`]) for the
+/// caller's own device and its enrolled seal key. Answered with [`Enrolled`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declare {
+    pub declaration: Vec<u8>,
+}
+
+impl Declare {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, Bytes(self.declaration.clone()))])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            declaration: blob(&mut f, 1)?,
+        };
+        f.finish()?;
+        Ok(s)
+    }
+}
+
+/// What a listed device declared it reads: its signed declaration, and the
+/// names of it the server still counts (`effective`, sorted). A name is
+/// withdrawn when the device connects without it and comes back only with a
+/// newer declaration. A writer counts a name only when both list it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceAbilities {
+    pub declaration: Vec<u8>,
+    pub effective: Vec<String>,
+}
+
+/// One enrolled device: 1 member, 2 device, 3 seal, 4 proof, and for a
+/// connection that declared [`SEALED_UNBOUNDED`], 5 declaration and 6
+/// effective abilities when the device declared any.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceKey {
     pub member: Id,
     pub device: PublicKey,
     pub seal: PublicKey,
     pub proof: Vec<u8>,
+    pub abilities: Option<DeviceAbilities>,
 }
 
 impl DeviceKey {
     /// Whether the device really bound this seal key for this member in
-    /// `group`. A client seals only to keys that pass.
+    /// `group`, and declared its abilities for that member and seal key. A
+    /// client seals only to keys that pass.
     pub fn verify(&self, group: Id) -> Result<()> {
         let member = enrolled_member(&self.proof, group, self.device, self.seal)?;
-        ensure(member == self.member)
+        ensure(member == self.member)?;
+        if let Some(a) = &self.abilities {
+            let d = declared(&a.declaration, group, self.device)?;
+            ensure(d.member == self.member && d.seal == self.seal)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this checked device reads everything in `required`: both its
+    /// declaration and its effective abilities list every name.
+    pub fn reads(&self, group: Id, required: &[&str]) -> bool {
+        let Some(a) = &self.abilities else {
+            return required.is_empty();
+        };
+        let Ok(d) = declared(&a.declaration, group, self.device) else {
+            return false;
+        };
+        let has = |names: &[String], r: &str| names.iter().any(|n| n == r);
+        required
+            .iter()
+            .all(|r| has(&d.abilities, r) && has(&a.effective, r))
     }
 }
 
@@ -627,12 +787,18 @@ impl DeviceKeys {
         let items = devices
             .iter()
             .map(|d| {
-                Map(vec![
+                let mut item = vec![
                     (1, id(&d.member)),
                     (2, key(d.device)),
                     (3, key(d.seal)),
                     (4, Bytes(d.proof.clone())),
-                ])
+                ];
+                if let Some(a) = &d.abilities {
+                    item.push((5, Bytes(a.declaration.clone())));
+                    let effective = a.effective.iter().map(|n| Text(n.clone())).collect();
+                    item.push((6, Array(effective)));
+                }
+                Map(item)
             })
             .collect();
         pack(vec![(1, Array(items))])
@@ -644,11 +810,26 @@ impl DeviceKeys {
         ensure(listed.len() <= MAX_DEVICES)?;
         let mut devices: Vec<DeviceKey> = Vec::with_capacity(listed.len());
         for mut d in listed {
+            let (member, device, seal, proof) = (
+                d.fixed(1)?,
+                public(&mut d, 2)?,
+                public(&mut d, 3)?,
+                blob(&mut d, 4)?,
+            );
+            let abilities = match d.optional(5) {
+                None => None,
+                Some(Bytes(declaration)) if !declaration.is_empty() => Some(DeviceAbilities {
+                    declaration,
+                    effective: names(&mut d, 6)?,
+                }),
+                Some(_) => return Err(Invalid),
+            };
             let device = DeviceKey {
-                member: d.fixed(1)?,
-                device: public(&mut d, 2)?,
-                seal: public(&mut d, 3)?,
-                proof: blob(&mut d, 4)?,
+                member,
+                device,
+                seal,
+                proof,
+                abilities,
             };
             d.finish()?;
             ensure(
@@ -856,6 +1037,7 @@ mod tests {
             device: k.public_key(),
             seal: pk(seal),
             proof: sign_enrollment(k, group, member, pk(seal)).unwrap(),
+            abilities: None,
         };
         let keys = DeviceKeys {
             devices: vec![
@@ -906,8 +1088,120 @@ mod tests {
             device: device.public_key(),
             seal: pk(3),
             proof,
+            abilities: None,
         };
         assert!(listed.verify(group).is_err());
+    }
+
+    fn list(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn a_declaration_binds_group_member_device_seal_and_counter() {
+        let group = [7; 16];
+        let me = [4; 16];
+        let device = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let other = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let both = list(&[SEALED_LONG, SEALED_UNBOUNDED]);
+        let signed = sign_abilities(&device, group, me, pk(3), &both, 5).unwrap();
+        assert_eq!(
+            declared(&signed, group, device.public_key()).unwrap(),
+            Declaration {
+                member: me,
+                seal: pk(3),
+                abilities: both.clone(),
+                counter: 5,
+            }
+        );
+        // Another Group or device, or a signature by someone else.
+        assert!(declared(&signed, [8; 16], device.public_key()).is_err());
+        assert!(declared(&signed, group, other.public_key()).is_err());
+        let forged = sign_abilities(&other, group, me, pk(3), &both, 5).unwrap();
+        assert!(declared(&forged, group, device.public_key()).is_err());
+        // An enrollment proof is not a declaration, nor the reverse.
+        let proof = sign_enrollment(&device, group, me, pk(3)).unwrap();
+        assert!(declared(&proof, group, device.public_key()).is_err());
+        assert!(enrolled_member(&signed, group, device.public_key(), pk(3)).is_err());
+        // Names out of order, repeated or not names are never signed.
+        for bad in [
+            list(&[SEALED_UNBOUNDED, SEALED_LONG]),
+            list(&[SEALED_LONG, SEALED_LONG]),
+            list(&["Sealed"]),
+            list(&[""]),
+        ] {
+            assert!(sign_abilities(&device, group, me, pk(3), &bad, 1).is_err());
+        }
+        // An empty declaration withdraws everything, and is still one.
+        let none = sign_abilities(&device, group, me, pk(3), &[], 6).unwrap();
+        assert!(declared(&none, group, device.public_key())
+            .unwrap()
+            .abilities
+            .is_empty());
+        let declare = Declare {
+            declaration: signed,
+        };
+        assert_eq!(Declare::decode(&declare.encode()).unwrap(), declare);
+        assert!(Declare::decode(&pack(vec![(1, Bytes(vec![]))])).is_err());
+        assert!(Declare::decode(&pack(vec![(1, Bytes(vec![1])), (2, Uint(0))])).is_err());
+    }
+
+    #[test]
+    fn listed_devices_carry_their_declaration_only_when_given() {
+        let group = [7; 16];
+        let me = [4; 16];
+        let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let declared_all = list(&[SEALED_LONG, SEALED_UNBOUNDED]);
+        let declaration = sign_abilities(&k, group, me, pk(3), &declared_all, 2).unwrap();
+        let device = |effective: &[&str]| DeviceKey {
+            member: me,
+            device: k.public_key(),
+            seal: pk(3),
+            proof: sign_enrollment(&k, group, me, pk(3)).unwrap(),
+            abilities: Some(DeviceAbilities {
+                declaration: declaration.clone(),
+                effective: list(effective),
+            }),
+        };
+        // Withdrawn from the effective set: no longer read, though declared.
+        let withdrawn = device(&[SEALED_UNBOUNDED]);
+        let keys = DeviceKeys {
+            devices: vec![withdrawn.clone()],
+        };
+        let back = DeviceKeys::decode(fields(&keys.encode())).unwrap();
+        assert_eq!(back, keys);
+        back.devices[0].verify(group).unwrap();
+        assert!(back.devices[0].reads(group, &[SEALED_UNBOUNDED]));
+        assert!(!back.devices[0].reads(group, &[SEALED_UNBOUNDED, SEALED_LONG]));
+        assert!(device(&[SEALED_LONG, SEALED_UNBOUNDED]).reads(group, &[SEALED_LONG]));
+        // Effective names the device never declared don't count.
+        let mut lying = device(&["other-v1"]);
+        assert!(!lying.reads(group, &["other-v1"]));
+        // No declaration: the old item exactly, and nothing is read.
+        lying.abilities = None;
+        assert!(!lying.reads(group, &[SEALED_UNBOUNDED]));
+        assert!(lying.reads(group, &[]));
+        let old = DeviceKeys {
+            devices: vec![lying],
+        };
+        let item = |n: u64| {
+            let mut f = fields(&old.encode());
+            let mut d = items(&mut f, 1).unwrap().remove(0);
+            d.optional(n).is_some()
+        };
+        assert!(!item(5) && !item(6));
+        // A declaration for another seal key fails the check.
+        let mut moved = withdrawn;
+        moved.seal = pk(9);
+        moved.proof = sign_enrollment(&k, group, me, pk(9)).unwrap();
+        assert!(moved.verify(group).is_err());
+        // Effective names out of order are refused.
+        let mut unsorted = device(&[]);
+        unsorted.abilities.as_mut().unwrap().effective = list(&[SEALED_UNBOUNDED, SEALED_LONG]);
+        let raw = DeviceKeys {
+            devices: vec![unsorted],
+        };
+        assert!(DeviceKeys::decode(fields(&raw.encode())).is_err());
     }
 
     #[test]

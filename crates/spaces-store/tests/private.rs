@@ -1008,6 +1008,7 @@ fn devices_are_given_only_for_those_who_may_read_and_have_enrolled() {
         device: key(n).public_key(),
         seal_key: vec![tag; 65],
         proof: vec![tag; 8],
+        abilities: None,
     };
     // Nobody has enrolled: nothing to seal to, though the request is allowed.
     assert!(devices(MINA, Channel(a.design), &[a.jo])
@@ -1270,6 +1271,96 @@ fn enrolling_a_device_starts_a_new_epoch_sealed_to_it() {
         sealed.devices.contains(&vec![8; 65]),
         "the next record includes the tablet"
     );
+}
+
+/// A device's abilities declaration is kept only for its own enrolled seal
+/// key and only with a rising counter; connecting without a name withdraws
+/// it until a newer declaration; a new seal key drops the declaration. The
+/// first one raises the file's floor to S's.
+#[test]
+fn a_declaration_rises_is_withdrawn_and_comes_back_only_newer() {
+    use spaces_store::{DeviceAbilities, PrivatePlace::Channel};
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+    let a = atlas();
+    let jo = a.person(JO);
+    let unbounded = names(&["sealed-unbounded-v1"]);
+    let both = names(&["sealed-long-v1", "sealed-unbounded-v1"]);
+    let declare = |counter: u64, abilities: &[String]| {
+        jo.private_declare(&[2; 65], a.jo, &[counter as u8; 8], counter, abilities)
+    };
+    let listed = || {
+        a.person(MINA)
+            .private_devices(Channel(a.design), &[a.jo])
+            .unwrap()
+            .remove(0)
+            .abilities
+    };
+    let version = || -> i64 {
+        let path = a
+            ._root
+            .path()
+            .join("spaces")
+            .join(hex::encode(a.group))
+            .join("space.sqlite");
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    let stale = |r: spaces_store::Result<()>| matches!(r, Err(StoreError::Policy(Stale)));
+    let before = version();
+    // Not enrolled yet, or for another seal key: refused.
+    assert!(denied(declare(1, &unbounded)));
+    jo.private_enroll(&[2; 65], &[2; 8]).unwrap();
+    let other_seal = jo.private_declare(&[3; 65], a.jo, &[1; 8], 1, &unbounded);
+    assert!(denied(other_seal));
+    // A declaration naming another member, for this device's seal key.
+    let other_member = jo.private_declare(&[2; 65], a.kim, &[1; 8], 1, &unbounded);
+    assert!(denied(other_member));
+    assert_eq!(version(), before);
+    declare(1, &both).unwrap();
+    // The first declaration raises the floor to 4.
+    assert_eq!(version() / 16, 4);
+    assert_eq!(
+        listed(),
+        Some(DeviceAbilities {
+            declaration: vec![1; 8],
+            effective: both.clone(),
+        })
+    );
+    // The same counter again, or an older one: stale, nothing changes.
+    assert!(stale(declare(1, &both)));
+    assert!(stale(declare(0, &both)));
+    // Connecting without `sealed-long-v1` withdraws it, once; the signed
+    // declaration stays byte for byte.
+    assert!(jo.private_withdraw(&unbounded).unwrap());
+    assert!(!jo.private_withdraw(&unbounded).unwrap());
+    assert!(!jo.private_withdraw(&both).unwrap());
+    assert_eq!(
+        listed(),
+        Some(DeviceAbilities {
+            declaration: vec![1; 8],
+            effective: unbounded.clone(),
+        })
+    );
+    // Replaying the first declaration can't bring it back; a newer one does.
+    assert!(stale(declare(1, &both)));
+    declare(2, &both).unwrap();
+    assert_eq!(listed().unwrap().effective, both);
+    // An empty declaration withdraws everything and is still kept.
+    declare(3, &[]).unwrap();
+    assert_eq!(listed().unwrap().effective, Vec::<String>::new());
+    // A device that never declared anything changes nothing.
+    assert!(!a.person(KIM).private_withdraw(&[]).unwrap());
+    // A new seal key drops the declaration: it named the old one.
+    jo.private_enroll(&[4; 65], &[4; 8]).unwrap();
+    assert_eq!(listed(), None);
+    assert!(denied(declare(4, &both)));
+    let fresh = jo.private_declare(&[4; 65], a.jo, &[4; 8], 1, &both);
+    assert!(fresh.is_ok());
+    assert_eq!(listed().unwrap().effective, both);
 }
 
 /// Where a conversation stands is seen by its current readers only: the

@@ -426,6 +426,13 @@ pub(crate) struct Features {
     /// The client declared `long-names-v1`: it reads names past the old
     /// limits. Any other gets them [`spaces_core::shortened`].
     pub(crate) long_names: bool,
+    /// The client declared `sealed-unbounded-v1` (S1): it reads device
+    /// abilities on `private.devices` items and may send
+    /// `private.abilities`. Also a device ability: connecting without it
+    /// withdraws it.
+    pub(crate) sealed_unbounded: bool,
+    /// The client declared the device ability `sealed-long-v1` (S2).
+    pub(crate) sealed_long: bool,
 }
 
 /// Keep the leading `rows` that fit `budget` bytes encoded, with room for
@@ -448,6 +455,19 @@ fn fill(rows: Vec<(Id, wire::Value)>, budget: usize) -> (Vec<wire::Value>, Optio
 }
 
 impl Features {
+    /// The device abilities this connection declared in `hello`, sorted:
+    /// any other the device declared before is withdrawn.
+    pub(crate) fn abilities(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.sealed_long {
+            out.push(wire::private::SEALED_LONG.to_owned());
+        }
+        if self.sealed_unbounded {
+            out.push(wire::private::SEALED_UNBOUNDED.to_owned());
+        }
+        out
+    }
+
     /// Shorten `name` for a client without `long-names-v1`.
     pub(crate) fn shown(&self, name: &mut String) {
         if !self.long_names {
@@ -1097,6 +1117,12 @@ impl Engine {
                         long_names: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LONG_NAMES)),
+                        sealed_unbounded: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::private::SEALED_UNBOUNDED)),
+                        sealed_long: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::private::SEALED_LONG)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -1553,7 +1579,14 @@ impl Engine {
                         let group = proof.group().ok_or(wire::Invalid)?;
                         crate::private::rekey(&session, mode, group, &r.body)?
                     }
-                    "private.devices" => crate::private::devices(&session, mode, &r.body)?,
+                    "private.devices" => {
+                        crate::private::devices(&session, mode, *features, &r.body)?
+                    }
+                    "private.abilities" => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        ensure(features.sealed_unbounded)?;
+                        crate::private::declare(&session, mode, group, proof.actor(), &r.body)?
+                    }
                     "bot.bind" => crate::private::bot_bind(&session, mode, &r.body)?,
                     "bot.keys" => crate::private::bot_keys(&session, mode, &r.body)?,
                     "private.enroll" => {
@@ -2068,7 +2101,7 @@ impl Engine {
     ) -> Result<(&'static str, Vec<u8>)> {
         let (store, creator) = match &self.backend {
             Backend::Managed(m) => {
-                let (body, grant) = managed_auth(m, &proof, now)?;
+                let (body, grant) = managed_auth(m, &proof, features, now)?;
                 if let (Login::Initialize { .. }, Some(space)) = (proof.login(), proof.group()) {
                     self.hooks.changed(space);
                 }
@@ -2154,7 +2187,7 @@ impl Engine {
             Login::Open => {
                 ensure(creator.is_none_or(|c| proof.actor() != c))?;
                 match store.remote(&proof) {
-                    Ok(session) => opened(&session, "standalone")?,
+                    Ok(session) => opened(&session, "standalone", features)?,
                     Err(denied) => {
                         let Ok(d) = store.departed(&proof) else {
                             return Err(standing(store, &proof, features, now, denied).into());
@@ -2204,7 +2237,7 @@ impl Engine {
                     proof.actor().fingerprint(),
                     true,
                 );
-                account_opened(&store.remote(&proof)?)?
+                account_opened(&store.remote(&proof)?, features)?
             }
             Login::AccountOpen(_) => {
                 ensure(features.account_devices)?;
@@ -2212,7 +2245,7 @@ impl Engine {
                 let session = store
                     .account_open(self.backend.account()?, &proof, now)
                     .map_err(|e| standing(store, &proof, features, now, e))?;
-                account_opened(&session)?
+                account_opened(&session, features)?
             }
             Login::RevokeStatement(_) => {
                 ensure(features.account_devices)?;
@@ -2265,8 +2298,8 @@ fn creation(state: &State, frame: &Frame) -> Option<(PublicKey, Id)> {
 
 /// An account device's `open` answer: also its `fresh until` (field 9), so
 /// the client shows the server's bound and never extends it itself.
-fn account_opened(session: &RemoteSession<'_>) -> Result<Vec<u8>> {
-    let mut f = Fields::decode(&opened(session, "standalone")?)?;
+fn account_opened(session: &RemoteSession<'_>, features: Features) -> Result<Vec<u8>> {
+    let mut f = Fields::decode(&opened(session, "standalone", features)?)?;
     let mut items: Vec<(u64, wire::Value)> = (1..=7)
         .map(|n| f.optional(n).map(|v| (n, v)))
         .collect::<Option<_>>()
@@ -2277,7 +2310,10 @@ fn account_opened(session: &RemoteSession<'_>) -> Result<Vec<u8>> {
     Ok(pack(items))
 }
 
-fn opened(session: &RemoteSession<'_>, mode: &str) -> Result<Vec<u8>> {
+fn opened(session: &RemoteSession<'_>, mode: &str, features: Features) -> Result<Vec<u8>> {
+    // A device that connects without an ability it declared withdraws it
+    // (`docs/groups-wire-caps.md` 8.1): only a newer declaration restores it.
+    session.private_withdraw(&features.abilities())?;
     let view = session.view()?;
     let people = view.people.ok_or(wire::Invalid)?;
     let me = people
@@ -2383,7 +2419,12 @@ enum Admitted {
     Once([u8; 32], u64),
 }
 
-fn managed_auth(m: &Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Admitted)> {
+fn managed_auth(
+    m: &Managed,
+    proof: &Proof,
+    features: Features,
+    now: u64,
+) -> Result<(Vec<u8>, Admitted)> {
     // Read before any pass is checked, so no denial slips between.
     let denial_seq = m.denials.seq();
     match proof.login() {
@@ -2398,7 +2439,10 @@ fn managed_auth(m: &Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Admitt
                 Instant::now(),
             ));
             match m.store.open_or_bind(grant, now) {
-                Ok(session) => Ok((opened(&session, "managed")?, Admitted::Session(live))),
+                Ok(session) => Ok((
+                    opened(&session, "managed", features)?,
+                    Admitted::Session(live),
+                )),
                 Err(denied) => match m.store.departed(grant) {
                     Ok(d) => Ok((departed_body(&d, "managed"), Admitted::Departed(live))),
                     Err(_) => Err(denied.into()),
@@ -2645,6 +2689,8 @@ mod failure_tests {
     }
 }
 
+#[cfg(test)]
+mod abilities_tests;
 #[cfg(test)]
 mod body_tests;
 #[cfg(test)]

@@ -1526,6 +1526,8 @@ fn served(kind: &str) -> bool {
             | "private.rekey"
             | "private.devices"
             | "private.enroll"
+            // Device abilities (S1, `sealed-unbounded-v1`).
+            | "private.abilities"
             | "bot.bind"
             | "bot.keys"
             | "owner.load"

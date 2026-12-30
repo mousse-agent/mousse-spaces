@@ -988,6 +988,20 @@ impl RemoteSession<'_> {
     pub fn private_enroll(&self, seal_key: &[u8], proof: &[u8]) -> Result<()> {
         self.0.private_enroll(seal_key, proof)
     }
+    pub fn private_declare(
+        &self,
+        seal_key: &[u8],
+        member: Id,
+        declaration: &[u8],
+        counter: u64,
+        abilities: &[String],
+    ) -> Result<()> {
+        self.0
+            .private_declare(seal_key, member, declaration, counter, abilities)
+    }
+    pub fn private_withdraw(&self, declared: &[String]) -> Result<bool> {
+        self.0.private_withdraw(declared)
+    }
     pub fn private_devices(
         &self,
         place: crate::PrivatePlace,

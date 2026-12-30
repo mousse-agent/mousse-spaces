@@ -47,13 +47,15 @@ pub enum PrivatePlace {
 
 /// An enrolled device a key record can be sealed to: its member, its
 /// signing key, the seal key it enrolled and the proof binding the two
-/// (checked by the server layer, opaque here).
+/// (checked by the server layer, opaque here), and what it declared it reads
+/// (`crate::private_abilities`), if it declared anything.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealDevice {
     pub member: Id,
     pub device: spaces_core::PublicKey,
     pub seal_key: Vec<u8>,
     pub proof: Vec<u8>,
+    pub abilities: Option<crate::DeviceAbilities>,
 }
 
 /// Upper bound on an enrolled seal key or proof.
@@ -270,7 +272,7 @@ fn group_owner(db: &Connection) -> Result<Id> {
 /// Whether `member`'s removal from the Group is pending: proposed but not
 /// yet confirmed by the keeper. Until it settles they read and send nothing
 /// private, nor do their bots.
-fn pending(db: &Connection, member: Id) -> Result<bool> {
+pub(crate) fn pending(db: &Connection, member: Id) -> Result<bool> {
     if !crate::bots::has_table(db, "private_pending")? {
         return Ok(false);
     }
@@ -1296,6 +1298,8 @@ impl Session<'_> {
                 .optional()?;
             if before.as_deref() != Some(seal_key) {
                 devices_changed(db, *id)?;
+                // A declaration names the seal key it was made for.
+                crate::private_abilities::forget_device(db, *device)?;
             }
             db.execute(
                 "INSERT INTO private_seal_keys VALUES(?1,?2,?3,?4)
@@ -1349,7 +1353,7 @@ impl Session<'_> {
                 return Ok(out);
             }
             let mut q = db.prepare(&format!(
-                "SELECT d.pub,s.seal_key,s.proof FROM devices d
+                "SELECT d.pub,s.seal_key,s.proof,d.id FROM devices d
                  JOIN private_seal_keys s ON s.device=d.id AND s.member=d.member_id
                  WHERE d.member_id=? AND NOT d.revoked{} ORDER BY d.id",
                 crate::account::unsuspended(db, crate::clock::now())?
@@ -1361,16 +1365,18 @@ impl Session<'_> {
                             r.get::<_, Vec<u8>>(0)?,
                             r.get::<_, Vec<u8>>(1)?,
                             r.get::<_, Vec<u8>>(2)?,
+                            r.get::<_, Id>(3)?,
                         ))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                for (key, seal_key, proof) in rows {
+                for (key, seal_key, proof, id) in rows {
                     out.push(SealDevice {
                         member: owner,
                         device: spaces_core::PublicKey::from_sec1(&key)
                             .map_err(|_| crate::Error::Invalid)?,
                         seal_key,
                         proof,
+                        abilities: crate::private_abilities::of(db, id)?,
                     });
                 }
             }
@@ -1512,6 +1518,7 @@ pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
     if crate::bots::has_table(db, "private_seal_keys")? {
         db.execute("DELETE FROM private_seal_keys WHERE member=?", [member])?;
     }
+    crate::private_abilities::forget_member(db, member)?;
     clear_pending(db, member)
 }
 
@@ -1596,7 +1603,7 @@ pub(crate) fn forget_device(db: &Connection, device: Id) -> Result<()> {
             devices_changed(db, member)?;
         }
     }
-    Ok(())
+    crate::private_abilities::forget_device(db, device)
 }
 
 /// A bot was removed: it is in no private conversation any more, and each
