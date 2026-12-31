@@ -123,9 +123,10 @@ impl ManagedStore {
             install_schema(&tx)?;
             request.limits.install(&tx)?;
             // Replace the standalone application ID inside the same transaction.
+            let hosted = crate::version::HOSTED;
+            tx.execute_batch(&format!("PRAGMA application_id={hosted};"))?;
             tx.execute_batch(
-                "PRAGMA application_id=0x4d535447;
-                 CREATE TABLE stage(
+                "CREATE TABLE stage(
                      singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                      space_id BLOB NOT NULL CHECK(length(space_id)=16),
                      epoch INTEGER NOT NULL CHECK(epoch>0),
@@ -637,9 +638,7 @@ impl StageReceipt {
     }
 
     fn verify(&self, db: &Connection, policy: GroupLimits) -> Result<()> {
-        if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != 0x4d535447
-            || limits::current(db)? != Some(policy)
-        {
+        if !crate::version::hosted(db)? || limits::current(db)? != Some(policy) {
             return Err(Error::Invalid);
         }
         let bound: bool = db.query_row(

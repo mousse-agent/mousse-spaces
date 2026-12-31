@@ -1,6 +1,7 @@
 //! A Group from before replies and changes opens with everything it held.
 //! `fixtures/before_changes.sql` is such a file with one of everything,
-//! written by the build before them.
+//! written by the build before them; `fixtures/hosted_before_changes.sql` is
+//! one of a hosted Group with a message in it.
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use spaces_core::{
@@ -18,7 +19,8 @@ use spaces_core::{
     Id,
 };
 use spaces_store::{
-    Ack, Authority, BotSession, Error::Policy, Extra, Refused, Service, Session, SoftwareKey,
+    Ack, Authority, BotSession, Error::Policy, Extra, GroupLimits, ManagedStore, Refused, Service,
+    Session, SoftwareKey, StageRequest,
 };
 use std::path::PathBuf;
 
@@ -454,4 +456,75 @@ fn an_upgrade_that_fails_leaves_the_file_as_it_was() {
         .unwrap();
     let g = Group::open(&old);
     assert_eq!(g.page(g.general).messages.len(), 6);
+}
+
+/// The server before the update looks at a hosted file's application ID and
+/// not at its format, so it would read and write one it doesn't understand.
+#[test]
+fn a_hosted_group_is_no_file_of_the_server_before_any_more() {
+    const BEFORE: i64 = 0x4d53_5447;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(root.path(), private).unwrap();
+    }
+    let group = [7; 16];
+    let request = StageRequest {
+        space_id: group,
+        epoch: 12,
+        job_id: [8; 16],
+        limits: GroupLimits {
+            version: 1,
+            max_people: 4,
+            max_bytes: 4096,
+            read_only: false,
+        },
+    };
+    let store = ManagedStore::open(root.path()).unwrap();
+    store.stage(request).unwrap();
+    drop(store);
+    let spaces = root.path().join("spaces").join(hex::encode(group));
+    let file = spaces.join("space.sqlite");
+    let app = || -> i64 {
+        let db = Connection::open(&file).unwrap();
+        db.query_row("PRAGMA application_id", [], |r| r.get(0))
+            .unwrap()
+    };
+    let now = app();
+    assert_ne!(now, BEFORE, "a new Group");
+
+    std::fs::remove_file(&file).unwrap();
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch(include_str!("fixtures/hosted_before_changes.sql"))
+        .unwrap();
+    let handle: Id = db
+        .query_row("SELECT handle FROM stage", [], |r| r.get(0))
+        .unwrap();
+    drop(db);
+    Connection::open(root.path().join("catalog.sqlite"))
+        .unwrap()
+        .execute("UPDATE stages SET handle=?", [handle])
+        .unwrap();
+    assert_eq!(app(), BEFORE);
+    let opens = || {
+        let store = ManagedStore::open(root.path()).unwrap();
+        store.initialization(group).is_ok_and(|i| i.is_some())
+    };
+    assert!(opens());
+    assert_eq!(app(), now);
+    assert!(opens(), "once more");
+
+    // Nor does this build open one that a later format made, or one whose ID
+    // and format don't belong together.
+    let version = "SELECT user_version FROM pragma_user_version";
+    let db = Connection::open(&file).unwrap();
+    let version: i64 = db.query_row(version, [], |r| r.get(0)).unwrap();
+    drop(db);
+    for (app, version) in [(now, version + 16), (BEFORE, version), (now, version % 16)] {
+        let sql = format!("PRAGMA application_id={app}; PRAGMA user_version={version}");
+        Connection::open(&file).unwrap().execute_batch(&sql).unwrap();
+        assert!(!opens(), "{app:x} {version}");
+    }
 }
