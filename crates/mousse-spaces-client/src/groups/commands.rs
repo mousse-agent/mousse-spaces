@@ -233,39 +233,8 @@ pub(super) async fn execute_with(
     let current = client.revision().await?;
     let expected = expected.unwrap_or(current);
     let prepared = client.prepare_command_at(spaces_client::random()?, expected, action)?;
-    let settled = spaces_client::now()? + SETTLED_MS;
     // The transaction ends before anything is sent.
-    {
-        let tx = db.transaction()?;
-        let record = prepared.record();
-        let large = record.len() >= 18_000;
-        if large {
-            tx.execute(
-                "INSERT INTO large_commands(scope,op_id,record) VALUES(?,?,?)",
-                params![scope, op, record],
-            )?;
-        }
-        tx.execute(
-            "INSERT INTO commands(scope,op_id,request,record,expected,settled)
-             VALUES(?,?,?,?,?,?)",
-            params![
-                scope,
-                op,
-                request,
-                if large { Default::default() } else { record },
-                expected as i64,
-                settled as i64
-            ],
-        )?;
-        if let Some(key) = beside {
-            tx.execute(
-                "INSERT INTO bot_keys(scope,op_id,name,secret)
-                 VALUES(?,?,?,?)",
-                params![scope, op, key.name, key.secret],
-            )?;
-        }
-        tx.commit()?;
-    }
+    journal(db, scope, op, request, &prepared, expected, beside)?;
     let sent = async {
         client
             .transmit_command(&prepared)
@@ -284,6 +253,51 @@ pub(super) async fn execute_with(
         revision: expected + 1,
         id,
     })
+}
+
+/// Journal a new command under `op` before it is first sent, with its
+/// request, its signed record and `expected`, and `beside` in the same
+/// transaction.
+pub(super) fn journal(
+    db: &mut rusqlite::Connection,
+    scope: &str,
+    op: &str,
+    request: &str,
+    prepared: &PreparedCommand,
+    expected: u64,
+    beside: Option<BotKey<'_>>,
+) -> Result<()> {
+    let settled = spaces_client::now()? + SETTLED_MS;
+    let tx = db.transaction()?;
+    let record = prepared.record();
+    let large = record.len() >= 18_000;
+    if large {
+        tx.execute(
+            "INSERT INTO large_commands(scope,op_id,record) VALUES(?,?,?)",
+            params![scope, op, record],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO commands(scope,op_id,request,record,expected,settled)
+         VALUES(?,?,?,?,?,?)",
+        params![
+            scope,
+            op,
+            request,
+            if large { Default::default() } else { record },
+            expected as i64,
+            settled as i64
+        ],
+    )?;
+    if let Some(key) = beside {
+        tx.execute(
+            "INSERT INTO bot_keys(scope,op_id,name,secret)
+             VALUES(?,?,?,?)",
+            params![scope, op, key.name, key.secret],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Proof that nothing under `op` committed or ever can (D7): never
