@@ -22,12 +22,18 @@ use spaces_store::{
     Ack, Authority, BotSession, Error::Policy, Extra, GroupLimits, ManagedStore, Refused, Service,
     Session, SoftwareKey, StageRequest,
 };
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs::File as DiskFile,
+    path::PathBuf,
+    time::{Duration, SystemTime},
+};
 
 const MINA: u8 = 1;
 const JO: u8 = 2;
 const BUILD: u8 = 10;
 const NOTES: u8 = 11;
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// When the messages that didn't expire were written.
 const T: u64 = 1_798_600_000_000;
 
@@ -98,6 +104,9 @@ impl Old {
             .join("spaces")
             .join(hex::encode(self.group))
             .join("space.sqlite")
+    }
+    fn copy(&self) -> PathBuf {
+        self.file().with_file_name("space.sqlite.before-update")
     }
     fn db(&self) -> Connection {
         Connection::open(self.file()).unwrap()
@@ -173,6 +182,11 @@ impl Group {
     }
     fn person(&self, n: u8) -> Session<'_> {
         self.store.session(self.group, &key(n)).unwrap()
+    }
+    fn mina_does(&self, command: Command) {
+        let mina = self.person(MINA);
+        let revision = mina.view().unwrap().revision;
+        mina.apply([90; 16], revision, command).unwrap();
     }
     fn bot(&self, n: u8) -> BotSession<'_> {
         let challenge = Challenge {
@@ -523,12 +537,71 @@ fn an_upgrade_that_fails_leaves_the_file_as_it_was() {
     assert!(store.session(old.group, &key(MINA)).is_err());
     drop(store);
     assert!(old.dump() == before, "nothing of the upgrade stayed");
+    assert!(!old.copy().exists());
 
     old.db()
         .execute_batch("DROP TABLE member_pictures;")
         .unwrap();
     let g = Group::open(&old);
     assert_eq!(g.page(g.general).messages.len(), 6);
+}
+
+/// Whoever runs the server can put it back under the program from before.
+#[test]
+fn the_file_from_before_the_update_stays_beside_the_new_one() {
+    let old = Old::new();
+    let before = old.dump();
+    let a_month_ago = SystemTime::now() - 30 * DAY;
+    let file = DiskFile::options().write(true).open(old.file()).unwrap();
+    file.set_modified(a_month_ago).unwrap();
+    drop(file);
+    let g = Group::open(&old);
+    g.mina_does(Command::Rename("Later".into()));
+    // The week counts from the update, not from the last word before it.
+    g.store.remove_old_copies().unwrap();
+    drop(g);
+    let g = Group::open(&old);
+    assert_eq!(g.page(g.general).messages.len(), 6);
+    drop(g);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = |path: PathBuf| path.metadata().unwrap().mode() & 0o777;
+        assert_eq!(mode(old.copy()), mode(old.file()));
+    }
+    assert!(old.dump() != before);
+    std::fs::rename(old.copy(), old.file()).unwrap();
+    assert!(old.dump() == before);
+}
+
+#[test]
+fn no_update_begins_without_its_copy() {
+    let old = Old::new();
+    let before = old.dump();
+    // Something nobody can write a file over.
+    std::fs::create_dir(old.copy()).unwrap();
+    let store = Service::open(old.root.path()).unwrap();
+    assert!(store.session(old.group, &key(MINA)).is_err());
+    assert!(old.dump() == before);
+
+    // The rest of one that a power cut broke off.
+    std::fs::remove_dir(old.copy()).unwrap();
+    std::fs::write(old.copy(), [7; 9000]).unwrap();
+    store.session(old.group, &key(MINA)).unwrap();
+    drop(store);
+    std::fs::rename(old.copy(), old.file()).unwrap();
+    assert!(old.dump() == before);
+}
+
+/// It still holds every word of the Group.
+#[test]
+fn a_deleted_group_leaves_no_file_from_before_the_update() {
+    let old = Old::new();
+    let g = Group::open(&old);
+    assert!(!g.page(g.general).messages.is_empty());
+    assert!(old.copy().exists());
+    g.mina_does(Command::DeleteGroup);
+    assert!(!old.copy().exists());
 }
 
 /// Else something would work in new Groups only.
@@ -620,6 +693,8 @@ fn a_hosted_group_is_no_file_of_the_server_before_any_more() {
     };
     assert!(opens());
     assert_eq!(app(), now);
+    // Plus keeps backups of its own.
+    assert!(!spaces.join("space.sqlite.before-update").exists());
     assert!(opens(), "once more");
 
     // Nor does this build open one that a later format made, or one whose ID

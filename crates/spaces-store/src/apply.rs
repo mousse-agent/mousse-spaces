@@ -550,6 +550,10 @@ impl Session<'_> {
                     successor
                 }
                 DeleteGroup => {
+                    if let crate::Source::Local(store) = &self.source {
+                        let file = crate::files::space(&store.spaces, self.group);
+                        crate::before::remove(&file)?;
+                    }
                     crate::departure::record(db, self.key, op)?;
                     // Keep the structural owner row; with every device revoked
                     // no session can authenticate or continue.

@@ -137,7 +137,10 @@ impl Held<'_> {
             Some(kept) => (kept.db, kept.file),
             None => {
                 let mut db = self.noted("opened", open())?;
-                self.noted("brought to this version's format", upgrade::run(&mut db))?;
+                self.noted(
+                    "brought to this version's format",
+                    upgrade::run(&mut db, &files::space(spaces, self.group)),
+                )?;
                 self.opened.files().failed.remove(&self.group);
                 (
                     db,
