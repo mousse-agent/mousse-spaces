@@ -11028,8 +11028,12 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
     };
     let refused = p.call("groups.bots.reply", &reply("reply-1", &checked));
     assert_eq!(refused["error"], "stale_revision", "{refused}");
+    // The client holds its database exclusively: read it once it is closed.
+    close(p);
     let kept = "SELECT count(*) FROM bot_replies WHERE op_id='reply-1' AND seq IS NULL";
     assert_eq!(count(dir, kept), 1);
+    let mut p = Pipe::start(dir);
+    p.hello();
     let sent = p.call("groups.bots.reply", &reply("reply-1", &now))["result"].clone();
     assert_eq!(
         sent["messageId"],
@@ -11094,7 +11098,11 @@ async fn an_old_server_gets_no_guarded_reply() {
         p.call("groups.bots.reply", &guarded)["error"],
         "unsupported"
     );
+    // The client holds its database exclusively: read it once it is closed.
+    close(p);
     assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), 0);
+    let mut p = Pipe::start(dir);
+    p.hello();
     let mut plain = guarded.clone();
     plain.as_object_mut().unwrap().remove("expectedRevision");
     assert!(p.call("groups.bots.reply", &plain)["result"].is_object());
@@ -11127,10 +11135,14 @@ async fn a_guarded_send_goes_once_at_the_revision_it_names() {
     };
     let refused = p.call("groups.send", &send(&checked));
     assert_eq!(refused["error"], "stale_revision", "{refused}");
+    // The client holds its database exclusively: read it once it is closed.
+    close(p);
     assert_eq!(
         count(dir, "SELECT count(*) FROM drafts WHERE seq IS NULL"),
         1
     );
+    let mut p = Pipe::start(dir);
+    p.hello();
     let sent = p.call("groups.send", &send(&now))["result"].clone();
     assert!(sent["messageId"].is_string(), "{sent}");
     assert_eq!(p.call("groups.send", &send(&checked))["result"], sent);
@@ -11173,8 +11185,8 @@ async fn an_old_server_gets_no_guarded_send() {
     let send = json!({"groupId":handle,"channelId":hex::encode(g.general),
         "clientMessageId":"summary-1","text":"Summary","mentions":[],"expectedRevision":now});
     assert_eq!(p.call("groups.send", &send)["error"], "unsupported");
-    assert_eq!(count(dir, "SELECT count(*) FROM drafts"), 0);
     close(p);
+    assert_eq!(count(dir, "SELECT count(*) FROM drafts"), 0);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
