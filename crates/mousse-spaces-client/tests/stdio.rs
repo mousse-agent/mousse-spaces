@@ -11072,11 +11072,7 @@ async fn an_old_server_gets_no_guarded_reply() {
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
     let (e, stop, task) = Loopback::new()
-        .serve_without_guarded(
-            "127.0.0.1:0".parse().unwrap(),
-            store,
-            key(2).public_key(),
-        )
+        .serve_without_guarded("127.0.0.1:0".parse().unwrap(), store, key(2).public_key())
         .await;
     provision(dir, &e, 9, &[(g.group, 3)]);
     let mut p = Pipe::start(dir);
@@ -11167,11 +11163,7 @@ async fn an_old_server_gets_no_guarded_send() {
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
     let (e, stop, task) = Loopback::new()
-        .serve_without_guarded(
-            "127.0.0.1:0".parse().unwrap(),
-            store,
-            key(2).public_key(),
-        )
+        .serve_without_guarded("127.0.0.1:0".parse().unwrap(), store, key(2).public_key())
         .await;
     provision(dir, &e, 9, &[(g.group, 3)]);
     let mut p = Pipe::start(dir);

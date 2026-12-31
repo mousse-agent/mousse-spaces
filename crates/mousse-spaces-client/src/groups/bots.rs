@@ -1310,12 +1310,10 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             // unbounded-v1 for a list that needs the extension, limit for a
             // frame too large): nothing is kept, so the same opId can be
             // used again with a shorter list.
-            if let Err(e) = conn.client().ready_guarded(
-                &draft,
-                reply_to,
-                authorization.as_deref(),
-                expected,
-            ) {
+            if let Err(e) =
+                conn.client()
+                    .ready_guarded(&draft, reply_to, authorization.as_deref(), expected)
+            {
                 return Err(conn.fail(e));
             }
             let saved = Saved {

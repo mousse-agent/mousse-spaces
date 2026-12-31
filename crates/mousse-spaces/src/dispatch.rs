@@ -1992,7 +1992,8 @@ impl Engine {
                             meta.as_deref(),
                             extension.as_deref(),
                             files.as_ref().map(|(r, u)| (r.as_slice(), u.as_slice())),
-                            body.as_ref().map(|(record, upload)| (record.as_slice(), *upload)),
+                            body.as_ref()
+                                .map(|(record, upload)| (record.as_slice(), *upload)),
                             expected,
                             now,
                         )?;
