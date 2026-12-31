@@ -1052,6 +1052,11 @@ impl RemoteSession<'_> {
         self.0.answer_right(bot)
     }
 
+    /// The caller's own bots' limits ([`Session::bot_limits`]).
+    pub fn bot_limits(&self) -> Result<(u64, Vec<spaces_core::rights::BotLimit>)> {
+        self.0.bot_limits()
+    }
+
     /// Send, naming the mention a bot's reply answers (see `Session::send_reply`).
     pub fn send_reply(
         &self,

@@ -1207,6 +1207,9 @@ impl Engine {
                 if self.guarded {
                     echoed.push(Text(wire::FEATURE_GUARDED_SEND.into()));
                 }
+                // Always: `bot.limits.set` and `bot.limits.read` are served
+                // (no client declares it).
+                echoed.push(Text(wire::FEATURE_BOT_LIMITS.into()));
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
@@ -1564,6 +1567,16 @@ impl Engine {
                             body
                         }
                     },
+                    // Only the caller's own bots' limits, and only to a device.
+                    wire::bot_limits::READ => {
+                        Fields::decode(&r.body)?.finish()?;
+                        let (version, limits) = session.bot_limits()?;
+                        let body = wire::bot_limits::BotLimits { version, limits }.encode();
+                        if body.len() > wire::FRAME - 1024 {
+                            return Err(spaces_core::Error::Limit.into());
+                        }
+                        body
+                    }
                     "right.read" => {
                         let bot = wire::roles::RightRead::target(&r.body)?;
                         let mut read = session.answer_right(bot)?;

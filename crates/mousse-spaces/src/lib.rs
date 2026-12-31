@@ -1509,6 +1509,8 @@ fn served(kind: &str) -> bool {
             | "channel.info"
             | "role.list"
             | "right.read"
+            // Bot limits (`bot-limits-v1`); setting one is a `command`.
+            | "bot.limits.read"
             | "group.genesis"
             | "channel.roster"
             | "channel.unread"
