@@ -4,6 +4,7 @@ pub mod answer;
 pub mod approvals;
 pub mod body;
 pub mod bot_keys;
+pub mod bot_limits;
 pub mod directory;
 pub mod files;
 pub mod genesis;
@@ -146,6 +147,11 @@ pub const FEATURE_BOT_ASKS: &str = "bot-asks-v1";
 /// message that already committed is answered whatever the revision is now.
 /// Without the echo a client sends no such field.
 pub const FEATURE_GUARDED_SEND: &str = "guarded-send-v1";
+/// Echoed in `challenge` field 2 by servers that keep bot limits
+/// ([`bot_limits`]): which bots a bot's reply may start, set by the bot's
+/// owner. Never declared by clients. Only with the echo may a client send
+/// `bot.limits.set` or `bot.limits.read`.
+pub const FEATURE_BOT_LIMITS: &str = "bot-limits-v1";
 /// Echoed by every server that reads `role.list` in pages
 /// ([`roles::RolePage`]); clients do not declare it. A client asks for pages
 /// only where it was echoed, and asks the whole list in one reply elsewhere.
@@ -1021,6 +1027,13 @@ pub enum Action {
         bot: Id,
         version: u64,
     },
+    /// `bot.limits.set` ([`bot_limits`]): the caller's own bots' limits at
+    /// their limits version `expected`. Personal; the reply carries
+    /// `(version)` instead of a revision.
+    SetBotLimits {
+        expected: u64,
+        limits: Vec<crate::rights::BotLimit>,
+    },
 }
 impl Action {
     fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
@@ -1170,6 +1183,10 @@ impl Action {
             Self::PersonalRightsVersion { bot, version } => (
                 "personal.rights.version",
                 pack(vec![(1, bytes(bot)), (2, Uint(*version))]),
+            ),
+            Self::SetBotLimits { expected, limits } => (
+                "bot.limits.set",
+                pack(vec![(1, Uint(*expected)), (2, bot_limits::value(limits))]),
             ),
             Self::SetAnswerRight { bot, right } => (
                 "bot.right",
@@ -1323,6 +1340,10 @@ impl Action {
                 members: read_ids(&mut p, 3, crate::rights::MAX_NAMED)?,
             },
             "role.remove" => Self::RemoveRole(p.fixed(1)?),
+            "bot.limits.set" => Self::SetBotLimits {
+                expected: count(&mut p, 1)?,
+                limits: bot_limits::read(&mut p, 2, crate::rights::MAX_LIMITS)?,
+            },
             "personal.rights.version" => Self::PersonalRightsVersion {
                 bot: p.fixed(1)?,
                 version: count(&mut p, 2)?,

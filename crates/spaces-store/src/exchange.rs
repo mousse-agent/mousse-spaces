@@ -1432,6 +1432,12 @@ impl Session<'_> {
                 let receipt = self.mute(m.op, *channel, *muted, execute_at)?;
                 return Ok((receipt, m.action));
             }
+            // Personal and outside the Group revision too: the receipt
+            // carries the owner's limits version.
+            Action::SetBotLimits { expected, limits } => {
+                let receipt = self.set_bot_limits(m.op, *expected, limits.clone(), execute_at)?;
+                return Ok((receipt, m.action));
+            }
         };
         let expected = m.revision.ok_or(Denied)?;
         let receipt = match execute_at {
