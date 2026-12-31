@@ -28,6 +28,12 @@ struct SendText {
     /// With files the text may be blank: the fallback line is signed then.
     #[serde(default)]
     files: Vec<String>,
+    /// The Group revision, in decimal, its readers were checked at
+    /// (`groups.send.guarded`): it commits only at that revision, else
+    /// `stale_revision` with the draft kept, so the same `clientMessageId`
+    /// goes again once its readers are checked anew. Not part of the draft.
+    #[serde(default)]
+    expected_revision: Option<String>,
 }
 
 /// Any number of distinct bots. Past the annotation's 32 the draft needs a
@@ -246,6 +252,11 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         .as_ref()
         .map_or_else(|| req.text.clone(), |f| f.text(&req.text));
     let mentions = parse_mentions(&req.mentions)?;
+    let expected = req
+        .expected_revision
+        .as_deref()
+        .map(super::bots::revision)
+        .transpose()?;
     let recoverable = match req.created_at {
         None => None,
         Some(created) if !profile.floorless && (1..=SAFE_INTEGER).contains(&created) => {
@@ -258,6 +269,10 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let mut client = connect(&profile.groups, &req.group_id).await?;
     if files.is_some() && !client.supports_files() {
         return Err(Failure("update_required"));
+    }
+    // Never sent where it would not be enforced, and nothing is kept.
+    if expected.is_some() && !client.guarded() {
+        return Err(Failure("unsupported"));
     }
     // A server without long bodies gets nothing past one message: `limit`,
     // refused here before anything is sent, as for any text too long.
@@ -323,12 +338,16 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     // Even acknowledged records go back through the current server grant.
     // The file record is signed again on each try; the server compares its
     // content, so a retry with new uploads answers the first receipt.
+    // A stale revision commits nothing and keeps the draft: the same
+    // message, never another, goes again at the next one.
     let in_flight = match (&draft, &files) {
-        (Outgoing::Long(long), _) => client.transmit_long(long).await?,
-        (Outgoing::Plain(draft), None) => client.transmit(draft).await?,
+        (Outgoing::Long(long), _) => client.transmit_long_guarded(long, expected).await?,
+        (Outgoing::Plain(draft), None) => client.transmit_guarded(draft, expected).await?,
         (Outgoing::Plain(draft), Some(f)) => {
             let record = client.sign_files(draft, f.files.clone(), f.fallback)?;
-            client.transmit_files(draft, &record, &f.uploads).await?
+            client
+                .transmit_files_guarded(draft, &record, &f.uploads, expected)
+                .await?
         }
     };
     let ack = match in_flight.acknowledge().await {

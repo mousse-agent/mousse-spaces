@@ -366,7 +366,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 132] = [
+pub const CAPABILITIES: [&str; 133] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -427,6 +427,9 @@ pub const CAPABILITIES: [&str; 132] = [
     "groups.send",
     "groups.send.mentions",
     "groups.send.recoverable",
+    // `groups.send` takes `expectedRevision`; a Group whose server did not
+    // echo `guarded-send-v1` answers it `unsupported`.
+    "groups.send.guarded",
     // Files (`files-v1`); `groups.features` lists them per Group.
     "groups.files.begin",
     "groups.files.part",

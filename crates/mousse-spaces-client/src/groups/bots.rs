@@ -679,7 +679,7 @@ struct Reply {
 
 /// A decimal revision as the desktop writes it: digits only, no sign, and
 /// no leading zero, within the wire's bound.
-fn revision(raw: &str) -> Result<u64> {
+pub(super) fn revision(raw: &str) -> Result<u64> {
     let digits = !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit());
     if !digits || (raw.len() > 1 && raw.starts_with('0')) {
         return Err(INVALID);
