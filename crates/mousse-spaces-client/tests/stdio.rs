@@ -10076,8 +10076,8 @@ fn reply_past_events(p: &mut Pipe, op: &str, input: &Value) -> Value {
 /// A host that sent a plain `hello` finds `groups.abilities` and
 /// `groups.uncapped` among the capabilities, and declares with the op, all
 /// in one session: the known names it takes (unknown ones dropped) are
-/// announced after the next watch and told as `uncapped`, and a watch after
-/// that says so in its reply; malformed input is refused and changes nothing;
+/// announced after the next watch, and told on every watch as `uncapped`, with
+/// which the reply does not wait; malformed input is refused and changes nothing;
 /// an empty list withdraws them after the next watch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_declares_abilities_with_the_op_and_the_next_watch_announces() {
@@ -10114,11 +10114,12 @@ async fn a_host_declares_abilities_with_the_op_and_the_next_watch_announces() {
     let both = json!({"approvals": true, "botText": true});
     let none = json!({"approvals": false, "botText": false});
 
-    let told = |p: &mut Pipe, watched: &Value| {
-        let event = events_until(p, |e| e["reason"] == "uncapped").pop();
-        let event = event.unwrap();
-        assert_eq!(event["watchId"], watched["result"]["watchId"], "{event}");
-        event["uncapped"].clone()
+    let told = |p: &mut Pipe| {
+        let watched = reply_past_events(p, "groups.watch", &watch)["result"].clone();
+        assert!(watched["watchId"].is_string(), "{watched}");
+        assert!(watched.get("uncapped").is_none(), "{watched}");
+        let ours = |e: &Value| e["reason"] == "uncapped" && e["watchId"] == watched["watchId"];
+        events_until(p, ours).pop().unwrap()["uncapped"].clone()
     };
 
     // Both declared, one unknown name dropped: announced after the next watch.
@@ -10132,24 +10133,19 @@ async fn a_host_declares_abilities_with_the_op_and_the_next_watch_announces() {
         json!({"abilities": ["approvals-uncapped", "bot-text-uncapped"]}),
         "{declared}"
     );
-    let watched = reply_past_events(&mut p, "groups.watch", &watch);
-    assert_eq!(watched["result"]["uncapped"], none, "{watched}");
-    assert_eq!(told(&mut p, &watched), both);
+    assert_eq!(told(&mut p), both);
 
     // Malformed input is refused, and what was declared stays as it was.
     for bad in &malformed {
         let refused = reply_past_events(&mut p, "groups.abilities", bad);
         assert_eq!(refused["error"], "invalid_request", "{bad} {refused}");
     }
-    let watched = reply_past_events(&mut p, "groups.watch", &watch);
-    assert_eq!(watched["result"]["uncapped"], both, "{watched}");
+    assert_eq!(told(&mut p), both);
 
     // An empty list, in the same session, withdraws both at the next watch.
     let emptied = reply_past_events(&mut p, "groups.abilities", &json!({"abilities": []}));
     assert_eq!(emptied["result"], json!({"abilities": []}), "{emptied}");
-    let watched = reply_past_events(&mut p, "groups.watch", &watch);
-    assert_eq!(watched["result"]["uncapped"], both, "{watched}");
-    assert_eq!(told(&mut p, &watched), none);
+    assert_eq!(told(&mut p), none);
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -10187,10 +10183,11 @@ async fn a_watch_answers_first_and_then_does_what_it_owes() {
     let before = (relay.connections(), relay.answers());
     let watched = p.call("groups.watch", &watch)["result"].clone();
     let asked = (relay.connections() - before.0, relay.answers() - before.1);
-    assert_eq!(watched["uncapped"], none, "{watched}");
+    assert!(watched.get("uncapped").is_none(), "{watched}");
     assert_eq!(asked, (1, 6), "before the watch answered");
 
-    // The server goes away while the abilities are read, and a message comes.
+    // The server goes away while the abilities are read: the old caps hold.
+    // The watch goes on, and a message comes.
     relay.cut(2);
     relay.count_from_now();
     relay.wait_for_cut().await;
@@ -10200,15 +10197,13 @@ async fn a_watch_answers_first_and_then_does_what_it_owes() {
     let sent = jo.transmit(&draft).await.unwrap();
     sent.acknowledge().await.unwrap();
     let events = events_until(&mut p, |e| e["reason"] == "messages");
-    assert!(
-        events.iter().all(|e| e["reason"] != "uncapped"),
-        "{events:?}"
-    );
+    let told: Vec<_> = events.iter().filter(|e| !e["uncapped"].is_null()).collect();
+    assert_eq!(told.len(), 1, "{events:?}");
+    assert_eq!(told[0]["uncapped"], none);
     assert_eq!(events.last().unwrap()["watchId"], watched["watchId"]);
 
     // The next watch, with requests that never stop.
     let watched = reply_past_events(&mut p, "groups.watch", &watch)["result"].clone();
-    assert_eq!(watched["uncapped"], none, "{watched}");
     let mut told = None;
     for _ in 0..60 {
         let (_, events) = call_watching(&mut p, "groups.info", &group);
@@ -10224,8 +10219,7 @@ async fn a_watch_answers_first_and_then_does_what_it_owes() {
 
     // A request that comes while the abilities are read is answered before
     // the cards are looked for.
-    let watched = reply_past_events(&mut p, "groups.watch", &watch)["result"].clone();
-    assert_eq!(watched["uncapped"], both, "{watched}");
+    reply_past_events(&mut p, "groups.watch", &watch);
     relay.hold(1, std::time::Duration::from_millis(300));
     relay.count_from_now();
     relay.wait_for_hold().await;
@@ -10233,6 +10227,18 @@ async fn a_watch_answers_first_and_then_does_what_it_owes() {
     let answered = relay.answers();
     relay.quiet().await;
     assert!(relay.answers() > answered, "the cards went first");
+    close(p);
+
+    // Started again, nothing is read yet. The reply does not say the old caps
+    // hold: a pending draft is asked for at once, and one found too long for
+    // them is over.
+    let mut p = Pipe::start(dir);
+    assert!(p.call("hello", &hello)["result"].is_object());
+    let watched = p.call("groups.watch", &watch)["result"].clone();
+    assert!(watched["watchId"].is_string(), "{watched}");
+    assert!(watched.get("uncapped").is_none(), "{watched}");
+    let told = events_until(&mut p, |e| e["reason"] == "uncapped").pop();
+    assert_eq!(told.unwrap()["uncapped"], both);
 
     close(p);
     stop.send(()).unwrap();

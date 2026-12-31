@@ -177,8 +177,9 @@ pub(crate) async fn uncapped(io: &mut OwnerIo<'_, '_>, ability: &str) -> bool {
 
 /// Append this device's record announcing `wanted`, when what it says or
 /// who can read it changed. Gives what was read when nothing had to be
-/// written, and `None` once a record was. The intent names the head it follows, so a retry replays and a later record of the
-/// same words is a new entry.
+/// written, and `None` once a record was. The intent names the head it
+/// follows, so a retry replays and a later record of the same words is a new
+/// entry.
 pub(crate) async fn publish(
     io: &mut OwnerIo<'_, '_>,
     wanted: &BTreeSet<String>,
