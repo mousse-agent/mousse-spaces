@@ -2595,6 +2595,107 @@ async fn a_bots_desktop_answers_the_words_that_stand() {
     task.await.unwrap().unwrap();
 }
 
+/// Three answers of a bot that the app from before the update kept: one the
+/// server acknowledged, one whose acknowledgement was lost, and one that never
+/// went out. The update says a retry differently; none is sent twice or stuck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bots_answers_from_before_the_update_are_settled() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
+    let general = hex::encode(ids[0]);
+    let ops = ["acked", "lost", "unsent"];
+    let asked = ops.map(|op| mention(&mut p, &handle, &general, &bot, op));
+    let answer = |n: usize| {
+        json!({"groupId":handle,"botId":bot,"opId":ops[n],"channelId":general,
+            "text":"On it","replyTo":asked[n],"version":"0"})
+    };
+    let acked = p.call("groups.bots.reply", &answer(0))["result"].clone();
+    assert!(acked["sequence"].is_string());
+    close(p);
+
+    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let question = |n: usize| -> [u8; 16] {
+        let id = hex::decode(asked[n].as_str().unwrap()).unwrap();
+        id.try_into().unwrap()
+    };
+    // As that app kept what it was asked: the text and the question alone.
+    let digest = |n: usize| -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::new().chain_update(b"mousse reply to v1");
+        hash.chain_update(question(n))
+            .chain_update("On it")
+            .finalize()
+            .into()
+    };
+    let db = database(dir);
+    let secret: [u8; 32] = db
+        .query_row("SELECT secret FROM bot_keys", [], |r| r.get(0))
+        .unwrap();
+    let key = mousse_net_core::identity::SoftwareKey::from_secret_bytes(&secret).unwrap();
+    let mut runner = e.open_bot(&key, group).await.unwrap();
+    db.execute("UPDATE bot_replies SET digest=?", [digest(0)])
+        .unwrap();
+    let mut lost = [0; 16];
+    for (n, op) in ops.iter().enumerate().skip(1) {
+        let draft = runner.prepare_reply(ids[0], "On it", vec![], None).unwrap();
+        db.execute(
+            "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
+             VALUES(?,?,?,?,?,?,?)",
+            rusqlite::params![
+                handle.as_str().unwrap(),
+                bot_id,
+                op,
+                ids[0],
+                digest(n),
+                draft.id(),
+                draft.outline().encode()
+            ],
+        )
+        .unwrap();
+        if *op == "lost" {
+            lost = draft.id();
+            let to = answering(question(n));
+            let sent = runner.transmit(&draft, &to).await.unwrap();
+            sent.acknowledge().await.unwrap();
+        }
+    }
+    db.execute_batch("DROP TABLE removals").unwrap();
+    drop((db, runner));
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(p.call("groups.bots.reply", &answer(0))["result"], acked);
+    let found = p.call("groups.bots.reply", &answer(1));
+    assert_eq!(found["result"]["messageId"], hex::encode(lost), "{found}");
+    let status = json!({"groupId":handle,"botId":bot,"opId":"unsent"});
+    let state = p.call("groups.bots.reply.status", &status)["result"]["state"].clone();
+    assert_eq!(state, "not_committed");
+    // It is checked like any other: these were never the words.
+    let mut other = answer(2);
+    other["version"] = json!("99".repeat(16));
+    let refused = p.call("groups.bots.reply", &other);
+    assert_eq!(refused["error"], "question_changed");
+    let sent = p.call("groups.bots.reply", &answer(2));
+    assert_eq!(sent["result"]["sequence"], "6", "{sent}");
+    assert_eq!(
+        p.call("groups.bots.reply", &answer(2))["result"],
+        sent["result"]
+    );
+    let mut other = answer(2);
+    other["text"] = json!("Something else");
+    assert_eq!(p.call("groups.bots.reply", &other)["error"], "id_conflict");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// A Group with a registered bot whose mention start is recorded.
 async fn bot_group(
     dir: &Path,
