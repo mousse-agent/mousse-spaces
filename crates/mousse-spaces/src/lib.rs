@@ -757,10 +757,6 @@ async fn session(
                 expired(&mut socket).await;
                 return;
             }
-            EffectiveDeadline::Denied => {
-                denied(&mut socket).await;
-                return;
-            }
         };
         // A denied endpoint closes its session at once, idle or not.
         let revoked = async {
@@ -785,10 +781,6 @@ async fn session(
             }
             () = narrowed => {
                 match state.effective_deadline(assignments.as_ref()) {
-                    EffectiveDeadline::Denied => {
-                        denied(&mut socket).await;
-                        return;
-                    }
                     EffectiveDeadline::Expired => {
                         expired(&mut socket).await;
                         return;
@@ -815,10 +807,6 @@ async fn session(
             Err(_) if expiry.is_some_and(|e| e <= tokio::time::Instant::now()) => {
                 match state.effective_deadline(assignments.as_ref()) {
                     EffectiveDeadline::Until(_) => continue,
-                    EffectiveDeadline::Denied => {
-                        denied(&mut socket).await;
-                        return;
-                    }
                     EffectiveDeadline::Expired | EffectiveDeadline::None => {
                         expired(&mut socket).await;
                         return;
@@ -894,10 +882,6 @@ async fn session(
             let expiry = match next.effective_deadline(assignments.as_ref()) {
                 EffectiveDeadline::None => None,
                 EffectiveDeadline::Until(t) => Some(tokio::time::Instant::from_std(t)),
-                EffectiveDeadline::Denied => {
-                    denied(&mut socket).await;
-                    return;
-                }
                 EffectiveDeadline::Expired => {
                     expired(&mut socket).await;
                     return;
@@ -1061,10 +1045,6 @@ async fn session(
         let expiry = match state.effective_deadline(assignments.as_ref()) {
             EffectiveDeadline::None => None,
             EffectiveDeadline::Until(t) => Some(tokio::time::Instant::from_std(t)),
-            EffectiveDeadline::Denied => {
-                denied(&mut socket).await;
-                return;
-            }
             EffectiveDeadline::Expired => {
                 expired(&mut socket).await;
                 return;
@@ -1185,8 +1165,7 @@ async fn live_with_keepalive<S>(
     {
         EffectiveDeadline::None => Ok(None),
         EffectiveDeadline::Until(t) => Ok(Some(tokio::time::Instant::from_std(t))),
-        EffectiveDeadline::Expired => Err(true),
-        EffectiveDeadline::Denied => Err(false),
+        EffectiveDeadline::Expired => Err(()),
     };
     let mut expiry;
     let mut poll = true;
@@ -1194,12 +1173,8 @@ async fn live_with_keepalive<S>(
     loop {
         expiry = match refresh_expiry(&state, &assignments) {
             Ok(e) => e,
-            Err(true) => {
+            Err(()) => {
                 expired(&mut socket).await;
-                return;
-            }
-            Err(false) => {
-                denied(&mut socket).await;
                 return;
             }
         };
@@ -1233,21 +1208,16 @@ async fn live_with_keepalive<S>(
             }
             let (frames, more) = match result {
                 Ok(events) => events,
+                Err(_) if revoked_now(&denials, &state) => {
+                    denied(&mut socket).await;
+                    return;
+                }
                 Err(error) => {
-                    // A client that cannot read a retention gap must update;
-                    // a cursor ahead of the server must start over.
-                    let reason = if error.is::<dispatch::UpdateRequired>() {
-                        "update_required"
-                    } else if error.is::<dispatch::ResetRequired>() {
-                        "reset_required"
-                    } else {
-                        "access_denied"
+                    let end = match dispatch::refusal(error.as_ref()) {
+                        Some(reason) => close(CloseCode::Policy, reason),
+                        None => close(CloseCode::Again, "unavailable"),
                     };
-                    let _ = timeout(
-                        DEADLINE,
-                        socket.close(Some(close(CloseCode::Policy, reason))),
-                    )
-                    .await;
+                    let _ = timeout(DEADLINE, socket.close(Some(end))).await;
                     return;
                 }
             };
@@ -1269,11 +1239,7 @@ async fn live_with_keepalive<S>(
                                 fenced = true;
                                 break;
                             }
-                            Err(false) => {
-                                denied(&mut socket).await;
-                                return;
-                            }
-                            Err(true) => {
+                            Err(()) => {
                                 expired(&mut socket).await;
                                 return;
                             }
@@ -1295,12 +1261,8 @@ async fn live_with_keepalive<S>(
                 }
                 expiry = match refresh_expiry(&state, &assignments) {
                     Ok(e) => e,
-                    Err(true) => {
+                    Err(()) => {
                         expired(&mut socket).await;
-                        return;
-                    }
-                    Err(false) => {
-                        denied(&mut socket).await;
                         return;
                     }
                 };
@@ -1367,24 +1329,16 @@ async fn live_with_keepalive<S>(
                 poll = true;
             }
             _ = tokio::time::sleep_until(deadline) => {
-                if let Err(is_expired) = refresh_expiry(&state, &assignments) {
-                    if is_expired {
-                        expired(&mut socket).await;
-                    } else {
-                        denied(&mut socket).await;
-                    }
+                if refresh_expiry(&state, &assignments).is_err() {
+                    expired(&mut socket).await;
                     return;
                 }
             }
             _ = tokio::time::sleep_until(ping) => {
                 expiry = match refresh_expiry(&state, &assignments) {
                     Ok(e) => e,
-                    Err(true) => {
+                    Err(()) => {
                         expired(&mut socket).await;
-                        return;
-                    }
-                    Err(false) => {
-                        denied(&mut socket).await;
                         return;
                     }
                 };
@@ -1453,7 +1407,7 @@ async fn live_with_keepalive<S>(
                             return;
                         }
                         let _ = timeout(DEADLINE, socket.send(Message::Binary(reply.into()))).await;
-                        let _ = timeout(DEADLINE, socket.close(Some(close(CloseCode::Policy, "access_denied")))).await;
+                        expired(&mut socket).await;
                         return;
                     }
                     let _held = hold(&denials).await;
@@ -1463,12 +1417,8 @@ async fn live_with_keepalive<S>(
                     }
                     expiry = match refresh_expiry(&state, &assignments) {
                         Ok(e) => e,
-                        Err(true) => {
+                        Err(()) => {
                             expired(&mut socket).await;
-                            return;
-                        }
-                        Err(false) => {
-                            denied(&mut socket).await;
                             return;
                         }
                     };
@@ -1591,8 +1541,9 @@ async fn pause_reply(limits: &LiveLimits, kind: &str) {
     }
 }
 
-/// Close a managed session whose pass or assignment lease has ended. A
-/// queued reply is dropped, not flushed.
+/// Close a managed session whose pass or assignment has ended: the app signs
+/// in again and hears whether it still may. A queued reply is dropped, not
+/// flushed.
 async fn expired<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1600,7 +1551,7 @@ where
     let _ = timeout(
         DEADLINE,
         socket.close(Some(CloseFrame {
-            code: CloseCode::Policy,
+            code: CloseCode::Again,
             reason: "pass expired".into(),
         })),
     )
@@ -1801,65 +1752,93 @@ mod tests {
         assert!(accepted.unwrap().0.nodelay().unwrap());
     }
 
-    #[tokio::test]
-    async fn idle_live_socket_sends_ping() {
-        use tokio_tungstenite::{accept_async, client_async};
+    /// A server with one Group, in a folder of its own.
+    struct Room {
+        dir: tempfile::TempDir,
+        engine: Arc<Engine>,
+        owner: SoftwareKey,
+        group: spaces_core::Id,
+        general: spaces_core::Id,
+        wakes: GroupWakes,
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let owner = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
-        let signing = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
-        let mut store = Service::open(dir.path()).unwrap();
-        let created = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
-        drop(store);
+    impl Room {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let owner = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+            let mut store = Service::open(dir.path()).unwrap();
+            let created = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+            let engine = Engine {
+                backend: Backend::standalone(store, None),
+                signing: SoftwareKey::from_secret_bytes(&[1; 32]).unwrap(),
+                closed: tokio::sync::broadcast::channel(4).0,
+                hooks: Default::default(),
+                turns: Default::default(),
+                work: Default::default(),
+                unbounded: false,
+                parts: true,
+            };
+            Self {
+                dir,
+                engine: Arc::new(engine),
+                owner,
+                group: created.group,
+                general: created.general,
+                wakes: GroupWakes::default(),
+            }
+        }
 
-        let engine = Engine {
-            backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
-            signing,
-            closed: tokio::sync::broadcast::channel(4).0,
-            hooks: Default::default(),
-            turns: Default::default(),
-            work: Default::default(),
-            unbounded: false,
-            parts: true,
-        };
-        let mut state = State::New;
-        session_declaring(&engine, &owner, created.group, &[], &mut state, true);
-        let sub_req = Frame {
-            id: [3; 16],
-            group: Some(created.group),
-            kind: wire::messages::WATCH.into(),
-            body: wire::messages::watch(&[(created.general, None).into()], None, false),
-        };
-        let (reply, sub) = engine.subscribe(&mut state, sub_req);
-        assert_eq!(reply.kind, "ok");
-        let sub = sub.unwrap();
+        fn command(&self, op: u8, revision: u64, command: spaces_core::Command) -> spaces_core::Id {
+            let Backend::Standalone { store, .. } = &self.engine.backend else {
+                unreachable!()
+            };
+            let owner = store.session(self.group, &self.owner).unwrap();
+            owner.apply([op; 16], revision, command).unwrap().id
+        }
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let wake = GroupWakes::default().subscribe(created.group);
-        let engine = Arc::new(engine);
-        let server_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let ws = accept_async(stream).await.unwrap();
-            live_with_keepalive(
-                ws,
-                state,
-                sub,
-                engine,
-                wake,
-                None,
-                LiveLimits::default(),
-                Revocation {
+        /// The app's end of an open watch of `who`.
+        async fn watch(
+            &self,
+            who: &SoftwareKey,
+            keepalive: Duration,
+        ) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+            let mut state = State::New;
+            session_declaring(&self.engine, who, self.group, &[], &mut state, true);
+            let request = Frame {
+                id: [3; 16],
+                group: Some(self.group),
+                kind: wire::messages::WATCH.into(),
+                body: wire::messages::watch(&[(self.general, None).into()], None, false),
+            };
+            let (reply, sub) = self.engine.subscribe(&mut state, request);
+            assert_eq!(reply.kind, "ok");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (engine, wake) = (self.engine.clone(), self.wakes.subscribe(self.group));
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let revocation = Revocation {
                     fence: Arc::new(Fence::default()),
                     denials: None,
-                },
-                Duration::from_millis(50),
-            )
-            .await;
-        });
+                };
+                let limits = LiveLimits::default();
+                let sub = sub.unwrap();
+                live_with_keepalive(
+                    ws, state, sub, engine, wake, None, limits, revocation, keepalive,
+                )
+                .await;
+            });
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let url = format!("ws://{addr}/");
+            tokio_tungstenite::client_async(url, tcp).await.unwrap().0
+        }
+    }
 
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let (mut client, _) = client_async(format!("ws://{addr}/"), tcp).await.unwrap();
+    #[tokio::test]
+    async fn idle_live_socket_sends_ping() {
+        let room = Room::new();
+        let mut client = room.watch(&room.owner, Duration::from_millis(50)).await;
         let msg = timeout(Duration::from_millis(500), client.next())
             .await
             .expect("server must send a WebSocket ping while idle")
@@ -1869,8 +1848,53 @@ mod tests {
             matches!(msg, Message::Ping(_)),
             "expected Ping frame, got {msg:?}"
         );
-        drop(client);
-        server_task.await.unwrap();
+    }
+
+    /// An app throws away what it keeps of a Group when a watch ends as a
+    /// refusal. So only the end of access is one, and a fault never is: the
+    /// app connects again and goes on once the server can.
+    #[tokio::test]
+    async fn an_open_watch_ends_as_a_refusal_only_when_access_ends() {
+        use spaces_core::Command;
+        async fn end(
+            room: &Room,
+            mut watch: tokio_tungstenite::WebSocketStream<TcpStream>,
+        ) -> (CloseCode, String) {
+            room.wakes.notify(room.group);
+            let end = async {
+                loop {
+                    if let Message::Close(end) = watch.next().await.unwrap().unwrap() {
+                        break end.unwrap();
+                    }
+                }
+            };
+            let end = timeout(Duration::from_secs(5), end).await.unwrap();
+            (end.code, end.reason.to_string())
+        }
+        let room = Room::new();
+        let jo = SoftwareKey::from_secret_bytes(&[4; 32]).unwrap();
+        let admit = |name: &str, key: &SoftwareKey| Command::Admit {
+            display: name.into(),
+            key: key.public_key(),
+            admin: false,
+        };
+        let member = room.command(5, 1, admit("Jo", &jo));
+
+        let watch = room.watch(&jo, KEEPALIVE).await;
+        let spaces = room.dir.path().join("spaces");
+        let (folder, away) = (
+            spaces.join(hex::encode(room.group)),
+            room.dir.path().join("away"),
+        );
+        std::fs::rename(&folder, &away).unwrap();
+        let fault = end(&room, watch).await;
+        assert_eq!(fault, (CloseCode::Again, "unavailable".into()));
+
+        std::fs::rename(&away, &folder).unwrap();
+        let watch = room.watch(&jo, KEEPALIVE).await;
+        room.command(6, 2, Command::RemoveMember(member));
+        let refused = (CloseCode::Policy, "access_denied".into());
+        assert_eq!(end(&room, watch).await, refused);
     }
 
     /// A session authenticated on `engine` as `owner`, declaring

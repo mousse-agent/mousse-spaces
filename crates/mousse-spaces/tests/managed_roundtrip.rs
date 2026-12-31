@@ -747,7 +747,7 @@ async fn subscription_delivers_and_closes_at_the_deadline() {
     // Idle and subscribed: the pass deadline closes the socket.
     let started = std::time::Instant::now();
     let end = tokio::time::timeout(wait, sub.next_live()).await.unwrap();
-    assert!(matches!(end, Err(Error::Denied)), "{:?}", end.err());
+    assert!(matches!(end, Err(Error::Transport)), "{:?}", end.err());
     assert!(started.elapsed() < Duration::from_secs(4));
     drop(writer);
     r.shutdown().await;
@@ -1900,7 +1900,7 @@ async fn subscribed_session_still_closes_when_pass_expires_during_lease_renewal(
         .await
         .expect("subscription stayed open past pass expiry")
         .err();
-    assert_eq!(err, Some(Error::Denied));
+    assert_eq!(err, Some(Error::Transport));
     renewer.abort();
     r.shutdown().await;
 }
@@ -1927,7 +1927,7 @@ async fn subscribed_session_ends_at_once_on_assignment_removal_or_changed_terms(
             .await
             .expect("removed assignment did not close subscriber")
             .err(),
-        Some(Error::Denied)
+        Some(Error::Transport)
     );
     // 2. Changed terms (history_days) closes idle subscription immediately.
     r.assignments.set(SPACE, assignment(60_000));
@@ -1944,7 +1944,7 @@ async fn subscribed_session_ends_at_once_on_assignment_removal_or_changed_terms(
             .await
             .expect("changed terms did not close subscriber")
             .err(),
-        Some(Error::Denied)
+        Some(Error::Transport)
     );
     r.shutdown().await;
 }
@@ -2384,6 +2384,7 @@ async fn a_deletion_closes_sessions_from_before_it_and_spares_those_after() {
     };
     let mut before = open().await.unwrap();
     let general = before.group_directory().await.unwrap().channels[0].id;
+    let mut watching = watch(open().await.unwrap(), general).await;
     let mut writer = open().await.unwrap();
     let deleted_at = writer.revision().await.unwrap() + 1;
     let delete = writer
@@ -2416,6 +2417,8 @@ async fn a_deletion_closes_sessions_from_before_it_and_spares_those_after() {
         closed.is_ok(),
         "a session from before the delete stayed open"
     );
+    let end = timeout(Duration::from_secs(5), watching.next_live()).await;
+    assert_eq!(end.unwrap().err(), Some(Error::Denied), "a refusal");
     // Well after the announcement, the session from after is still open.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(after.command_status(&delete).await, Ok(None));

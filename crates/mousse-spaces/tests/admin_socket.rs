@@ -465,7 +465,7 @@ async fn reload_applies_both_files_before_it_answers() {
     let ended = tokio::time::timeout(wait, events.next_live())
         .await
         .unwrap();
-    assert!(matches!(ended, Err(spaces_client::Error::Denied)));
+    assert!(matches!(ended, Err(spaces_client::Error::Transport)));
     listener.abort();
     r.server.abort();
     r.listener.abort();
