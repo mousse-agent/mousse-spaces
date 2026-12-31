@@ -57,8 +57,9 @@ pub struct Role {
     pub joined: Vec<u64>,
 }
 
-/// The most bots one `bot.limits.set` names, and the most bots one limit
-/// lists.
+/// The most bots one `bot.limits.set` names. A limit's own list has no
+/// cap of its own: its IDs must be bots of the Group, so it never lists
+/// more than the Group has, and the command's frame bounds it.
 pub const MAX_LIMITS: usize = 64;
 
 /// Which bots `bot` may start by mentioning them in its replies. Kept by
@@ -74,7 +75,7 @@ pub struct BotLimit {
 /// Sort `limits` by bot and each `may_ask`, fold repeats in `may_ask` and
 /// drop the bot itself from its own. A bot named twice is refused
 /// (`Denied`, as [`normalize_ids`] does), and more than [`MAX_LIMITS`]
-/// limits or listed bots is `Limit`.
+/// limits is `Limit`.
 pub fn normalize_limits(limits: &mut [BotLimit]) -> Result<(), Error> {
     if limits.len() > MAX_LIMITS {
         return Err(Error::Limit);
@@ -88,9 +89,6 @@ pub fn normalize_limits(limits: &mut [BotLimit]) -> Result<(), Error> {
         limit.may_ask.retain(|id| *id != bot);
         limit.may_ask.sort_unstable();
         limit.may_ask.dedup();
-        if limit.may_ask.len() > MAX_LIMITS {
-            return Err(Error::Limit);
-        }
     }
     Ok(())
 }
@@ -119,15 +117,11 @@ mod tests {
             normalize_limits(&mut [limit(1, &[]), limit(1, &[2])]),
             Err(Error::Denied)
         );
-        let many: Vec<u8> = (0..=64).collect();
-        assert_eq!(
-            normalize_limits(&mut [limit(200, &many)]),
-            Err(Error::Limit)
-        );
-        // 65 named, one of them the bot itself: 64 remain.
+        // A limit's own list has no cap: 200 listed, one the bot itself.
+        let many: Vec<u8> = (0..200).collect();
         let mut fits = [limit(0, &many)];
         normalize_limits(&mut fits).unwrap();
-        assert_eq!(fits[0].may_ask.len(), 64);
+        assert_eq!(fits[0].may_ask.len(), 199);
         let mut over: Vec<BotLimit> = (0..=64).map(|n| limit(n, &[])).collect();
         assert_eq!(normalize_limits(&mut over), Err(Error::Limit));
     }
