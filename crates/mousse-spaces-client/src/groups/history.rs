@@ -95,6 +95,8 @@ pub(crate) mod tests {
         pub pages: usize,
         /// Text of chosen messages; the rest say `message <seq>`.
         pub texts: std::collections::HashMap<u64, String>,
+        /// Its words were changed since it was sent.
+        pub edited: Option<u64>,
     }
 
     impl Channel {
@@ -106,6 +108,7 @@ pub(crate) mod tests {
                 stale: false,
                 pages: 0,
                 texts: std::collections::HashMap::new(),
+                edited: None,
             }
         }
     }
@@ -143,7 +146,7 @@ pub(crate) mod tests {
                 also: false,
                 said: Ok(Said {
                     text: text(seq),
-                    edited: None,
+                    edited: (self.edited == Some(seq)).then_some(([9; 16], seq)),
                     bots: vec![],
                     people: vec![],
                     everyone: None,

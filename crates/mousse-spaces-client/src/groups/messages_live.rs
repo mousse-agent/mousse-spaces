@@ -189,7 +189,9 @@ async fn a_message_is_the_same_on_a_page_by_its_id_and_live() {
 
     let page = mina.ask(Operation::Open, json!({})).await.unwrap();
     assert_eq!(page["messages"][0], expected);
-    assert_eq!(page["messages"][1], answer_of(&page, r));
+    assert_eq!(page["messages"][1]["messageId"], *r);
+    // What the reply answers is on the page, so it isn't beside it too.
+    assert!(page.get("parents").is_none());
     let under = mina
         .ask(Operation::Open, json!({"parentId": q}))
         .await
@@ -412,7 +414,9 @@ async fn a_reply_stays_unread_when_the_channel_is_read_past_it() {
     let mut mina = room.person(&running.0, MINA).await;
     let mut jo = room.person(&running.0, JO).await;
     let q = mina.says("Friday?", json!({})).await["messageId"].clone();
-    mina.ask(Operation::Open, json!({})).await.unwrap();
+    // The first look of a new device leaves her place where it is.
+    let first = mina.ask(Operation::Open, json!({})).await.unwrap();
+    assert!(first.get("maxRead").is_none());
     jo.says("Yes", json!({"parentId": q})).await;
     jo.says("Lunch?", json!({})).await;
     assert_eq!(mina.unread().await, (json!(1), json!(1)));
@@ -562,11 +566,12 @@ fn copy_into(from: &Path, to: &Path) {
     }
 }
 
-/// More people than one frame holds react to one message. A notice says that
-/// they are missing; by its ID and in the answer to a reaction it is whole.
+/// More people react to one message than a notice has room for, though the
+/// server could still send them. It says that they are missing; by its ID and
+/// in the answer to a reaction the message is whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn more_reactions_than_a_frame_holds_are_missing_only_live() {
-    const PEOPLE: u32 = 20_000;
+async fn more_reactions_than_a_notice_holds_are_missing_only_live() {
+    const PEOPLE: u32 = 10_000;
     let room = Room::new();
     let mina_key: SoftwareKey = key(MINA);
     let message = [10u8; 16];

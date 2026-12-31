@@ -346,7 +346,9 @@ mod tests {
     fn a_long_channel_is_read_once_and_then_only_what_is_new() {
         let mut db = Connection::open_in_memory().unwrap();
         let mut c = Channel::new(1_200);
-        offers(&mut c, &[3, 600, 1_190]);
+        offers(&mut c, &[3, 600, 900, 1_190]);
+        // Words that only an edit made an offer are none.
+        c.edited = Some(900);
         assert_eq!(run(&mut c, &mut db), Ok(100));
         assert_eq!(found(&db), [1_190, 600, 3]);
         assert_eq!(sent(&db, "g", &CH, &id(600)), Ok(Some(600)));
