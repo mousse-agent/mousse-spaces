@@ -1271,6 +1271,8 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         }
     }
     let mut conn = BotConn::open(groups, &req.group_id, &key).await?;
+    // An earlier try of this reply may still be on its way to the server.
+    let retried = prior.is_some();
     let draft = match prior {
         Some(p) => {
             let record = p.draft.ok_or(STORAGE)?;
@@ -1349,15 +1351,15 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             // else may have committed, and keeps its row for a status read.
             // `stale_revision`: its readers changed since they were checked,
             // so the same opId goes again only once they are checked anew.
-            if matches!(
-                failure.code(),
-                "access_denied"
-                    | "invalid_request"
-                    | "update_required"
-                    | "limit"
-                    | "stale_revision"
-                    | "unsupported"
-            ) {
+            // On a retry the row stays for those two: an earlier try of the
+            // same message may still commit, and the next call reads its
+            // status before sending it again, so it is never posted twice.
+            let forget = match failure.code() {
+                "access_denied" | "invalid_request" | "update_required" | "limit" => true,
+                "stale_revision" | "unsupported" => !retried,
+                _ => false,
+            };
+            if forget {
                 db.execute(
                     "DELETE FROM bot_replies WHERE scope=? AND bot=? AND op_id=?",
                     params![req.group_id, bot, req.op_id],
