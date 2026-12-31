@@ -1094,12 +1094,10 @@ impl Engine {
                         private: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
-                        files: crate::files::offered()
-                            && names
-                                .iter()
-                                .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
+                        files: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
                         parts: self.parts
-                            && crate::files::offered()
                             && names
                                 .iter()
                                 .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES))
@@ -1175,13 +1173,9 @@ impl Engine {
                 if self.unbounded {
                     echoed.push(Text(wire::FEATURE_UNBOUNDED.into()));
                 }
-                // Files, only where the store can raise its format floor.
-                if crate::files::offered() {
-                    echoed.push(Text(wire::FEATURE_FILES.into()));
-                    // Long bodies ride files' uploads (Stage L), so only with them.
-                    if self.parts {
-                        echoed.push(Text(wire::FEATURE_PARTS.into()));
-                    }
+                echoed.push(Text(wire::FEATURE_FILES.into()));
+                if self.parts {
+                    echoed.push(Text(wire::FEATURE_PARTS.into()));
                 }
                 // `role.list` reads in pages (no client declares it).
                 echoed.push(Text(wire::FEATURE_ROLE_PAGES.into()));

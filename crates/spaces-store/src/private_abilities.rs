@@ -25,10 +25,6 @@
 //! longer cover moves to a new epoch, so the next sender seals again. A new
 //! seal key already moves them all. A device sealed to a capable epoch it
 //! no longer reads gets `update_required` for a page with that epoch.
-//!
-//! The first declaration or epoch record raises the Group file's floor to
-//! [`crate::version::FLOOR_S`], so no older build serves the file without
-//! knowing the rows.
 use crate::{bots::has_table, Connection, Id, Principal, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior::*};
 use spaces_core::Error::*;
@@ -187,7 +183,7 @@ pub(crate) fn store_mark(
     for seal_key in devices {
         q.execute(params![id, epoch, seal_key])?;
     }
-    crate::version::raise(db, crate::version::FLOOR_S)
+    Ok(())
 }
 
 /// Whether `device` was sealed to capable `epoch` of conversation `id` and
@@ -335,7 +331,6 @@ impl Session<'_> {
                     effective=excluded.effective",
                 params![device, id, declaration, counter, join(abilities)],
             )?;
-            crate::version::raise(db, crate::version::FLOOR_S)?;
             // Fewer names than before: what they no longer cover moves on.
             recover(db, *id)
         })
@@ -424,77 +419,5 @@ impl Session<'_> {
             recover(db, *id)?;
             Ok(true)
         })
-    }
-}
-
-#[cfg(test)]
-mod floor_tests {
-    use crate::{Service, SoftwareKey};
-
-    fn key(n: u8) -> SoftwareKey {
-        SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
-    }
-
-    /// A frozen copy of the Group file check of builds that read up to
-    /// Stage L's floor (3), as a server rolled back past S would be.
-    fn l_build_opens(version: i64) -> bool {
-        (1..=5).contains(&(version % 16)) && (0..=3).contains(&(version / 16))
-    }
-
-    fn version(store: &Service, group: crate::Id) -> i64 {
-        store
-            .with(group, |db| {
-                let v = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-                Ok(v)
-            })
-            .unwrap()
-    }
-
-    /// The first declaration raises the floor in its own transaction: when
-    /// that write is cut off, neither the row nor the floor stays, and the
-    /// file still opens on a build from before S. Once it goes in, such a
-    /// build refuses the file rather than serve it without the rows.
-    #[test]
-    fn an_interrupted_first_declaration_leaves_the_floor_and_rolls_back() {
-        let root = tempfile::tempdir().unwrap();
-        let mut store = Service::open(root.path()).unwrap();
-        let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
-        let mina = store.session(g.group, &key(1)).unwrap();
-        mina.private_enroll(&[2; 65], &[2; 8]).unwrap();
-        let before = version(&store, g.group);
-        assert!(l_build_opens(before));
-        let names = vec!["sealed-unbounded-v1".to_string()];
-        // The write fails after the row went in: SQLite rolls all of it back.
-        store
-            .with(g.group, |db| {
-                super::table(db)?;
-                db.execute_batch(
-                    "CREATE TEMP TRIGGER cut AFTER INSERT ON main.private_device_abilities
-                     BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let cut = mina.private_declare(&[2; 65], g.owner, &[1; 8], 1, &names);
-        assert!(cut.is_err());
-        assert_eq!(version(&store, g.group), before);
-        let rows: i64 = store
-            .with(g.group, |db| {
-                db.execute_batch("DROP TRIGGER IF EXISTS temp.cut;")?;
-                let n = db.query_row("SELECT COUNT(*) FROM private_device_abilities", [], |r| {
-                    r.get(0)
-                })?;
-                Ok(n)
-            })
-            .unwrap();
-        assert_eq!(rows, 0);
-        assert!(l_build_opens(version(&store, g.group)));
-        // Retried, it goes in once, and only a build that reads S opens it.
-        let retried = mina.private_declare(&[2; 65], g.owner, &[1; 8], 1, &names);
-        assert!(retried.is_ok());
-        let after = version(&store, g.group);
-        assert_eq!((after % 16, after / 16), (before % 16, 4));
-        assert!(!l_build_opens(after));
-        assert!(crate::version::readable(after));
     }
 }

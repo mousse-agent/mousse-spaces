@@ -18,14 +18,15 @@ use spaces_core::{
     PublicKey, Selection,
 };
 
-/// Signed records a send carries besides its lead-in and v1 annotation.
+/// What a send carries besides its signed message and v1 annotation.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Extra<'a> {
+pub struct Extra<'a> {
     /// `mousse-spaces-message-mentions-v1`.
     pub extension: Option<&'a [u8]>,
-    /// Always refused: a `mousse-spaces-message-files-v1` record comes with its
-    /// uploads through `Session::send_files`, which fills the identity's slot.
-    pub files: Option<&'a [u8]>,
+    /// `mousse-spaces-message-context-v1`: the parent and the people named.
+    pub context: Option<&'a [u8]>,
+    /// The signed file record and the uploads it names, in record order.
+    pub files: Option<(&'a [u8], &'a [Id])>,
     /// A long body (`parts-v1`): its signed body record and the upload that
     /// holds its bytes.
     pub body: Option<(&'a [u8], Id)>,
@@ -1507,14 +1508,15 @@ impl Session<'_> {
     ) -> Result<Ack> {
         let extra = Extra {
             extension,
-            files: None,
-            body: None,
+            ..Extra::default()
         };
         self.send_records(signed, meta, extra, None, None, None, now)
     }
 
+    /// Any send, with everything it can carry. A retry with the same records
+    /// answers the first receipt, any other is `id_conflict`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_records(
+    pub fn send_records(
         &self,
         signed: &[u8],
         meta: Option<&[u8]>,
@@ -1524,16 +1526,194 @@ impl Session<'_> {
         authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
-        self.send_full(
-            signed,
+        let records = Records::of(
             meta,
-            extra,
-            None,
-            reply_to,
-            answers,
-            authorization,
-            now,
+            extra.extension,
+            extra.body.map(|(record, _)| record),
+            extra.files.map(|(record, _)| record),
+            extra.context,
         )
+        .map_err(|_| Denied)?;
+        let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
+        if m.group != self.group || m.author != self.key {
+            return Err(Denied.into());
+        }
+        let files = extra
+            .files
+            .map(|(record, uploads)| {
+                crate::message_files::Attach::verify(record, uploads, &m, digest)
+            })
+            .transpose()?;
+        let body = extra
+            .body
+            .map(|(record, upload)| crate::message_body::Attach::verify(record, upload, &m, digest))
+            .transpose()?;
+        let context = extra
+            .context
+            .map(|raw| spaces_core::wire::context::Context::verify(raw, &m, digest))
+            .transpose()
+            .map_err(|_| Denied)?;
+        let annotation = meta
+            .map(|raw| spaces_core::wire::legacy::meta(raw, &m, digest))
+            .transpose()
+            .map_err(|_| Denied)?;
+        // An extension extends an annotation and never repeats its mentions.
+        let extension = match (extra.extension, meta, &annotation) {
+            (None, ..) => None,
+            (Some(raw), Some(meta), Some(a)) => Some(
+                spaces_core::wire::mentions::Mentions::verify(raw, &m, digest, meta, a)
+                    .map_err(|_| Denied)?,
+            ),
+            _ => return Err(Denied.into()),
+        };
+        let bot = annotation.as_ref().and_then(|a| a.bot);
+        self.transaction(Immediate, |db, actor| {
+            let stored_author = crate::bots::stored_author(db, &actor, self.key, m.member, bot)?;
+            // A retry needs current channel access. After losing it, `sent`
+            // still reports whether the original attempt committed.
+            actor.channel(db, m.channel)?;
+            // A bot's reply keeps a receipt, even after retention purged the
+            // message and its annotation, so an exact retry never commits
+            // twice. Check it before the tombstone, which has no annotation.
+            if let Principal::Bot(me) = actor {
+                if let Some((hash, ack)) = crate::bots::receipt(db, me, m.id)? {
+                    if !crate::identity::matches_reply(db, m.id, &hash, &digest, &records)? {
+                        return Err(Conflict.into());
+                    }
+                    return Ok(ack);
+                }
+            }
+            let prior = db
+                .query_row(
+                    "SELECT digest,seq,committed,channel,author FROM messages WHERE id=?",
+                    [m.id],
+                    |r| {
+                        Ok((
+                            r.get::<_, [u8; 32]>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Id>(3)?,
+                            r.get::<_, Vec<u8>>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            // A purged message still answers a retry of its own draft.
+            let prior = match prior {
+                Some(row) => Some(row),
+                None => crate::retention::purged(db, m.id)?
+                    .map(|(channel, seq, author, hash, time)| (hash, seq, time, channel, author)),
+            };
+            if let Some((hash, seq, time, channel, author)) = prior {
+                if channel != m.channel || author != stored_author {
+                    return Err(Denied.into());
+                }
+                // What stands beside a message is part of it: a retry that
+                // adds, drops or changes any of it never commits silently.
+                if !crate::identity::matches(db, m.id, &hash, &digest, &records)? {
+                    return Err(Conflict.into());
+                }
+                return Ok(Ack {
+                    id: m.id,
+                    seq: counter(seq)?,
+                    committed: counter(time)?,
+                });
+            }
+            // Recheck the posting policy inside the committing transaction,
+            // after a retry of an already committed message has been answered.
+            // Bots never post in an admins-only channel.
+            crate::channel_prefs::check_post(db, &actor, m.channel)?;
+            // A bot's reply invokes the bots it names under this root.
+            let mut root = None;
+            if let Principal::Bot(me) = actor {
+                root = Some(crate::rights::check_reply(
+                    db,
+                    self.group,
+                    me,
+                    m.channel,
+                    reply_to,
+                    answers,
+                    authorization,
+                    now,
+                )?);
+            }
+            let parent = context.as_ref().and_then(|c| c.parent);
+            if let Some(parent) = parent {
+                crate::current::check_parent(db, m.channel, parent)?;
+            }
+            if let Some(a) = &annotation {
+                crate::bots::check_mentions(db, m.channel, &a.mentions)?;
+            }
+            if let Some(x) = &extension {
+                crate::bots::check_mentions(db, m.channel, &x.mentions)?;
+            }
+            // A bot that this reply starts must be able to read it: its feed
+            // row, with the root, fits one reply page.
+            if let (Principal::Bot(me), Some(root)) = (&actor, root) {
+                let targets = annotation
+                    .iter()
+                    .flat_map(|a| &a.mentions)
+                    .chain(extension.iter().flat_map(|x| &x.mentions));
+                let bytes = signed.len()
+                    + meta.map_or(0, <[u8]>::len)
+                    + extra.extension.map_or(0, <[u8]>::len);
+                crate::bots::check_row(db, root, *me, targets, bytes)?;
+            }
+            // A backward clock adjustment cannot invalidate an authorized retry.
+            if m.created > now.saturating_add(120_000) {
+                return Err(Denied.into());
+            }
+            // Retention is what bounds retained messages: expired ones go
+            // with each send.
+            crate::retention::purge(db, now)?;
+            let seq = crate::retention::head(db, m.channel)?
+                .checked_add(1)
+                .ok_or(Limit)?;
+            db.execute(
+                "INSERT INTO messages(id,channel,seq,member,author,signed,digest,committed,parent,also)
+                        VALUES(?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    m.id,
+                    m.channel,
+                    seq,
+                    m.member,
+                    stored_author,
+                    signed,
+                    digest,
+                    integer(now)?,
+                    parent,
+                    context.as_ref().is_some_and(|c| c.also)
+                ],
+            )?;
+            if let (Some(a), Some(raw)) = (&annotation, meta) {
+                crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?, root)?;
+            }
+            if let (Some(x), Some(raw)) = (&extension, extra.extension) {
+                crate::bots::record_extension(db, x, raw, &actor, root)?;
+            }
+            if let Some(raw) = extra.context {
+                db.execute(
+                    "INSERT INTO message_contexts VALUES(?,?)",
+                    params![m.id, raw],
+                )?;
+            }
+            crate::identity::record(db, m.id, &digest, &records)?;
+            if let Some(files) = &files {
+                crate::message_files::attach(db, &actor, &m, files, now)?;
+            }
+            if let Some(body) = &body {
+                crate::message_body::attach(db, &actor, &m, body)?;
+            }
+            crate::current::stamp(db, m.id)?;
+            if let Some(parent) = parent {
+                crate::current::stamp(db, parent)?;
+            }
+            Ok(Ack {
+                id: m.id,
+                seq: counter(seq)?,
+                committed: now,
+            })
+        })
     }
 
     /// A person's send with files (`files-v1`): the signed file record and
@@ -1571,10 +1751,11 @@ impl Session<'_> {
     ) -> Result<Ack> {
         let extra = Extra {
             extension,
-            files: None,
+            files,
             body: Some((record, upload)),
+            ..Extra::default()
         };
-        self.send_full(signed, meta, extra, files, None, None, None, now)
+        self.send_records(signed, meta, extra, None, None, None, now)
     }
 
     /// [`Self::send_files`] with the mentions extension (Stage W) too.
@@ -1589,206 +1770,10 @@ impl Session<'_> {
     ) -> Result<Ack> {
         let extra = Extra {
             extension,
-            files: None,
-            body: None,
+            files: Some((record, uploads)),
+            ..Extra::default()
         };
-        let files = Some((record, uploads));
-        self.send_full(signed, meta, extra, files, None, None, None, now)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn send_full(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        extra: Extra<'_>,
-        files: Option<(&[u8], &[Id])>,
-        reply_to: Option<Id>,
-        answers: Option<&mut dyn crate::Answers>,
-        authorization: Option<&[u8]>,
-        now: u64,
-    ) -> Result<Ack> {
-        // A files record comes only with its uploads, through `send_files`.
-        if extra.files.is_some() {
-            return Err(Denied.into());
-        }
-        // The files record fills the identity's files slot (`files-v1`).
-        let record = files.map(|(record, _)| record);
-        let body_record = extra.body.map(|(record, _)| record);
-        let records =
-            Records::of(meta, extra.extension, body_record, record).map_err(|_| Denied)?;
-        let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
-        if m.group != self.group || m.author != self.key {
-            return Err(Denied.into());
-        }
-        let files = files
-            .map(|(record, uploads)| {
-                crate::message_files::Attach::verify(record, uploads, &m, digest)
-            })
-            .transpose()?;
-        let body = extra
-            .body
-            .map(|(record, upload)| crate::message_body::Attach::verify(record, upload, &m, digest))
-            .transpose()?;
-        let files_digest = files
-            .as_ref()
-            .map(|f| spaces_core::wire::files::MessageFiles::digest(f.signed))
-            .transpose()
-            .map_err(|_| Error::Request)?;
-        let annotation = meta
-            .map(|raw| spaces_core::wire::legacy::meta(raw, &m, digest))
-            .transpose()
-            .map_err(|_| Denied)?;
-        // An extension extends an annotation and never repeats its mentions.
-        let extension = match (extra.extension, meta, &annotation) {
-            (None, ..) => None,
-            (Some(raw), Some(meta), Some(a)) => Some(
-                spaces_core::wire::mentions::Mentions::verify(raw, &m, digest, meta, a)
-                    .map_err(|_| Denied)?,
-            ),
-            _ => return Err(Denied.into()),
-        };
-        let bot = annotation.as_ref().and_then(|a| a.bot);
-        self.transaction(Immediate, |db, actor| {
-            let stored_author = crate::bots::stored_author(db, &actor, self.key, m.member, bot)?;
-            // A retry needs current channel access. After losing it, `sent`
-            // still reports whether the original attempt committed.
-            actor.channel(db, m.channel)?;
-            // A bot's reply keeps a receipt, even after retention purged the
-            // message and its annotation, so an exact retry never commits
-            // twice. Check it before the tombstone, which has no annotation.
-            if let Principal::Bot(me) = actor {
-                if let Some((hash, ack)) = crate::bots::receipt(db, me, m.id)? {
-                    if !crate::identity::retry_matches(db, m.id, &digest, &records, || {
-                        Ok(hash == digest)
-                    })? {
-                        return Err(Conflict.into());
-                    }
-                    return Ok(ack);
-                }
-            }
-            let prior = db
-                .query_row(
-                    "SELECT digest,seq,committed,channel,author FROM messages WHERE id=?",
-                    [m.id],
-                    |r| {
-                        Ok((
-                            r.get::<_, [u8; 32]>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, Id>(3)?,
-                            r.get::<_, Vec<u8>>(4)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            // A purged message still answers a retry of its own draft.
-            let prior = match prior {
-                Some(row) => Some(row),
-                None => crate::retention::purged(db, m.id)?
-                    .map(|(channel, seq, author, hash, time)| (hash, seq, time, channel, author)),
-            };
-            if let Some((hash, seq, time, channel, author)) = prior {
-                if channel != m.channel || author != stored_author {
-                    return Err(Denied.into());
-                }
-                // The annotation is part of the message's identity: a retry
-                // that adds, drops or changes it never commits silently. An
-                // extended message compares its full identity instead.
-                if !crate::identity::retry_matches(db, m.id, &digest, &records, || {
-                    Ok(hash == digest && crate::bots::stored_meta(db, &m, digest)? == annotation)
-                })? {
-                    return Err(Conflict.into());
-                }
-                // So is the file record. D5: joins #152's identity as slot(files).
-                if crate::message_files::stored_digest(db, m.id)? != files_digest {
-                    return Err(Conflict.into());
-                }
-                return Ok(Ack {
-                    id: m.id,
-                    seq: counter(seq)?,
-                    committed: counter(time)?,
-                });
-            }
-            // Recheck the posting policy inside the committing transaction,
-            // after a retry of an already committed message has been answered.
-            // Bots never post in an admins-only channel.
-            crate::channel_prefs::check_post(db, &actor, m.channel)?;
-            // A bot's reply invokes the bots it names under this root.
-            let mut root = None;
-            if let Principal::Bot(me) = actor {
-                root = Some(crate::rights::check_reply(
-                    db,
-                    self.group,
-                    me,
-                    m.channel,
-                    reply_to,
-                    answers,
-                    authorization,
-                    now,
-                )?);
-            }
-            if let Some(a) = &annotation {
-                crate::bots::check_mentions(db, m.channel, &a.mentions)?;
-            }
-            if let Some(x) = &extension {
-                crate::bots::check_mentions(db, m.channel, &x.mentions)?;
-            }
-            // A bot that this reply starts must be able to read it: its feed
-            // row, with the root, fits one reply page.
-            if let (Principal::Bot(me), Some(root)) = (&actor, root) {
-                let targets = annotation
-                    .iter()
-                    .flat_map(|a| &a.mentions)
-                    .chain(extension.iter().flat_map(|x| &x.mentions));
-                let bytes = signed.len()
-                    + meta.map_or(0, <[u8]>::len)
-                    + extra.extension.map_or(0, <[u8]>::len);
-                crate::bots::check_row(db, root, *me, targets, bytes)?;
-            }
-            // A backward clock adjustment cannot invalidate an authorized retry.
-            if m.created > now.saturating_add(120_000) {
-                return Err(Denied.into());
-            }
-            // Retention is what bounds retained messages: expired ones go
-            // with each send.
-            crate::retention::purge(db, now)?;
-            let seq = crate::retention::head(db, m.channel)?
-                .checked_add(1)
-                .ok_or(Limit)?;
-            db.execute(
-                "INSERT INTO messages(id,channel,seq,member,author,signed,digest,committed)
-                        VALUES(?,?,?,?,?,?,?,?)",
-                params![
-                    m.id,
-                    m.channel,
-                    seq,
-                    m.member,
-                    stored_author,
-                    signed,
-                    digest,
-                    integer(now)?
-                ],
-            )?;
-            if let (Some(a), Some(raw)) = (&annotation, meta) {
-                crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?, root)?;
-            }
-            if let (Some(x), Some(raw)) = (&extension, extra.extension) {
-                crate::bots::record_extension(db, x, raw, &actor, root)?;
-            }
-            crate::identity::record(db, m.id, &digest, &records)?;
-            if let Some(files) = &files {
-                crate::message_files::attach(db, &actor, &m, files, now)?;
-            }
-            if let Some(body) = &body {
-                crate::message_body::attach(db, &actor, &m, body)?;
-            }
-            Ok(Ack {
-                id: m.id,
-                seq: counter(seq)?,
-                committed: now,
-            })
-        })
+        self.send_records(signed, meta, extra, None, None, None, now)
     }
 
     pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
@@ -1812,36 +1797,11 @@ impl Session<'_> {
             // Expired messages are hidden even before the next write purges
             // them. The floor is a prefix, shared with live delivery.
             let floor = crate::retention::floor(db, channel, now)?;
-            let mut q = db.prepare(&format!(
-                "SELECT seq,committed,signed,{},{},{},{} FROM messages
-                WHERE channel=? AND seq<? AND seq>? ORDER BY seq DESC LIMIT ?",
-                crate::bots::meta_column(db)?,
-                crate::bots::extension_column(db)?,
-                crate::message_files::record_column_for(db, "messages", &actor)?,
-                crate::message_body::record_column(db, "messages")?
-            ))?;
-            let mut rows = q.query(params![
-                channel,
-                integer(before.unwrap_or(MAX))?,
-                integer(floor)?,
-                integer(limit)?
-            ])?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                out.push(Entry {
-                    seq: counter(r.get(0)?)?,
-                    committed: counter(r.get(1)?)?,
-                    signed: r.get(2)?,
-                    meta: r.get(3)?,
-                    extension: r.get(4)?,
-                    files: r.get(5)?,
-                    body: r.get(6)?,
-                });
-            }
+            let before = integer(before.unwrap_or(MAX))?;
             Ok(Page {
                 floor,
                 head: counter(head)?,
-                rows: out,
+                rows: entries(db, &actor, channel, floor, before, "DESC", limit)?,
             })
         })
     }
@@ -1856,38 +1816,51 @@ impl Session<'_> {
             let head = crate::retention::head(db, channel)?;
             // Never deliver a message that retention purged or hides.
             let floor = crate::retention::floor(db, channel, now)?;
-            let mut q = db.prepare(&format!(
-                "SELECT seq,committed,signed,{},{},{},{} FROM messages
-                WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
-                crate::bots::meta_column(db)?,
-                crate::bots::extension_column(db)?,
-                crate::message_files::record_column_for(db, "messages", &actor)?,
-                crate::message_body::record_column(db, "messages")?
-            ))?;
-            let mut rows = q.query(params![
-                channel,
-                integer(after.max(floor))?,
-                integer(limit)?
-            ])?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                out.push(Entry {
-                    seq: counter(r.get(0)?)?,
-                    committed: counter(r.get(1)?)?,
-                    signed: r.get(2)?,
-                    meta: r.get(3)?,
-                    extension: r.get(4)?,
-                    files: r.get(5)?,
-                    body: r.get(6)?,
-                });
-            }
+            let before = integer(MAX)?;
             Ok(Page {
                 floor,
                 head: counter(head)?,
-                rows: out,
+                rows: entries(db, &actor, channel, after.max(floor), before, "ASC", limit)?,
             })
         })
     }
+}
+
+/// Up to `limit` messages of `channel` between two numbers, in the order
+/// asked, each with the records beside it.
+fn entries(
+    db: &Connection,
+    actor: &Principal,
+    channel: Id,
+    after: u64,
+    before: i64,
+    order: &str,
+    limit: u64,
+) -> Result<Vec<Entry>> {
+    let files = crate::message_files::readable("m", actor);
+    let mut q = db.prepare(&format!(
+        "SELECT m.seq,m.committed,m.signed,a.signed,e.signed,
+                CASE WHEN {files} THEN f.signed END,b.signed
+         FROM messages m LEFT JOIN message_meta a ON a.message=m.id
+         LEFT JOIN message_mentions e ON e.message=m.id
+         LEFT JOIN message_files f ON f.message=m.id
+         LEFT JOIN message_bodies b ON b.message=m.id
+         WHERE m.channel=? AND m.seq>? AND m.seq<? ORDER BY m.seq {order} LIMIT ?"
+    ))?;
+    let mut rows = q.query(params![channel, integer(after)?, before, integer(limit)?])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(Entry {
+            seq: counter(r.get(0)?)?,
+            committed: counter(r.get(1)?)?,
+            signed: r.get(2)?,
+            meta: r.get(3)?,
+            extension: r.get(4)?,
+            files: r.get(5)?,
+            body: r.get(6)?,
+        });
+    }
+    Ok(out)
 }
 
 impl Session<'_> {

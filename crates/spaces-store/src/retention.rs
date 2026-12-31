@@ -1,5 +1,4 @@
-//! Group message retention. Older files gain the column and the sequence
-//! floor lazily, inside the first authorized policy change.
+//! Group message retention.
 use crate::{Connection, Id, Result};
 use rusqlite::{params, OptionalExtension};
 use spaces_core::Error::Limit;
@@ -8,27 +7,8 @@ use spaces_core::Error::Limit;
 pub const MAX_DAYS: u64 = 36_500;
 const DAY_MS: u64 = 86_400_000;
 
-fn has_column(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('space') WHERE name='retention_days')",
-        [],
-        |r| r.get(0),
-    )?)
-}
-
-fn has_floor(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='channel_floor')",
-        [],
-        |r| r.get(0),
-    )?)
-}
-
 /// Days a message is kept. Zero keeps messages indefinitely.
 pub(crate) fn days(db: &Connection) -> Result<u64> {
-    if !has_column(db)? {
-        return Ok(0);
-    }
     let days: i64 = db.query_row("SELECT retention_days FROM space", [], |r| r.get(0))?;
     u64::try_from(days).map_err(|_| crate::Error::Invalid)
 }
@@ -54,12 +34,6 @@ pub(crate) fn set(db: &Connection, days: u64, now: u64) -> Result<()> {
     if days > MAX_DAYS {
         return Err(Limit.into());
     }
-    if !has_column(db)? {
-        db.execute_batch(
-            "ALTER TABLE space ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 0
-                CHECK(retention_days BETWEEN 0 AND 36500);",
-        )?;
-    }
     // Anything already hidden under the old period is gone for good.
     purge(db, now)?;
     db.execute(
@@ -78,20 +52,6 @@ pub(crate) fn purge(db: &Connection, now: u64) -> Result<()> {
     }
     // Private replies expire under the same retention.
     crate::private::purge(db, now)?;
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS channel_floor (
-            channel BLOB PRIMARY KEY REFERENCES channels(id),
-            seq INTEGER NOT NULL CHECK(seq>0)
-         ) STRICT;
-         CREATE TABLE IF NOT EXISTS purged_messages (
-            id BLOB PRIMARY KEY CHECK(length(id)=16),
-            channel BLOB NOT NULL REFERENCES channels(id),
-            seq INTEGER NOT NULL CHECK(seq>0),
-            author BLOB NOT NULL,
-            digest BLOB NOT NULL CHECK(length(digest)=32),
-            committed INTEGER NOT NULL
-         ) STRICT;",
-    )?;
     let channels = {
         // Not those of the messages: that would read all of them.
         let mut q = db.prepare("SELECT id FROM channels")?;
@@ -116,8 +76,6 @@ pub(crate) fn purge(db: &Connection, now: u64) -> Result<()> {
              WHERE channel=? AND seq<=?",
             params![channel, upto],
         )?;
-        // File records keep their digest the same way (`files-v1`).
-        crate::message_files::keep_purged(db, channel, upto)?;
         db.execute(
             "DELETE FROM messages WHERE channel=? AND seq<=?",
             params![channel, upto],
@@ -150,9 +108,6 @@ pub(crate) fn head(db: &Connection, channel: Id) -> Result<i64> {
         [channel],
         |r| r.get(0),
     )?;
-    if !has_floor(db)? {
-        return Ok(stored);
-    }
     let floor: Option<i64> = db
         .query_row(
             "SELECT seq FROM channel_floor WHERE channel=?",
@@ -168,17 +123,14 @@ pub(crate) fn head(db: &Connection, channel: Id) -> Result<i64> {
 /// start after it.
 pub(crate) fn floor(db: &Connection, channel: Id, now: u64) -> Result<u64> {
     let hidden = prefix(db, channel, cutoff(db, now)?)?;
-    let purged = if has_floor(db)? {
-        db.query_row(
+    let purged = db
+        .query_row(
             "SELECT seq FROM channel_floor WHERE channel=?",
             [channel],
             |r| r.get::<_, i64>(0),
         )
         .optional()?
-        .unwrap_or(0)
-    } else {
-        0
-    };
+        .unwrap_or(0);
     u64::try_from(hidden.max(purged)).map_err(|_| crate::Error::Invalid)
 }
 
@@ -186,14 +138,6 @@ pub(crate) fn floor(db: &Connection, channel: Id, now: u64) -> Result<u64> {
 pub(crate) type Tombstone = (Id, i64, Vec<u8>, [u8; 32], i64);
 
 pub(crate) fn purged(db: &Connection, id: Id) -> Result<Option<Tombstone>> {
-    let tracked: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='purged_messages')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !tracked {
-        return Ok(None);
-    }
     Ok(db
         .query_row(
             "SELECT channel,seq,author,digest,committed FROM purged_messages WHERE id=?",

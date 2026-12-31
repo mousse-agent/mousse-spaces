@@ -1,7 +1,7 @@
 //! `channel.unread`: the messages after a position in each channel that the
 //! caller did not write as a person, from any of its devices. A bot's message
 //! is never its owner's own. Counted over the `UNIQUE(channel,seq)` range.
-use crate::{bots::has_table, retention, Id, Principal, RemoteSession, Result, Session};
+use crate::{retention, Id, Principal, RemoteSession, Result, Session};
 use rusqlite::{params, TransactionBehavior::Deferred};
 use spaces_core::{
     wire::directory::ID_PAGE,
@@ -24,14 +24,11 @@ impl Session<'_> {
                 Principal::Bot(_) => return Err(Denied.into()),
             };
             let visible: HashSet<Id> = actor.channels(db)?.into_iter().map(|c| c.id).collect();
-            // Without annotations there are no bots' messages.
-            let mut count = db.prepare(if has_table(db, "message_meta")? {
+            let mut count = db.prepare(
                 "SELECT count(*) FROM messages m WHERE m.channel=?1 AND m.seq>?2
                  AND (m.member!=?3 OR EXISTS(
-                    SELECT 1 FROM message_meta a WHERE a.message=m.id AND a.bot IS NOT NULL))"
-            } else {
-                "SELECT count(*) FROM messages m WHERE m.channel=?1 AND m.seq>?2 AND m.member!=?3"
-            })?;
+                    SELECT 1 FROM message_meta a WHERE a.message=m.id AND a.bot IS NOT NULL))",
+            )?;
             let now = retention::now();
             asked
                 .iter()
@@ -144,13 +141,6 @@ mod tests {
         fn annotate(&self, id: u8, bot: Option<spaces_core::Id>) {
             self.store
                 .with(self.group, |db| {
-                    db.execute_batch(
-                        "CREATE TABLE IF NOT EXISTS message_meta (
-                            message BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-                            bot BLOB REFERENCES bots(id),
-                            signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 1024)
-                         ) STRICT;",
-                    )?;
                     db.execute(
                         "INSERT INTO message_meta VALUES(?,?,x'00')",
                         rusqlite::params![[id; 16], bot],

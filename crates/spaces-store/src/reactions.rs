@@ -2,11 +2,11 @@
 //! (owner decision D1 in `docs/groups-files-reactions.md`): no signature,
 //! the server decides who may read and so who may react.
 //!
-//! Both tables are created with the first reaction, so older Group files
-//! need no migration. A trigger drops a message's reactions and version with
-//! the message, and [`forget_member`] and [`forget_left_channel`] drop those
-//! of people who can no longer read the channel, where access changes. Both tables are counted in usage, for reporting only: no
-//! reaction is ever refused for `max_bytes` or `read_only`.
+//! A trigger drops a message's reactions and version with the message, and
+//! [`forget_member`] and [`forget_left_channel`] drop those of people who can
+//! no longer read the channel, where access changes. Both tables are counted
+//! in usage, for reporting only: no reaction is ever refused for `max_bytes`
+//! or `read_only`.
 //!
 //! A message's version row stays while the message exists, also after its
 //! last reaction goes: it reads back as that version with no reactions.
@@ -19,12 +19,6 @@ use spaces_core::Error::Denied;
 /// admins post. Reacting is not posting.
 const MEMBERS_REACT_IN_ADMINS_ONLY: bool = true;
 
-/// Fixed logical bytes of a reaction row (message and member IDs and the
-/// time) before its emoji, and of a version row (message ID, version and
-/// change sequence).
-pub(crate) const REACTION_BYTES: u32 = 40;
-pub(crate) const VERSION_BYTES: u32 = 32;
-
 /// One message's reactions: emojis in order of first reaction, each with
 /// its people in order of reaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,42 +27,6 @@ pub struct Reactions {
     /// Only grows; zero when the message never had a reaction.
     pub version: u64,
     pub reactions: Vec<(String, Vec<Id>)>,
-}
-
-fn tracked(db: &Connection) -> Result<bool> {
-    crate::bots::has_table(db, "reactions")
-}
-
-fn ensure_tables(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS reactions (
-            message_id BLOB NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-            member_id BLOB NOT NULL REFERENCES members(id),
-            emoji TEXT NOT NULL CHECK(length(CAST(emoji AS BLOB)) BETWEEN 1 AND 32),
-            at INTEGER NOT NULL CHECK(at>=0),
-            PRIMARY KEY(message_id,member_id)
-         ) STRICT;
-         CREATE INDEX IF NOT EXISTS reactions_by_member ON reactions(member_id);
-         CREATE TABLE IF NOT EXISTS reaction_versions (
-            message_id BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-            version INTEGER NOT NULL CHECK(version>0),
-            changed INTEGER NOT NULL CHECK(changed>0)
-         ) STRICT;
-         CREATE INDEX IF NOT EXISTS reaction_changes ON reaction_versions(changed);
-         -- The Group's last change sequence. Never goes back, also when the
-         -- version row holding it is purged, so a live cursor misses nothing.
-         CREATE TABLE IF NOT EXISTS reaction_clock (
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-            seq INTEGER NOT NULL CHECK(seq>=0)
-         ) STRICT;
-         INSERT OR IGNORE INTO reaction_clock VALUES(1,0);
-         CREATE TRIGGER IF NOT EXISTS forget_reactions AFTER DELETE ON messages
-         BEGIN
-            DELETE FROM reactions WHERE message_id=OLD.id;
-            DELETE FROM reaction_versions WHERE message_id=OLD.id;
-         END;",
-    )?;
-    Ok(())
 }
 
 /// Who may react in `channel`: people who can read it (D2), never bots.
@@ -83,11 +41,12 @@ fn may_react(db: &Connection, actor: &Principal, channel: Id) -> Result<Id> {
     Ok(*id)
 }
 
-/// Whether `message` is in `channel` and not purged or hidden by retention.
+/// Whether `message` is in `channel` and neither removed, purged nor hidden
+/// by retention.
 fn readable(db: &Connection, channel: Id, message: Id, now: u64) -> Result<bool> {
     let seq: Option<i64> = db
         .query_row(
-            "SELECT seq FROM messages WHERE id=? AND channel=?",
+            "SELECT seq FROM messages WHERE id=? AND channel=? AND NOT removed",
             params![message, channel],
             |r| r.get(0),
         )
@@ -120,9 +79,6 @@ fn read_rows(
     skip: u64,
     take: Option<u64>,
 ) -> Result<(u64, Vec<(String, Id)>)> {
-    if !tracked(db)? {
-        return Ok((0, Vec::new()));
-    }
     let version: Option<i64> = db
         .query_row(
             "SELECT version FROM reaction_versions WHERE message_id=?",
@@ -152,6 +108,11 @@ pub fn group_rows(rows: Vec<(String, Id)>) -> Vec<(String, Vec<Id>)> {
         }
     }
     out
+}
+
+/// The reactions of `message`, whole.
+pub(crate) fn of(db: &Connection, message: Id) -> Result<Vec<(String, Vec<Id>)>> {
+    Ok(group_rows(read_rows(db, message, 0, None)?.1))
 }
 
 fn read_one(db: &Connection, message: Id) -> Result<Reactions> {
@@ -222,18 +183,11 @@ fn forget(db: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<(
 /// A member removed or gone: none of their reactions stay. Call in the
 /// removal's transaction.
 pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
-    if !tracked(db)? {
-        return Ok(());
-    }
     forget(db, MEMBER_ROWS, &[&member])
 }
 
 /// Who can read `channel` by membership now, before a save may change it.
-/// Nothing is read while no reaction was ever kept.
 pub(crate) fn channel_readers(db: &Connection, channel: Id) -> Result<Vec<Id>> {
-    if !tracked(db)? {
-        return Ok(Vec::new());
-    }
     let mut q = db.prepare("SELECT member_id FROM channel_members WHERE channel_id=?")?;
     let rows = q.query_map([channel], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -243,7 +197,7 @@ pub(crate) fn channel_readers(db: &Connection, channel: Id) -> Result<Vec<Id>> {
 /// `before` who is no longer a member. Call in the save's transaction. The
 /// general channel is read by every active member and never saved.
 pub(crate) fn forget_left_channel(db: &Connection, channel: Id, before: &[Id]) -> Result<()> {
-    if before.is_empty() || !tracked(db)? {
+    if before.is_empty() {
         return Ok(());
     }
     let now = channel_readers(db, channel)?;
@@ -254,21 +208,6 @@ pub(crate) fn forget_left_channel(db: &Connection, channel: Id, before: &[Id]) -
     Ok(())
 }
 
-/// Logical bytes of both tables, for the full count.
-pub(crate) fn usage_bytes(db: &Connection) -> Result<i64> {
-    if !tracked(db)? {
-        return Ok(0);
-    }
-    Ok(db.query_row(
-        &format!(
-            "SELECT (SELECT coalesce(sum({REACTION_BYTES}+length(CAST(emoji AS BLOB))),0) FROM reactions)
-                  + (SELECT {VERSION_BYTES}*count(*) FROM reaction_versions)"
-        ),
-        [],
-        |r| r.get(0),
-    )?)
-}
-
 /// A changed message's channel, message, version and change sequence.
 pub type Change = (Id, Id, u64, u64);
 
@@ -276,9 +215,6 @@ impl Session<'_> {
     /// The Group's last reaction change sequence: a live cursor starts here.
     pub fn reaction_head(&self) -> Result<u64> {
         self.transaction(TransactionBehavior::Deferred, |db, _| {
-            if !crate::bots::has_table(db, "reaction_clock")? {
-                return Ok(0);
-            }
             let seq: i64 = db.query_row("SELECT seq FROM reaction_clock", [], |r| r.get(0))?;
             u64::try_from(seq).map_err(|_| crate::Error::Invalid)
         })
@@ -292,7 +228,7 @@ impl Session<'_> {
             for &channel in channels {
                 actor.channel(db, channel)?;
             }
-            if channels.is_empty() || !tracked(db)? {
+            if channels.is_empty() {
                 return Ok(Vec::new());
             }
             let marks = vec!["?"; channels.len()].join(",");
@@ -387,20 +323,16 @@ impl Session<'_> {
             if !readable(db, channel, message, now)? {
                 return Ok(None);
             }
-            let current: Option<String> = if tracked(db)? {
-                db.query_row(
+            let current: Option<String> = db
+                .query_row(
                     "SELECT emoji FROM reactions WHERE message_id=? AND member_id=?",
                     params![message, member],
                     |r| r.get(0),
                 )
-                .optional()?
-            } else {
-                None
-            };
+                .optional()?;
             if current.as_deref() == emoji {
                 return read_one(db, message).map(Some);
             }
-            ensure_tables(db)?;
             // A new row, so a changed reaction counts from now.
             db.execute(
                 "DELETE FROM reactions WHERE message_id=? AND member_id=?",
@@ -414,10 +346,6 @@ impl Session<'_> {
                 )?;
             }
             bump(db, message)?;
-            // Keep a limited Group's reported total right; never refuse.
-            if crate::limits::current(db)?.is_some() {
-                crate::usage::total(db)?;
-            }
             read_one(db, message).map(Some)
         })
     }

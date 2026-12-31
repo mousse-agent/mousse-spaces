@@ -554,6 +554,7 @@ impl Session<'_> {
                         "DELETE FROM messages;
                          DELETE FROM channel_members;
                          DELETE FROM channel_bots;
+                         DELETE FROM bot_receipts;
                          UPDATE invites SET closed=1;
                          UPDATE bots SET enabled=0;
                          UPDATE devices SET revoked=1;
@@ -561,11 +562,8 @@ impl Session<'_> {
                     )?;
                     pending_table(db)?;
                     db.execute("DELETE FROM pending_bots", [])?;
-                    // Bot reply receipts count toward usage; the replies are gone.
-                    crate::bots::forget_receipts(db)?;
                     // Uploads not yet sent; attached files went with their messages.
                     crate::message_files::forget(db)?;
-                    crate::message_body::forget(db)?;
                     // A hosted roster lists no one, not even the structural
                     // owner row; its delete trigger bumps the roster sequence.
                     let tracked: bool = db.query_row(

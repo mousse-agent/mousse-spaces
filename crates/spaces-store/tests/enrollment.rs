@@ -752,6 +752,9 @@ fn version_one_rejects_open_and_join_before_querying_enrollment_tables() {
          DROP VIEW live_invites;
          DROP TABLE pending;
          DROP TABLE invites;
+         DROP TABLE message_changes;
+         DROP TABLE message_contexts;
+         DROP TABLE channel_clock;
          DROP TABLE messages;
          ALTER TABLE space DROP COLUMN members_can_invite;
          PRAGMA user_version=1;",

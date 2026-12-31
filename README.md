@@ -505,11 +505,41 @@ once per message. Digests are of the signed records, not of their envelopes.
 - Declared connections receive it in `history` row field 5, live `message`
   event field 7 and bot `mentions` row field 8. Others get the annotation only;
   an undeclared bot named only in the extension gets `update_required`.
-- From the first message with an extension, the server keeps a message
-  identity over all of its records (`message_identity`) and raises the Group
-  file's reader floor (`user_version` + 16), so older builds refuse the file.
-  Messages without one keep today's retry rules and leave the file readable by
-  older builds.
+- The server keeps the identity of every message that has a record beside it,
+  over all of its records (`message_identity`). A retry that adds, drops or
+  changes one is `id_conflict`, also after the message expired or was removed.
+
+### Replies and changes
+
+Two more signed records (`crates/spaces-core/src/wire/context.rs` and
+`change.rs`). The store keeps and checks them; no frame carries them yet.
+
+- `mousse-spaces-message-context-v1` stands beside a message like its
+  annotation: the message it replies to, whether the reply stands in the main
+  list too, the people the words name, and whether they say `@channel` or
+  `@here`. The parent is a message of the main list in the same channel, so a
+  reply has no replies.
+- `mousse-spaces-change-v1` is the newest state of one thing about a message:
+  its words, that it is removed, or the answer chosen under it. It names its
+  target with everything that identifies it, so the first words of an edited
+  message are not needed any more, and the server drops them.
+
+The server decides once, in the transaction that takes a change. Only the
+writer changes words, only the writer of a question chooses its answer, and
+the writer, the owner of the bot that wrote it, and admins remove. An edit or
+a choice names the version it replaces, and a choice the version of the reply.
+If either isn't the newest, nothing is written and the newest comes back.
+Removing takes the words, files, names, reactions and other changes at once.
+The number, the signed removal and the receipts stay, so a retry is still
+answered and brings nothing back. The bytes on disk go when SQLite reuses
+them.
+
+### One format for every Group file
+
+A build raises an older Group file to its own format when it first opens it,
+in one transaction. If that fails, the file is as it was. No older build opens
+the file afterwards (`user_version` + 16 for each format), so keep a copy of
+the data folder if you may want to go back to an older version.
 
 ### Invitation retirement across versions
 
@@ -901,9 +931,8 @@ marker, policy and receipts together on restore. Reconcile with the current
 host policy before resuming writes. Opening a file does not install limits.
 Ordinary creation stays v2. Legacy v1 stays local-only and cannot opt in.
 
-An early v3 file may lack the message size index or the running total.
-Calling `set_limits` adds the missing parts, even with identical limits.
-Writes never need them. Neither the index nor the total counts as usage.
+An early v3 file may lack the message size index. Calling `set_limits` adds
+it, even with identical limits. Writes never need it, and it isn't usage.
 
 Send a complete new policy to the owning `Service` on each refresh. Versions
 start at 1 and increase independently of the Group revision. Identical
@@ -946,6 +975,8 @@ in stored UTF-8 bytes. Inactive rows count until physically removed.
 | Mention | 40 |
 | Bot reply receipt | 80 |
 | Bot's mention of another bot (its cursor, root and calling bot) | 72 |
+| Parent and people named beside a message | 16 + signed record length |
+| Change of a message | 73, and for the newest of its kind the signed record and words |
 
 Fixed fields use 16-byte IDs, 65-byte public keys, 32-byte digests, 8-byte
 integers and single-byte flags or roles. Reserve the creator slot even
@@ -953,25 +984,6 @@ when empty and permission flags even on older v2 files. The initial cost
 is 319 bytes plus Group and owner names. Catalog, policy, schema, indexes,
 page overhead, journals and backups are outside this measure. Budget disk
 space separately.
-
-`Service::usage` counts the retained rows. The store also keeps the logical
-byte total in `usage_total`, which no write reads. SQLite
-triggers (`usage_v1_*`) update it in the transaction that changes the rows.
-The rows and the total commit or roll back together. The file stays v3.
-
-- The store counts all rows when it first builds the total. Opening a file
-  checks an existing total against a full count. If they disagree, the
-  store ignores the total until it can rebuild it.
-- An older server also runs the triggers stored in the file. If it creates
-  a table without them, for example on the first bot mention, the total is
-  set aside until `Service::set_limits` rebuilds it. Managed Spaces have no
-  policy refresh, so theirs can stay set aside; nothing reads it there.
-- Writes, reads and receipt replays never install a missing total or its
-  triggers, and leave the schema unchanged. They still update an existing
-  total.
-
-Deleting many rows at once, by retention or with the Group, updates an
-existing total for each row.
 
 ### Publication and recovery
 

@@ -6,7 +6,8 @@ CREATE TABLE space (
     id BLOB UNIQUE NOT NULL CHECK(length(id)=16),
     name TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision >= 1),
-    members_can_add_channels INTEGER NOT NULL DEFAULT 1 CHECK(members_can_add_channels IN (0,1))
+    members_can_add_channels INTEGER NOT NULL DEFAULT 1 CHECK(members_can_add_channels IN (0,1)),
+    retention_days INTEGER NOT NULL DEFAULT 0 CHECK(retention_days BETWEEN 0 AND 36500)
 ) STRICT;
 
 CREATE TABLE members (
@@ -92,18 +93,3 @@ CREATE VIEW live_invites AS
     SELECT i.* FROM invites i JOIN devices d ON d.id=i.issuer
     JOIN members m ON m.id=d.member_id
     WHERE NOT i.closed AND NOT d.revoked AND m.active AND m.role IN ('owner','admin');
-
--- Append-only in this version. A message row is also its immutable receipt
--- and change pointer. The file-wide row number never leaves the database.
-CREATE TABLE messages (
-    file_seq INTEGER PRIMARY KEY,
-    id BLOB NOT NULL UNIQUE CHECK(length(id)=16),
-    channel BLOB NOT NULL REFERENCES channels(id),
-    seq INTEGER NOT NULL CHECK(seq>0),
-    member BLOB NOT NULL REFERENCES members(id),
-    author BLOB NOT NULL REFERENCES devices(pub),
-    signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 16896),
-    digest BLOB NOT NULL CHECK(length(digest)=32),
-    committed INTEGER NOT NULL CHECK(committed>=0),
-    UNIQUE(channel,seq)
-) STRICT;
