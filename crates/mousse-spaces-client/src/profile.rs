@@ -1186,6 +1186,10 @@ impl Profile {
                 reply_seq INTEGER CHECK(reply_seq>0),
                 PRIMARY KEY(scope,op_id)
             ) STRICT;
+            -- Answers kept by an app from before messages could change, the
+            -- first time this one opens the profile (`groups/bots.rs`).
+            UPDATE bot_replies SET digest=zeroblob(32)
+                WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='removals');
             CREATE TABLE IF NOT EXISTS removals (
                 scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
                 message BLOB NOT NULL CHECK(length(message)=16),

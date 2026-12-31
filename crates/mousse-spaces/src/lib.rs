@@ -525,12 +525,12 @@ impl Server {
             files: None,
         })
     }
-    /// Act as a server from before Stage W: never echo `unbounded-v1`, so
-    /// every connection keeps the old admission and reads. Every server echoes
-    /// it (`docs/groups-wire-caps.md`, section 3); integration tests use this
-    /// to check what older servers and their clients do.
+    /// Act as a server from before replies and changes, and from before Stage
+    /// W: never echo `message-changes-v1` nor `unbounded-v1`. Every server
+    /// echoes both; integration tests use this to check what a client does
+    /// with an older one.
     #[cfg(feature = "test-legacy-server")]
-    pub fn without_unbounded_echo(mut self) -> Self {
+    pub fn before_changes(mut self) -> Self {
         Arc::get_mut(&mut self.engine)
             .expect("before serving")
             .unbounded = false;
@@ -538,7 +538,7 @@ impl Server {
     }
     /// Act as a server from before Stage L: never echo `parts-v1`, so no
     /// connection sends or reads long bodies and every reader gets lead-ins.
-    /// Integration tests only, like [`Self::without_unbounded_echo`].
+    /// Integration tests only, like [`Self::before_changes`].
     #[cfg(feature = "test-legacy-server")]
     pub fn without_parts_echo(mut self) -> Self {
         Arc::get_mut(&mut self.engine)

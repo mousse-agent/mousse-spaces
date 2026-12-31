@@ -305,9 +305,6 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     };
 
     let mut client = connect(&profile.groups, &req.group_id).await?;
-    if !client.supports_changes() {
-        return Err(Failure("server_update_required"));
-    }
     client.channel_state(channel).await?;
     // The profile holds the exclusive DB lock. Never span a network await
     // with a transaction, and never transmit before the insert has committed.

@@ -41,8 +41,8 @@ pub(crate) struct Engine {
     /// Echo `parts-v1` (Stage L) beside `files-v1`. On for every server;
     /// only tests turn it off, to act as a server from before it.
     pub parts: bool,
-    /// Echo `unbounded-v1` (Stage W). On for every server; only tests turn it
-    /// off, to act as a server from before it.
+    /// Echo `unbounded-v1` (Stage W) and `message-changes-v1`. On for every
+    /// server; only tests turn it off, to act as a server from before them.
     pub unbounded: bool,
 }
 pub(crate) enum Backend {
@@ -1032,7 +1032,6 @@ impl Engine {
                     Text(wire::FEATURE_PERSONAL.into()),
                     Text(wire::FEATURE_UNREAD.into()),
                     Text(wire::FEATURE_HELLO_NAMES.into()),
-                    Text(wire::FEATURE_CHANGES.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
@@ -1053,6 +1052,7 @@ impl Engine {
                     echoed.push(Text(wire::account::FEATURE_ACCOUNT_DEVICES.into()));
                 }
                 if self.unbounded {
+                    echoed.push(Text(wire::FEATURE_CHANGES.into()));
                     echoed.push(Text(wire::FEATURE_UNBOUNDED.into()));
                 }
                 echoed.push(Text(wire::FEATURE_FILES.into()));

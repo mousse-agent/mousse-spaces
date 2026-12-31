@@ -109,7 +109,7 @@ pub(super) fn empty(db: &Connection) -> Result<bool> {
 
 pub(super) fn format(db: &Connection, app: i64) -> Result<()> {
     let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-    if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != app
+    if crate::version::app(db)? != app
         || !(version == 1 || (app == 0x4d535043 && crate::version::readable(version)))
     {
         return Err(Error::Invalid);

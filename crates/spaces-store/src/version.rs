@@ -21,6 +21,13 @@ const STEP: i64 = 16;
 /// abilities, 5 replies and changes ([`crate::upgrade`]).
 const READS: i64 = 5;
 
+/// The application ID of a hosted Group's file, from the floor [`CHANGES`] on.
+/// Builds from before it look at this ID and at the base, never at the floor.
+/// They know only [`HOSTED_BEFORE`], so they refuse the file.
+pub(crate) const HOSTED: i64 = 0x4d53_5448;
+const HOSTED_BEFORE: i64 = 0x4d53_5447;
+const CHANGES: i64 = 5;
+
 /// The file's base (with the rights mark) and floor.
 pub(crate) fn read(db: &Connection) -> Result<(i64, i64)> {
     split(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?)
@@ -29,6 +36,18 @@ pub(crate) fn read(db: &Connection) -> Result<(i64, i64)> {
 /// Whether a Group file of this `user_version` is one this build reads.
 pub(crate) fn readable(version: i64) -> bool {
     split(version).is_ok_and(|(base, floor)| (1..=5).contains(&base) && floor <= READS)
+}
+
+/// Whether this is a hosted Group's file, in a format this build reads.
+pub(crate) fn hosted(db: &Connection) -> Result<bool> {
+    let (base, floor) = read(db)?;
+    let before = floor < CHANGES;
+    let id = if before { HOSTED_BEFORE } else { HOSTED };
+    Ok(app(db)? == id && readable(base + STEP * floor))
+}
+
+pub(crate) fn app(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("PRAGMA application_id", [], |r| r.get(0))?)
 }
 
 fn split(version: i64) -> Result<(i64, i64)> {
@@ -57,10 +76,13 @@ pub(crate) fn current(db: &Connection) -> Result<bool> {
     Ok(read(db)?.1 == READS)
 }
 
-/// Raise the floor to this build's, keeping the base. Call it in the
-/// transaction that makes the format.
+/// Raise the floor to this build's, keeping the base, and give a hosted file
+/// its new ID. Call it in the transaction that makes the format.
 pub(crate) fn raise(db: &Connection) -> Result<()> {
     let (base, _) = read(db)?;
+    if app(db)? == HOSTED_BEFORE {
+        db.execute_batch(&format!("PRAGMA application_id={HOSTED};"))?;
+    }
     write(db, base, READS)
 }
 

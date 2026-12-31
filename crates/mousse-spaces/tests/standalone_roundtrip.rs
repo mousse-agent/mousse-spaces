@@ -111,7 +111,7 @@ impl Keys {
         self.serve(addr, root, Default::default()).await
     }
 
-    /// A server from before Stage W: no `unbounded-v1` echo (tests only).
+    /// A server from before Stage W, and before replies and changes.
     async fn start_legacy(&self, root: &Path) -> Running {
         self.serve_with(
             "127.0.0.1:0".parse().unwrap(),
@@ -151,7 +151,7 @@ impl Keys {
         .unwrap()
         .with_live_limits(live);
         let server = if legacy {
-            server.without_unbounded_echo()
+            server.before_changes()
         } else {
             server
         };

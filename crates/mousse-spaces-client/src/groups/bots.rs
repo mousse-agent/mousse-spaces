@@ -1059,6 +1059,10 @@ fn truncate(row: &mut Value, fits: impl Fn(&Value) -> Result<bool>) -> Result<()
 /// replies may be in flight at once.
 const RECEIPTS: i64 = 1024;
 
+/// Instead of the digest of a reply that an app from before messages could
+/// change kept: it didn't say all that a retry says now.
+const EARLIER: [u8; 32] = [0; 32];
+
 /// One reply's journal row: its outline (never its text) while in flight, and
 /// only a small receipt once it has a final outcome.
 struct Saved {
@@ -1197,6 +1201,15 @@ fn hold(
     Ok(())
 }
 
+/// Drop the row of a reply that never committed and is not sent again.
+fn forget(db: &rusqlite::Connection, scope: &str, bot: &[u8; 16], op: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM bot_replies WHERE scope=? AND bot=? AND op_id=?",
+        params![scope, bot, op],
+    )?;
+    Ok(())
+}
+
 /// Keep only the receipt of a reply with a final outcome, and prune the
 /// oldest final receipts.
 fn finish(
@@ -1239,7 +1252,8 @@ fn sent(ack: &spaces_client::Ack) -> Value {
 /// answers from its receipt and sends nothing; a retry of one still in flight
 /// reads its status and sends it again only if it never committed. A reply
 /// asks the bots in its `mentions` once per root; a retry rebuilds it with the
-/// same mentions.
+/// same mentions. One that an app from before the update kept ([`EARLIER`])
+/// and that never committed is forgotten: the retry is a new reply.
 pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Reply = object(input)?;
     let bot: [u8; 16] = fixed(&req.bot_id)?;
@@ -1270,7 +1284,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
     let (db, groups) = (&mut profile.db, &profile.groups);
     let prior = saved(db, &req.group_id, &bot, &req.op_id)?;
     if let Some(p) = &prior {
-        if p.channel != channel || p.digest != kept {
+        if p.digest != EARLIER && (p.channel != channel || p.digest != kept) {
             return Err(crate::Failure("id_conflict"));
         }
         if let Some(seq) = p.seq {
@@ -1278,13 +1292,11 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         }
     }
     let mut conn = BotConn::open(groups, &req.group_id, &key).await?;
-    let draft = match prior {
+    let unsent = match prior {
+        None => None,
         Some(p) => {
-            let record = p.draft.ok_or(STORAGE)?;
-            let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
-            let draft = conn.client().rebuild_reply(outline, channel, &req.text)?;
             let status = loop {
-                match conn.client().reply_status(&draft).await {
+                match conn.client().status_of(p.message).await {
                     Ok(answer) => break answer,
                     Err(e) => conn = conn.again(groups, &req.group_id, &key, e).await?,
                 }
@@ -1300,8 +1312,18 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
                     finish(db, &req.group_id, &bot, &req.op_id, &ack, true)?;
                     return Ok(sent(&ack));
                 }
-                ReplyStatus::NotCommitted => draft,
+                ReplyStatus::NotCommitted if p.digest == EARLIER => {
+                    forget(db, &req.group_id, &bot, &req.op_id)?;
+                    None
+                }
+                ReplyStatus::NotCommitted => Some(p.draft.ok_or(STORAGE)?),
             }
+        }
+    };
+    let draft = match unsent {
+        Some(record) => {
+            let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
+            conn.client().rebuild_reply(outline, channel, &req.text)?
         }
         None => {
             let draft = conn
@@ -1348,10 +1370,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
                     | "question_removed"
                     | "question_answered"
             ) {
-                db.execute(
-                    "DELETE FROM bot_replies WHERE scope=? AND bot=? AND op_id=?",
-                    params![req.group_id, bot, req.op_id],
-                )?;
+                forget(db, &req.group_id, &bot, &req.op_id)?;
             }
             Err(failure)
         }

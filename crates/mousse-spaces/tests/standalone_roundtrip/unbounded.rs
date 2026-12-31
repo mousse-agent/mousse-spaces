@@ -118,14 +118,12 @@ async fn a_server_without_the_echo_gets_no_send_over_32_mentions() {
         person.transmit(&draft).await.err(),
         Some(Error::UpdateRequired)
     ));
-    // Nothing was sent and the connection still works; the draft keeps its
-    // record for a later retry.
-    assert_eq!(person.list(&newest(general)).await.unwrap().head, 0);
+    // The connection still works; the draft keeps its record for a later retry.
     let back = person
         .restore_draft(&draft.record(), general, "Too many")
         .unwrap();
     assert_eq!(back.mentions().len(), 33);
-    // 32 still go as before.
+    // 32 still go as before, and nothing went before them.
     let fine = person
         .prepare_mentioning(
             general,
