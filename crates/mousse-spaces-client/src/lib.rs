@@ -366,7 +366,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 131] = [
+pub const CAPABILITIES: [&str; 132] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
