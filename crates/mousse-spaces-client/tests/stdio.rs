@@ -2525,7 +2525,7 @@ async fn a_bots_desktop_answers_the_words_that_stand() {
     let words = State::Words(words);
     let edit = writer.sign_change(channel, [7; 16], now, post.wrote, words, &long);
     let edit = writer.change(&edit.unwrap(), &long).await;
-    let Ok(Outcome::Saved(edited)) = edit else {
+    let Ok((Outcome::Saved(edited), _)) = edit else {
         panic!("not saved");
     };
     let on = json!({"groupId":handle,"botId":bot,"channelId":hex::encode(channel),
@@ -2580,7 +2580,7 @@ async fn a_bots_desktop_answers_the_words_that_stand() {
     assert_eq!(going_on["result"], checked["result"], "{going_on}");
     let remove = writer.sign_change(channel, [8; 16], now, edited.wrote, State::Removed, "");
     let removed = writer.change(&remove.unwrap(), "").await;
-    assert!(matches!(removed, Ok(Outcome::Saved(_))));
+    assert!(matches!(removed, Ok((Outcome::Saved(_), _))));
     let late = p.call("groups.bots.reply", &reply("four", &on, &more));
     assert_eq!(late["error"], "question_removed");
     assert_eq!(row(&mut p), Value::Null);
@@ -3132,7 +3132,7 @@ async fn a_late_event_for_an_own_message_adds_no_unread() {
     assert_eq!(send(&mut p, "own-2")["result"]["sequence"], "2");
     let mina_key = key(3);
     let mut mina = e.open(&mina_key, g.group).await.unwrap();
-    assert_eq!(mina.read_to(g.general, None, 2).await.unwrap().0, 2);
+    assert_eq!(mina.read_to(g.general, None, 2).await.unwrap().at, 2);
     events_until(&mut p, is_message("2"));
     assert_eq!(unread_everywhere(&mut p, &target), [0, 0, 0]);
 
@@ -10299,16 +10299,22 @@ async fn a_watch_answers_first_and_then_does_what_it_owes() {
     let told = events_until(&mut p, |e| e["reason"] == "uncapped").pop();
     assert_eq!(told.unwrap()["uncapped"], both);
 
+    // Two watches one right after the other are each told.
+    for watched in [(); 2].map(|()| reply_past_events(&mut p, "groups.watch", &watch)) {
+        let told = events_until(&mut p, |e| e["reason"] == "uncapped").pop();
+        assert_eq!(told.unwrap()["watchId"], watched["result"]["watchId"]);
+    }
+
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
 
-/// Only an older copy of the server has a removed message back, and a watch
-/// from no place can't tell. It looks at all of them in one request, after
-/// its answer, and sends no removal that is still in.
+/// Only a server restored from a copy has a removed message back. One that
+/// wasn't says so in the answer to a watch, also to an app that has no place:
+/// whatever a device removed, its watches ask for nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_watch_from_no_place_sends_no_removal_that_is_still_in() {
+async fn a_watch_looks_at_no_removal_while_the_server_lost_nothing() {
     let root = tempfile::tempdir().unwrap();
     let g = atlas_with_jo(root.path());
     let store = Service::open(root.path()).unwrap();
@@ -10350,7 +10356,7 @@ async fn a_watch_from_no_place_sends_no_removal_that_is_still_in() {
         assert_eq!(removed["result"]["state"], "saved", "{removed}");
     }
     for _ in 0..2 {
-        assert_eq!(asked(&mut p).await, (first, after + 1));
+        assert_eq!(asked(&mut p).await, (first, after));
     }
     close(p);
     stop.send(()).unwrap();

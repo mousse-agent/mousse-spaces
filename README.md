@@ -579,6 +579,14 @@ run of the server that gave it out. If the server was restored from a copy, it
 doesn't know that run or never got as far, and answers `reset`: the device
 reads its lists again.
 
+The app keeps that place, but the device keeps things of its own: how far it
+read a channel, what it removed there, how far it searched it. It saves each
+together with the place that came in the same answer, and a watch names those
+places too. So the server also notices that it was restored when the app has
+no place or an old one. Then only its word on reading counts, and the device
+removes again what is back. If it knows all the places, nothing was lost and
+nothing is looked at.
+
 `send` key 8 carries the context of a message, and `read.advance` key 3 the
 message whose replies were read. Each member has a place in the main list and
 one under each message whose replies count for them: they wrote it, wrote
@@ -608,10 +616,12 @@ The server notes the version a check passed with. The answer to it is taken
 even when the words change afterwards, because the act is done. The bot's
 message then says that its question changed.
 
-A bot's place in its questions names runs of the server too: the last ones,
-and fewer the further back they are. A server restored from a copy goes on
-after the last question that the place and the copy both have, and says so
-(`reset`), since the numbers after it are given out once more.
+A bot's place in its questions names runs of the server too, each with the
+last number it gave out: the last runs, and fewer the further back they are. A
+server restored from a copy goes on after the last question that the place and
+the copy both have, and says so (`reset`), since the numbers after it are given
+out once more. Where the bot began (key 4) is found the same way, and nothing
+before it is a question to this bot.
 
 An edit starts no bot. A bot that an edit takes out of a question stays out.
 Who was asked under a root stays known when the reply that asked is removed,

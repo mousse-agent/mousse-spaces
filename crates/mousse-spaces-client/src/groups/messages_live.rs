@@ -54,6 +54,13 @@ impl Room {
         self.loopback.serve(at, store, key(2).public_key()).await
     }
 
+    /// A copy of what the server has, made while it is stopped.
+    fn copy(&self) -> tempfile::TempDir {
+        let copy = tempfile::tempdir().unwrap();
+        copy_into(self.data.path(), copy.path());
+        copy
+    }
+
     async fn person(&self, endpoint: &Endpoint, n: u8) -> Person {
         let root = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -586,8 +593,7 @@ async fn a_restored_server_costs_nobody_a_message() {
     let early = now["place"].clone();
     drop(watch);
     stopped(running).await;
-    let copy = tempfile::tempdir().unwrap();
-    copy_into(room.data.path(), copy.path());
+    let copy = room.copy();
 
     // What the copy doesn't have.
     let running = room.serve(room.data.path(), at).await;
@@ -601,45 +607,143 @@ async fn a_restored_server_costs_nobody_a_message() {
         mina.says(text, named.clone()).await;
     }
     assert_eq!(notes.turn(&mut mina).await, ["Two?", "Three?"]);
-    jo.ask(Operation::Open, json!({})).await.unwrap();
-    assert_eq!(jo.unread().await.0, 0);
-    let (now, watch) = jo.watch(None).await;
-    let late = now["place"].clone();
-    drop(watch);
+    // Each reads further than the copy goes. Jo's app keeps no place, and
+    // Mina's only the early one, which the copy knows.
+    for who in [&mut mina, &mut jo] {
+        who.ask(Operation::Open, json!({})).await.unwrap();
+        assert_eq!(who.unread().await.0, 0);
+    }
     stopped(running).await;
 
     let running = room.serve(copy.path(), at).await;
     assert_eq!(mina.message(&slip).await["text"], "By mistake");
     let (reply, watch) = mina.watch(Some(&early)).await;
-    assert!(reply.get("reset").is_none(), "nothing tells Mina's app");
+    assert_eq!(reply["reset"], true);
     assert!(mina.message(&slip).await.get("removed").is_some());
     assert_eq!(mina.message(&kept).await["text"], "Kept");
     drop(watch);
 
     let remove = json!({"messageId": both, "opId": op(4), "createdAt": 1000});
     mina.ask(Operation::MessagesRemove, remove).await.unwrap();
-    let (reply, watch) = jo.watch(Some(&late)).await;
+    let (reply, watch) = jo.watch(None).await;
     assert_eq!(reply["reset"], true);
     assert!(jo.message(&other).await.get("removed").is_some());
-    // Numbered as the server counts now, or each later watch looked again.
-    for id in [&other, &both] {
-        let raw = hex::decode(id.as_str().unwrap()).unwrap();
-        let kept = "SELECT clock FROM removals WHERE message=? AND NOT again";
-        let kept: i64 = (jo.profile.db)
-            .query_row(kept, [raw], |r| r.get(0))
-            .unwrap();
-        assert_eq!(jo.message(id).await["clock"], kept.to_string());
-    }
+    // It is settled: a later watch has nothing to look at.
+    let again = "SELECT count(*) FROM removals WHERE again";
+    let again = jo.profile.db.query_row(again, [], |r| r.get(0));
+    assert_eq!(again, Ok(0));
     assert!(notes.turn(&mut mina).await.is_empty());
     let unread = jo.unread().await.0.as_u64().unwrap();
     mina.says("Four?", named.clone()).await;
     mina.says("Five", json!({})).await;
     assert_eq!(jo.unread().await.0, unread + 2);
+    let unread = mina.unread().await.0.as_u64().unwrap();
+    jo.says("Six", json!({})).await;
+    assert_eq!(mina.unread().await.0, unread + 1);
     assert_eq!(notes.turn(&mut mina).await, ["Four?"]);
-    mina.says("Six?", named).await;
-    assert_eq!(notes.turn(&mut mina).await, ["Six?"]);
+    mina.says("Seven?", named).await;
+    assert_eq!(notes.turn(&mut mina).await, ["Seven?"]);
     assert!(notes.turn(&mut mina).await.is_empty());
     drop(watch);
+    stopped(running).await;
+}
+
+/// A message was removed, and then one copy of the server's file after another
+/// is put back: from before the message, and from before its removal. The app
+/// has no place, so only what the device keeps can tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_message_stays_removed_whichever_copies_are_put_back() {
+    let room = Room::new();
+    let running = room.serve(room.data.path(), None).await;
+    let endpoint = running.0.clone();
+    let at = endpoint.address.loopback();
+    let mut mina = room.person(&endpoint, MINA).await;
+    mina.says("Hello", json!({})).await;
+    stopped(running).await;
+    let without = room.copy();
+
+    let running = room.serve(room.data.path(), at).await;
+    let slip = mina.says("By mistake", json!({})).await["messageId"].clone();
+    stopped(running).await;
+    let with = room.copy();
+
+    let running = room.serve(room.data.path(), at).await;
+    let remove = json!({"messageId": slip, "opId": op(1), "createdAt": 1000});
+    mina.ask(Operation::MessagesRemove, remove).await.unwrap();
+    stopped(running).await;
+    for copy in [&without, &with, &with, &without, &with] {
+        let data = tempfile::tempdir().unwrap();
+        copy_into(copy.path(), data.path());
+        let running = room.serve(data.path(), at).await;
+        let (reply, watch) = mina.watch(None).await;
+        assert_eq!(reply["reset"], true);
+        let now = mina.message(&slip).await;
+        let there = copy.path() == with.path();
+        assert_eq!(now.get("removed").is_some(), there, "{now}");
+        drop(watch);
+        stopped(running).await;
+    }
+}
+
+/// Three devices of Jo's: one opened the channel, one marked it as read, and
+/// one searched it. That is all each has kept, and enough to notice that the
+/// server was restored from a copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whatever_a_device_kept_of_a_channel_shows_that_the_server_was_restored() {
+    let room = Room::new();
+    let running = room.serve(room.data.path(), None).await;
+    let endpoint = running.0.clone();
+    let at = endpoint.address.loopback();
+    let mut mina = room.person(&endpoint, MINA).await;
+    mina.says("One", json!({})).await;
+    stopped(running).await;
+    let copy = room.copy();
+
+    let running = room.serve(room.data.path(), at).await;
+    mina.says("Two", json!({})).await;
+    let mut opened = room.person(&endpoint, JO).await;
+    opened.ask(Operation::Open, json!({})).await.unwrap();
+    let mut marked = room.person(&endpoint, JO).await;
+    let read = marked.ask(Operation::MessagesRead, json!({"sequence": "2"}));
+    read.await.unwrap();
+    let mut searched = room.person(&endpoint, JO).await;
+    let Profile { db, groups, .. } = &mut searched.profile;
+    let mut client = super::connect(groups, &searched.handle).await.unwrap();
+    let me = client.member();
+    super::transfer_scan::sync(
+        &mut client,
+        db,
+        &searched.handle,
+        me,
+        room.general,
+        &["Two"],
+    )
+    .await
+    .unwrap();
+    drop(client);
+    stopped(running).await;
+
+    let running = room.serve(copy.path(), at).await;
+    for (device, name) in [
+        (&mut opened, "opened"),
+        (&mut marked, "marked"),
+        (&mut searched, "searched"),
+    ] {
+        let (reply, watch) = device.watch(None).await;
+        assert_eq!(reply["reset"], true, "{name}");
+        assert_eq!(device.unread().await.0, 1, "{name}");
+        drop(watch);
+    }
+    let general = &room.general;
+    let found = super::transfer_scan::find_map(
+        &searched.profile.db,
+        &searched.handle,
+        general,
+        "Two",
+        &hex::decode(&room.mina).unwrap().try_into().unwrap(),
+        Some,
+    );
+    assert!(found.unwrap().is_none(), "it is of a message that is gone");
     stopped(running).await;
 }
 
@@ -846,6 +950,9 @@ async fn a_server_from_before_the_update_is_only_looked_at_and_left() {
         let answer = answer.map_err(|e| e.code());
         assert_eq!(answer, Err("server_update_required"), "{input}");
     }
+    let watch = json!({"groupId": group, "channelIds": [channel]}).to_string();
+    let watched = mina.profile.watch(&watch).await.map_err(|e| e.code());
+    assert_eq!(watched.err(), Some("server_update_required"));
     assert_eq!((rows(&mina.profile.db), rows(&server)), before);
     let works = mina.profile.request(Operation::Features, &look).await;
     assert_eq!(works.unwrap()["methods"], json!(["groups.features"]));

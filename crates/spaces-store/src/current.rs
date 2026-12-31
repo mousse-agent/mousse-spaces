@@ -365,7 +365,7 @@ impl Session<'_> {
             }
             Ok(Listing {
                 parent,
-                clock: stream::clock(db, channel)?,
+                place: stream::here(db, channel, 0)?,
                 head,
                 floor,
                 from: if older { from } else { floor + 1 },
@@ -397,7 +397,7 @@ impl Session<'_> {
                 }
             }
             Ok(Got {
-                clock: stream::clock(db, channel)?,
+                place: stream::here(db, channel, 0)?,
                 messages: page.messages,
                 more,
             })

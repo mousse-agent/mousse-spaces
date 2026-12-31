@@ -11,10 +11,10 @@ use crate::{
     current::{counter, integer, read, Fill, MOST},
     read_state, retention, unread, Connection, Error, Id, Principal, Result, Session,
 };
-use rusqlite::{params, OptionalExtension, TransactionBehavior::Deferred};
+use rusqlite::{params, OptionalExtension, ToSql, TransactionBehavior::Deferred};
 use spaces_core::wire::{
     bots,
-    messages::{Changes, Place, Read, Watched},
+    messages::{Changes, Place, Read, Since, Watched},
 };
 
 /// Name this opening of a Group's file, for as long as it is open.
@@ -52,22 +52,31 @@ pub(crate) fn stamp(db: &Connection, message: Id) -> Result<()> {
 }
 
 fn tick(db: &Connection, message: Id) -> Result<()> {
-    db.execute(
-        "INSERT INTO channel_clock SELECT channel,1 FROM messages WHERE id=?
-         ON CONFLICT(channel) DO UPDATE SET clock=clock+1",
-        [message],
-    )?;
-    db.execute(
-        "UPDATE messages SET clock=(SELECT c.clock FROM channel_clock c
-            WHERE c.channel=messages.channel) WHERE id=?",
-        [message],
-    )?;
-    db.execute(
-        "INSERT INTO channel_runs SELECT m.channel,r.name,m.clock FROM messages m,temp.run r
-         WHERE m.id=? ON CONFLICT(channel,run) DO NOTHING",
-        [message],
-    )?;
+    let channel = "SELECT channel FROM messages WHERE id=?";
+    let channel = db.query_row(channel, [message], |r| r.get(0)).optional()?;
+    if let Some(channel) = channel {
+        db.execute(
+            "UPDATE messages SET clock=? WHERE id=?",
+            params![next(db, channel)?, message],
+        )?;
+    }
     Ok(())
+}
+
+/// The next clock of `channel`, given out by this run.
+fn next(db: &Connection, channel: Id) -> Result<i64> {
+    let clock: i64 = db.query_row(
+        "INSERT INTO channel_clock VALUES(?,1)
+         ON CONFLICT(channel) DO UPDATE SET clock=clock+1 RETURNING clock",
+        [channel],
+        |r| r.get(0),
+    )?;
+    db.execute(
+        "INSERT INTO channel_runs SELECT ?,name,? FROM temp.run
+         WHERE true ON CONFLICT(channel,run) DO NOTHING",
+        params![channel, clock],
+    )?;
+    Ok(clock)
 }
 
 pub(crate) fn clock(db: &Connection, channel: Id) -> Result<u64> {
@@ -119,45 +128,54 @@ pub(crate) fn asked(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Where the list of questions to bots is now. It names the last runs, and of
-/// those before them fewer the further back they are.
+/// Where the list of questions to bots is now. It names the last runs, of
+/// those before them fewer the further back they are, and the first.
 pub(crate) fn questions(db: &Connection) -> Result<bots::Place> {
-    let mut run = db.prepare_cached("SELECT run FROM mention_runs WHERE n=?")?;
-    let newest: Option<i64> = db.query_row("SELECT max(n) FROM mention_runs", [], |r| r.get(0))?;
+    let newest: i64 = db.query_row("SELECT max(n) FROM mention_runs", [], |r| r.get(0))?;
     let mut place = bots::Place::from(asked_head(db)?);
     let mut back = 0;
-    while let Some(n) = newest.map(|n| n - back).filter(|n| *n > 0) {
-        place.runs.push(run.query_row([n], |r| r.get(0))?);
+    loop {
+        let n = (newest - back).max(1);
+        place.runs.extend(asked_by(db, "n", n)?);
+        if n == 1 {
+            return Ok(place);
+        }
         back = if back < 16 { back + 1 } else { back * 2 };
     }
-    Ok(place)
 }
+
+/// The last number that was given to a question.
+const ASKED: &str = "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='mentions'),0)";
 
 fn asked_head(db: &Connection) -> Result<u64> {
-    let head = "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='mentions'),0)";
-    counter(db.query_row(head, [], |r| r.get(0))?)
+    counter(db.query_row(ASKED, [], |r| r.get(0))?)
 }
 
-/// The last question of `place` that this server has too: where the newest run
-/// that both know ended here. Before all runs the numbers are the same. A
-/// place without names is taken as it is.
+/// The run whose column `by` is `key`, and the last number it gave out.
+fn asked_by(db: &Connection, by: &str, key: impl ToSql) -> Result<Option<(Id, u64)>> {
+    let run = format!(
+        "SELECT r.run,coalesce((SELECT n.seq-1 FROM mention_runs n WHERE n.n=r.n+1),({ASKED}))
+         FROM mention_runs r WHERE r.{by}=?"
+    );
+    let run = db
+        .prepare_cached(&run)?
+        .query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    run.map(|(run, last)| Ok((run, counter(last)?))).transpose()
+}
+
+/// The last question of `place` that this server has too: as far as a run went
+/// both here and there. A place without names is taken as it is.
 pub(crate) fn shared(db: &Connection, place: &bots::Place) -> Result<u64> {
-    let head = asked_head(db)?;
-    if place.runs.is_empty() {
-        return Ok(place.cursor.min(head));
+    let mut both = match place.runs.is_empty() {
+        true => asked_head(db)?,
+        false => 0,
+    };
+    for (run, there) in &place.runs {
+        let here = asked_by(db, "run", run)?.map_or(0, |(_, last)| last);
+        both = both.max(here.min(*there));
     }
-    let head = integer(head)?;
-    let first = "SELECT coalesce(min(seq)-1,?) FROM mention_runs";
-    let mut last: i64 = db.query_row(first, [head], |r| r.get(0))?;
-    let mut end = db.prepare_cached(
-        "SELECT coalesce((SELECT n.seq-1 FROM mention_runs n WHERE n.n=r.n+1),?)
-         FROM mention_runs r WHERE r.run=?",
-    )?;
-    for run in &place.runs {
-        let end = end.query_row(params![head, run], |r| r.get(0)).optional()?;
-        last = last.max(end.unwrap_or(0));
-    }
-    Ok(place.cursor.min(counter(last)?))
+    Ok(place.cursor.min(both))
 }
 
 /// The newest move of the reader's places in `channel`.
@@ -169,6 +187,13 @@ fn moved(db: &Connection, actor: &Principal, channel: Id) -> Result<u64> {
         .prepare_cached("SELECT max(moved) FROM read_places WHERE member=? AND channel=?")?
         .query_row(params![id, channel], |r| r.get(0))?;
     counter(moved.unwrap_or(0))
+}
+
+/// Where `channel` is, for a reader whose places moved up to `reads`.
+pub(crate) fn here(db: &Connection, channel: Id, reads: u64) -> Result<Place> {
+    let clock = clock(db, channel)?;
+    let run = run(db, channel, clock)?;
+    Ok(Place { run, clock, reads })
 }
 
 /// What a device has not heard of in a channel.
@@ -184,28 +209,36 @@ pub struct News {
 }
 
 impl Session<'_> {
-    /// Where a device goes on in `channel`: at its own `place`, or now if it
-    /// has none, or one this server never got to.
-    pub fn watch(&self, channel: Id, place: Option<Place>, now: u64) -> Result<Watched> {
+    /// Where `channel` is, to keep beside something kept of it.
+    pub fn place(&self, channel: Id) -> Result<Place> {
         self.transaction(Deferred, |db, actor| {
             actor.channel(db, channel)?;
-            let reset = match place {
-                Some(place) => !known(db, channel, place)?,
-                None => false,
-            };
+            here(db, channel, 0)
+        })
+    }
+
+    /// Where a device goes on in a channel: at its own place, or now if it has
+    /// none, or if it ever had one that this server didn't get to.
+    pub fn watch(&self, since: &Since, now: u64) -> Result<Watched> {
+        let channel = since.channel;
+        self.transaction(Deferred, |db, actor| {
+            actor.channel(db, channel)?;
+            let mut reset = false;
+            for place in since.place.iter().chain(&since.had) {
+                reset |= !known(db, channel, *place)?;
+            }
+            // From here on this run has a name of its own in the channel, or a
+            // later copy would take this place for one of its own.
+            if reset {
+                next(db, channel)?;
+            }
             let moved = moved(db, &actor, channel)?;
-            let place = match place.filter(|_| !reset) {
+            let here = here(db, channel, moved)?;
+            let place = match since.place.filter(|_| !reset) {
                 // Places a restored server doesn't have are told anew.
                 Some(place) if place.reads > moved => Place { reads: 0, ..place },
                 Some(place) => place,
-                None => {
-                    let clock = clock(db, channel)?;
-                    Place {
-                        run: run(db, channel, clock)?,
-                        clock,
-                        reads: moved,
-                    }
-                }
+                None => here,
             };
             let read = match &actor {
                 Principal::Person { id, .. } => read_state::place(db, *id, channel, None)?,
@@ -214,6 +247,7 @@ impl Session<'_> {
             Ok(Watched {
                 channel,
                 place,
+                now: here,
                 head: counter(retention::head(db, channel)?)?,
                 floor: retention::floor(db, channel, now)?,
                 read,

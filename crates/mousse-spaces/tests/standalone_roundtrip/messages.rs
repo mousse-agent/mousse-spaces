@@ -37,7 +37,7 @@ pub(super) async fn change(client: &mut Client<'_>, post: &Post, state: State, t
     let id = change_id(post, text);
     let (target, now) = (post.wrote.clone(), now().unwrap());
     let signed = client.sign_change(post.channel, id, now, target, state, text);
-    match client.change(&signed.unwrap(), text).await.unwrap() {
+    match client.change(&signed.unwrap(), text).await.unwrap().0 {
         Outcome::Saved(post) => *post,
         other => panic!("{other:?}"),
     }
@@ -244,11 +244,13 @@ async fn what_one_device_read_is_read_on_the_others() {
     assert_eq!(watched[0].read, None);
     assert_eq!(counts(&mut j, general, 0).await, (1, 2));
 
-    assert_eq!(j.read_to(general, None, 4).await.unwrap(), (4, Some(0)));
+    let read = j.read_to(general, None, 4).await.unwrap();
+    assert_eq!((read.at, read.unread), (4, Some(0)));
     let (parent, seq, unread, place) = moved(&mut open).await;
     assert_eq!((parent, seq, unread), (None, 4, None));
     let id = Some(question.id());
-    assert_eq!(j.read_to(general, id, 2).await.unwrap(), (2, Some(1)));
+    let read = j.read_to(general, id, 2).await.unwrap();
+    assert_eq!((read.at, read.unread), (2, Some(1)));
     let (parent, seq, unread, _) = moved(&mut open).await;
     assert_eq!((parent, seq, unread), (id, 2, Some(1)));
     assert_eq!(counts(&mut j, general, 4).await, (0, 1));

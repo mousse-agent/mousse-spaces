@@ -789,6 +789,7 @@ fn retire(
         "baselines",
         "names",
         "removals",
+        "heard",
     ] {
         tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
     }

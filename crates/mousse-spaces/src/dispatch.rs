@@ -1590,7 +1590,7 @@ impl Engine {
                         f.finish()?;
                         let place = session.advance_read(channel, parent, seq)?;
                         *read_member = Some(place.member);
-                        let mut reply = vec![(1, Uint(place.seq))];
+                        let mut reply = vec![(1, Uint(place.seq)), (3, Bytes(place.here.encode()))];
                         reply.extend(place.unread.map(|n| (2, Uint(n))));
                         pack(reply)
                     }

@@ -222,11 +222,22 @@ impl BotClient<'_> {
     /// reads it before anything else, persists it, and invokes only on mentions
     /// after it. Earlier mentions are catch-up context, never invocations.
     pub async fn mention_head(&mut self) -> Result<Place> {
-        Ok(self.feed(Place::default(), 0, false).await?.head)
+        Ok(self.feed(Place::default(), None, 0, false).await?.head)
     }
 
-    async fn feed(&mut self, after: Place, limit: u64, bots: bool) -> Result<Feed> {
-        let ask = Ask { after, limit, bots };
+    async fn feed(
+        &mut self,
+        after: Place,
+        start: Option<Place>,
+        limit: u64,
+        bots: bool,
+    ) -> Result<Feed> {
+        let ask = Ask {
+            after,
+            limit,
+            bots,
+            start,
+        };
         let feed = self.transport.exchange(bots::FEED, ask.encode(), "ok");
         Ok(Feed::decode(feed.await?, &ask)?)
     }
@@ -235,14 +246,20 @@ impl BotClient<'_> {
     /// with `bots` other bots too, each with the person's message its chain
     /// began with.
     ///
-    /// Runners invoke only on live mentions: after the head they recorded at
-    /// first start, and from senders they have authorized locally. The feed
-    /// is replayable: the same mention comes back for any earlier place,
+    /// Runners invoke only on live mentions: after `start`, the head they
+    /// recorded at first start, and from senders they have authorized locally.
+    /// A server that was restored from a copy finds both in its own list. The
+    /// feed is replayable: the same mention comes back for any earlier place,
     /// including after a reconnect, always with the words of now, until its
     /// message is removed or no longer names this bot. Persist the place of
     /// the last handled one ([`Mentions::place`]).
-    pub async fn mentions(&mut self, after: impl Into<Place>, bots: bool) -> Result<Mentions> {
-        let feed = self.feed(after.into(), bots::MOST, bots).await?;
+    pub async fn mentions(
+        &mut self,
+        after: impl Into<Place>,
+        start: Option<Place>,
+        bots: bool,
+    ) -> Result<Mentions> {
+        let feed = self.feed(after.into(), start, bots::MOST, bots).await?;
         let mut rows = Vec::with_capacity(feed.rows.len());
         for row in feed.rows {
             let root = match row.root {

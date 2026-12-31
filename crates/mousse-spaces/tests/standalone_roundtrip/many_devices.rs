@@ -196,7 +196,7 @@ async fn a_dozen_bots_are_asked_and_everyone_live_hears_each_answer() {
         runners.push(endpoint.open_bot(key, crowd.group).await.unwrap());
     }
     for (n, runner) in runners.iter_mut().enumerate() {
-        let asked = runner.mentions(0, false).await.unwrap();
+        let asked = runner.mentions(0, None, false).await.unwrap();
         assert_eq!(asked.rows.len(), 1, "bot {n}");
         let answer = runner
             .prepare_reply(crowd.general, &format!("Bot {n} here"), vec![], None)

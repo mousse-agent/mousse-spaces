@@ -1190,10 +1190,17 @@ impl Profile {
             -- first time this one opens the profile (`groups/bots.rs`).
             UPDATE bot_replies SET digest=zeroblob(32)
                 WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='removals');
+            -- Where a channel was when what is kept of it was read, and what
+            -- this device removed there, which may be back if `again`
+            -- (`groups/restored.rs`).
+            CREATE TABLE IF NOT EXISTS heard (
+                scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
+                run BLOB NOT NULL CHECK(length(run)=16), clock INTEGER NOT NULL,
+                PRIMARY KEY(scope,channel,run)
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS removals (
                 scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
-                message BLOB NOT NULL CHECK(length(message)=16),
-                record BLOB NOT NULL, clock INTEGER NOT NULL,
+                message BLOB NOT NULL CHECK(length(message)=16), record BLOB NOT NULL,
                 again INTEGER NOT NULL CHECK(again IN (0,1)),
                 PRIMARY KEY(scope,message)
             ) STRICT;

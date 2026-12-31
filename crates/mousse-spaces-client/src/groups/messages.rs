@@ -3,10 +3,10 @@
 //! always the message as it stands now, so an app replaces and never merges.
 use super::{
     awaiting_baseline, connect, counter, directory, files, fixed, hosted, object, outbox, present,
-    Binding, Profile,
+    restored, Binding, Profile,
 };
 use crate::{Failure, Operation, Result, FRAME, FULL, INVALID};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use spaces_client::{
@@ -18,7 +18,7 @@ use spaces_core::{
         body::CONTINUATION,
         change::{Reference, State, Words},
         context::Everyone,
-        messages::{At, List, Place, Watched, MAX_IDS},
+        messages::{At, List, Place, MAX_IDS},
         reactions::valid_emoji,
     },
     Id,
@@ -357,7 +357,7 @@ async fn show(
     let mut out = json!({
         "groupId": group,
         "channelId": hex::encode(ask.channel),
-        "clock": page.clock.to_string(),
+        "clock": page.place.clock.to_string(),
         "head": page.head.to_string(),
         "from": page.from.to_string(),
         "to": page.to.to_string(),
@@ -459,26 +459,29 @@ async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
         out["repliesTo"] = page.unread.iter().map(hex::encode).collect();
     }
     if ask.parent.is_none() {
-        seen(profile, &group, ask.channel, page.head)?;
+        seen(&mut profile.db, &group, ask.channel, page.head, page.place)?;
     }
     // The first look of a new device at a channel leaves the shared place
     // where it is (owner decision #3).
     if known.is_some() || ask.parent.is_some() {
-        if let Ok((read, _)) = client.read_to(ask.channel, ask.parent, page.to).await {
-            out["maxRead"] = json!(read.to_string());
+        if let Ok(read) = client.read_to(ask.channel, ask.parent, page.to).await {
+            out["maxRead"] = json!(read.at.to_string());
         }
     }
     Ok(out)
 }
 
-/// This device saw the main list of a channel up to `seq`.
-fn seen(profile: &Profile, group: &str, channel: Id, seq: u64) -> Result<()> {
-    profile.db.execute(
+/// This device saw the main list of a channel, which was at `place`, up to
+/// `seq`.
+fn seen(db: &mut Connection, group: &str, channel: Id, seq: u64, place: Place) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute(
         "INSERT INTO positions VALUES(?,?,?)
          ON CONFLICT(scope,channel) DO UPDATE SET head=max(head,excluded.head)",
         params![group, channel, i64::try_from(seq).map_err(|_| INVALID)?],
     )?;
-    Ok(())
+    restored::heard(&tx, group, channel, place)?;
+    Ok(tx.commit()?)
 }
 
 #[derive(Deserialize)]
@@ -540,7 +543,7 @@ async fn get(profile: &mut Profile, input: &str) -> Result<Value> {
         return Err(INVALID);
     }
     let mut client = connect(&profile.groups, &req.group_id).await?;
-    let (clock, posts) = client.posts(channel, &asked).await?;
+    let (place, posts) = client.posts(channel, &asked).await?;
     let mut messages = Vec::with_capacity(posts.len());
     for post in &posts {
         messages.push(whole(&mut client, post).await?);
@@ -551,7 +554,7 @@ async fn get(profile: &mut Profile, input: &str) -> Result<Value> {
     Ok(json!({
         "groupId": req.group_id,
         "channelId": req.channel_id,
-        "clock": clock.to_string(),
+        "clock": place.clock.to_string(),
         "messages": messages,
         "gone": gone.map(hex::encode).collect::<Vec<_>>(),
     }))
@@ -574,16 +577,16 @@ pub(super) async fn mark(profile: &mut Profile, input: &str) -> Result<Value> {
     let parent = req.parent_id.as_deref().map(fixed).transpose()?;
     let seq = counter(&req.sequence)?;
     let mut client = connect(&profile.groups, &req.group_id).await?;
-    let (read, unread) = client.read_to(channel, parent, seq).await?;
+    let read = client.read_to(channel, parent, seq).await?;
     let mut out = json!({
         "groupId": req.group_id,
         "channelId": req.channel_id,
-        "maxRead": read.to_string(),
-        "unread": unread.unwrap_or(0),
+        "maxRead": read.at.to_string(),
+        "unread": read.unread.unwrap_or(0),
     });
     match req.parent_id {
         Some(parent) => out["parentId"] = json!(parent),
-        None => seen(profile, &req.group_id, channel, read)?,
+        None => seen(&mut profile.db, &req.group_id, channel, read.at, read.place)?,
     }
     Ok(out)
 }
@@ -712,18 +715,14 @@ async fn change(
     }
     let removes = state == State::Removed;
     let signed = client.sign_change(channel, op, created, post.wrote, state, text)?;
-    let outcome = client.change(&signed, text).await?;
+    let (outcome, place) = client.change(&signed, text).await?;
     let (state, post) = match outcome {
         Outcome::Gone { message, removed } => return Ok(gone(message, removed)),
         Outcome::Saved(post) => ("saved", post),
         Outcome::Changed(post) => ("changed", post),
     };
     if removes {
-        profile.db.execute(
-            "INSERT OR REPLACE INTO removals(scope,channel,message,record,clock,again)
-             VALUES(?,?,?,?,?,0)",
-            params![group, channel, id, signed, clock(post.clock)?],
-        )?;
+        restored::removed(&mut profile.db, group, channel, id, &signed, place)?;
     }
     profile.file_checks.signed.remember(group, &post);
     Ok(json!({"state": state, "message": told(&mut client, &post).await?}))
@@ -763,96 +762,6 @@ pub(super) async fn react(profile: &mut Profile, input: &str) -> Result<Value> {
     profile.file_checks.signed.remember(&req.group_id, &post);
     let message = told(&mut client, &post).await?;
     Ok(json!({"groupId": req.group_id, "channelId": req.channel_id, "message": message}))
-}
-
-fn clock(clock: u64) -> Result<i64> {
-    i64::try_from(clock).map_err(|_| INVALID)
-}
-
-/// A watch of a channel goes on from `place`. If the server was restored from
-/// a copy, what this device removed after that place may be back: all of it,
-/// if the app has no place or the server never got to it. In that case the
-/// numbers began again lower, so of what was read only the server's word counts.
-pub(super) fn went_on(
-    profile: &mut Profile,
-    group: &str,
-    place: Option<Place>,
-    on: &Watched,
-) -> Result<()> {
-    let known = place.filter(|_| !on.reset).map(|place| place.clock);
-    let tx = profile.db.transaction()?;
-    tx.execute(
-        "UPDATE removals SET again=1 WHERE scope=? AND channel=? AND clock>?",
-        params![
-            group,
-            on.channel,
-            known.map(clock).transpose()?.unwrap_or(-1)
-        ],
-    )?;
-    if on.reset {
-        tx.execute(
-            "UPDATE positions SET head=? WHERE scope=? AND channel=?",
-            params![clock(on.read.unwrap_or(0))?, group, on.channel],
-        )?;
-        super::transfer_scan::drop_channel(&tx, group, &on.channel)?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-/// Whether something this device removed may be back.
-pub(super) fn may_be_back(profile: &Profile, group: &str) -> Result<bool> {
-    let marked = "SELECT EXISTS(SELECT 1 FROM removals WHERE scope=? AND again)";
-    Ok(profile.db.query_row(marked, [group], |r| r.get(0))?)
-}
-
-/// Look at what may be back, and remove what is. What can't be done now waits
-/// for the next watch.
-pub(super) async fn remove_again(profile: &mut Profile, group: &str) -> Result<()> {
-    let marked: Vec<(Id, Id, Vec<u8>)> = profile
-        .db
-        .prepare(
-            "SELECT channel,message,record FROM removals WHERE scope=? AND again ORDER BY channel",
-        )?
-        .query_map([group], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut client = connect(&profile.groups, group).await?;
-    let channels = marked.chunk_by(|a, b| a.0 == b.0);
-    for part in channels.flat_map(|of_one| of_one.chunks(MAX_IDS)) {
-        let ids: Vec<Id> = part.iter().map(|(_, id, _)| *id).collect();
-        let posts = match client.posts(part[0].0, &ids).await {
-            Ok((_, posts)) => posts,
-            // The channel is gone, or no longer this person's.
-            Err(Error::Denied) => Vec::new(),
-            Err(e) => return Err(e.into()),
-        };
-        for (_, id, record) in part {
-            // Its clock as the server counts now, whoever removed it.
-            let removed = match posts.iter().find(|post| post.id() == *id) {
-                Some(post) if post.said.is_err() => Some(post.clock),
-                Some(_) => match client.change(record, "").await {
-                    Ok(Outcome::Saved(post) | Outcome::Changed(post)) => Some(post.clock),
-                    // No longer this person's to remove.
-                    Ok(Outcome::Gone { .. })
-                    | Err(Error::Denied | Error::Conflict | Error::Request) => None,
-                    Err(e) => return Err(e.into()),
-                },
-                // Not kept there any more.
-                None => None,
-            };
-            match removed {
-                Some(at) => profile.db.execute(
-                    "UPDATE removals SET again=0,clock=? WHERE scope=? AND message=?",
-                    params![clock(at)?, group, id],
-                )?,
-                None => profile.db.execute(
-                    "DELETE FROM removals WHERE scope=? AND message=?",
-                    params![group, id],
-                )?,
-            };
-        }
-    }
-    Ok(())
 }
 
 /// Leave out of a live message what a frame has no room for.

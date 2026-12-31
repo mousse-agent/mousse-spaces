@@ -97,7 +97,7 @@ async fn forty_mentions_commit_once_and_reach_every_reader_and_bot() {
     for (_, n) in &bots {
         let bot_key = key(*n);
         let mut bot = e.open_bot(&bot_key, group).await.unwrap();
-        let rows = bot.mentions(0, false).await.unwrap().rows;
+        let rows = bot.mentions(0, None, false).await.unwrap().rows;
         assert_eq!(rows.len(), 1, "bot {n}");
         assert_eq!(rows[0].post.said.as_ref().unwrap().bots, ids);
     }
@@ -288,8 +288,13 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
         let asked_key = key(*n);
         let mut asked = e.open_bot(&asked_key, group).await.unwrap();
         // A bot that did not ask for bots' mentions pages past them.
-        assert!(asked.mentions(0, false).await.unwrap().rows.is_empty());
-        let rows = asked.mentions(0, true).await.unwrap().rows;
+        assert!(asked
+            .mentions(0, None, false)
+            .await
+            .unwrap()
+            .rows
+            .is_empty());
+        let rows = asked.mentions(0, None, true).await.unwrap().rows;
         assert_eq!(rows.len(), 1, "bot {n}");
         let row = &rows[0];
         assert_eq!(
@@ -334,7 +339,7 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
     let (_, n) = bots.last().unwrap();
     let last_key = key(*n);
     let mut asked = e.open_bot(&last_key, group).await.unwrap();
-    let rows = asked.mentions(0, false).await.unwrap().rows;
+    let rows = asked.mentions(0, None, false).await.unwrap().rows;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].post.id(), all.id());
     let said = rows[0].post.said.as_ref().unwrap();

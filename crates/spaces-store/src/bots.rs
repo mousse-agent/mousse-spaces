@@ -237,16 +237,19 @@ impl BotSession<'_> {
         })
     }
 
-    /// Questions to this bot after `ask.after`, oldest first, in channels it
-    /// reads now, each as it stands now and at most `room` bytes of them. One
-    /// that was removed or no longer names it is left out. A server restored
-    /// from a copy goes on after the last question that both have.
+    /// Questions to this bot after `ask.after` and `ask.start`, oldest first,
+    /// in channels it reads now, each as it stands now and at most `room`
+    /// bytes of them. One that was removed or no longer names it is left out.
+    /// A server restored from a copy goes on after the last question that
+    /// both have.
     pub fn feed(&self, ask: &Ask, room: usize, now: u64) -> Result<Feed> {
         self.0.transaction(Deferred, |db, actor| {
             let Principal::Bot(bot) = actor else {
                 return Err(Denied.into());
             };
             let after = stream::shared(db, &ask.after)?;
+            let start = ask.start.as_ref().map(|start| stream::shared(db, start));
+            let from = after.max(start.transpose()?.unwrap_or(0));
             let channels = actor
                 .channels(db)?
                 .into_iter()
@@ -260,7 +263,7 @@ impl BotSession<'_> {
                  WHERE x.bot=?1 AND x.seq>?2 AND NOT x.dropped AND (?3 OR x.caller IS NULL)
                     AND NOT m.removed AND NOT r.removed ORDER BY x.seq",
             )?;
-            let mut rows = q.query(params![bot, current::integer(after)?, ask.bots])?;
+            let mut rows = q.query(params![bot, current::integer(from)?, ask.bots])?;
             let mut out: Vec<Asked> = Vec::new();
             let mut left = room;
             while (out.len() as u64) < ask.limit {

@@ -20,10 +20,11 @@ pub const MOST: u64 = 12;
 pub struct Place {
     /// The number of the last question.
     pub cursor: u64,
-    /// The random names of the server's runs that gave out the numbers up to
-    /// here, and far back only some. A server restored from a copy finds the
-    /// last one that it knows too. Empty in a place from before the update.
-    pub runs: Vec<Id>,
+    /// The random names of the server's runs that gave out the numbers, each
+    /// with its last number, and far back only some. A server restored from a
+    /// copy finds how far it went the same way. Empty in a place from before
+    /// the update.
+    pub runs: Vec<(Id, u64)>,
 }
 
 /// Most names in a [`Place`].
@@ -38,39 +39,51 @@ impl From<u64> for Place {
 
 impl Place {
     pub fn encode(&self) -> Vec<u8> {
-        pack(vec![
-            (1, Uint(self.cursor)),
-            (2, bytes(&self.runs.concat())),
-        ])
+        let mut runs = Vec::with_capacity(self.runs.len() * 24);
+        for (run, last) in &self.runs {
+            runs.extend_from_slice(run);
+            runs.extend_from_slice(&last.to_be_bytes());
+        }
+        pack(vec![(1, Uint(self.cursor)), (2, Bytes(runs))])
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let mut f = Fields::decode(raw)?;
         let cursor = count(&mut f, 1)?;
         let runs = f.bytes(2)?;
         f.finish()?;
-        let (runs, rest) = runs.as_chunks::<16>();
+        let (runs, rest) = runs.as_chunks::<24>();
         ensure(rest.is_empty() && runs.len() <= RUNS)?;
-        let runs = runs.to_vec();
+        let runs = runs.iter().map(|raw| {
+            let run = raw[..16].try_into().map_err(|_| super::Invalid)?;
+            let last = raw[16..].try_into().map_err(|_| super::Invalid)?;
+            Ok((run, u64::from_be_bytes(last)))
+        });
+        let runs = runs.collect::<Result<_>>()?;
         Ok(Self { cursor, runs })
     }
 }
 
 /// [`FEED`]: 1 the place to go on from, 2 most rows, 3 other bots' questions
-/// too. With no rows the answer is only where the list is now.
+/// too, 4 where the bot began. With no rows the answer is only where the list
+/// is now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ask {
     pub after: Place,
     pub limit: u64,
     pub bots: bool,
+    /// Nothing before it is a question to this bot, whatever `after` says.
+    pub start: Option<Place>,
 }
 
 impl Ask {
     pub fn encode(&self) -> Vec<u8> {
-        pack(vec![
+        let mut fields = vec![
             (1, bytes(&self.after.encode())),
             (2, Uint(self.limit)),
             (3, Uint(self.bots.into())),
-        ])
+        ];
+        fields.extend(self.start.as_ref().map(|start| (4, bytes(&start.encode()))));
+        pack(fields)
     }
     pub fn decode(body: &[u8]) -> Result<Self> {
         let mut f = Fields::decode(body)?;
@@ -78,6 +91,9 @@ impl Ask {
             after: Place::decode(&f.bytes(1)?)?,
             limit: count(&mut f, 2)?,
             bots: flag(&mut f, 3)?,
+            start: optional_bytes(&mut f, 4)?
+                .map(|raw| Place::decode(&raw))
+                .transpose()?,
         };
         f.finish()?;
         ensure(ask.limit <= MOST)?;

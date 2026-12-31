@@ -61,6 +61,7 @@ mod receipts;
 mod requests;
 #[cfg(test)]
 mod requests_live;
+mod restored;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -79,7 +80,10 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use spaces_client::{Ahead, ChannelSummary, Client, GroupDirectory};
 use spaces_core::{
-    wire::{messages::Place, MAX},
+    wire::{
+        messages::{Place, Since},
+        MAX,
+    },
     Id,
 };
 use std::time::{Duration, Instant};
@@ -1266,7 +1270,7 @@ pub(crate) async fn settle_abilities(profile: &mut Profile, group: &str) -> (boo
 /// Do what [`Owed::Removals`] says. Bounded: what is left goes with the next
 /// watch.
 pub(crate) async fn settle_removals(profile: &mut Profile, group: &str) {
-    let again = messages::remove_again(profile, group);
+    let again = restored::remove_again(profile, group);
     let _ = tokio::time::timeout(Duration::from_secs(10), again).await;
 }
 
@@ -1320,11 +1324,11 @@ pub(crate) async fn start_watch(
         return Err(INVALID);
     }
     let place = |raw: &String| Place::decode(&hex::decode(raw).ok()?).ok();
-    let from = channels
+    let mut from = channels
         .iter()
         .map(|id| match req.places.remove(&hex::encode(id)) {
-            Some(raw) => Ok((*id, Some(place(&raw).ok_or(INVALID)?))),
-            None => Ok((*id, None)),
+            Some(raw) => Ok(Since::from((*id, Some(place(&raw).ok_or(INVALID)?)))),
+            None => Ok(Since::from((*id, None))),
         })
         .collect::<Result<Vec<_>>>()?;
     // A place of a channel that isn't watched.
@@ -1359,11 +1363,16 @@ pub(crate) async fn start_watch(
             None
         }
     };
+    for since in &mut from {
+        since.had = restored::had(&profile.db, &req.group_id, since.channel)?;
+    }
     let connected = connect_anew(&profile.groups, &req.group_id).await;
     let mut client = match connected {
         Ok(client) => client,
         Err(f) => return Err(refused(profile, &req.group_id, f).await),
     };
+    // Before anything is written there.
+    up_to_date(&client)?;
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.
     let echoes = client.supports_private();
@@ -1408,9 +1417,7 @@ pub(crate) async fn start_watch(
             item
         })
         .collect();
-    for ((_, place), on) in from.iter().zip(&watched) {
-        messages::went_on(profile, &req.group_id, *place, on)?;
-    }
+    restored::watched(&mut profile.db, &req.group_id, &watched)?;
     let mut reply = json!({"groupId":req.group_id,"channels":listed,
         "revision":subscription.revision().to_string()});
     if has_private {
@@ -1441,7 +1448,7 @@ pub(crate) async fn start_watch(
         reply["uncapped"] = gates((false, false));
     }
     let mut owed = Vec::new();
-    if messages::may_be_back(profile, &req.group_id)? {
+    if restored::may_be_back(profile, &req.group_id)? {
         owed.push(Owed::Removals {
             group: req.group_id.clone(),
         });

@@ -290,6 +290,7 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
         after: Default::default(),
         limit: 12,
         bots: true,
+        start: None,
     };
     let feed = |n| g.bot(n).feed(&ask, ROOM, T).unwrap();
     let asked = |n| -> Vec<(u64, u64, Option<u8>)> {
@@ -347,7 +348,7 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
     assert_eq!(both.reactions, [of_jo("👀"), of_jo("✅")]);
 
     // It goes on where it was, and a device hears only what comes now.
-    let place = jo.watch(g.general, None, T).unwrap().place;
+    let place = jo.watch(&(g.general, None).into(), T).unwrap().place;
     let raw = g.says(JO, 20, T, "Printed");
     assert_eq!(jo.send(&raw, T).unwrap().seq, 11);
     let news = jo.news(g.general, place, ROOM, T).unwrap().unwrap();

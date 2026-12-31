@@ -832,13 +832,12 @@ impl RemoteSession<'_> {
         self.0.change(signed, words, now)
     }
     /// See [`Session::watch`].
-    pub fn watch(
-        &self,
-        channel: Id,
-        place: Option<messages::Place>,
-        now: u64,
-    ) -> Result<messages::Watched> {
-        self.0.watch(channel, place, now)
+    pub fn watch(&self, since: &messages::Since, now: u64) -> Result<messages::Watched> {
+        self.0.watch(since, now)
+    }
+    /// See [`Session::place`].
+    pub fn place(&self, channel: Id) -> Result<messages::Place> {
+        self.0.place(channel)
     }
     /// See [`Session::news`].
     pub fn news(

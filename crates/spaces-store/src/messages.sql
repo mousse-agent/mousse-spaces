@@ -44,12 +44,13 @@ CREATE TABLE channel_runs (
 ) STRICT, WITHOUT ROWID;
 
 -- The same for the numbers of the questions to bots (`mentions`). `n` counts
--- the runs without a gap.
+-- the runs without a gap. The first stands for all from before the update.
 CREATE TABLE mention_runs (
     n INTEGER PRIMARY KEY,
     run BLOB NOT NULL UNIQUE CHECK(length(run)=16),
     seq INTEGER NOT NULL CHECK(seq>0)
 ) STRICT;
+INSERT INTO mention_runs VALUES(1,zeroblob(16),1);
 
 -- What retention deleted: the last number, and each message's receipt.
 CREATE TABLE IF NOT EXISTS channel_floor (

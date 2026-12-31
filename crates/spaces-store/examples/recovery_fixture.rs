@@ -115,6 +115,7 @@ fn may_ask(bot: &BotSession<'_>, id: Id) -> Option<bool> {
         after: Default::default(),
         limit: 12,
         bots: false,
+        start: None,
     };
     let rows = bot.feed(&ask, ROOM, spaces_client_now()).ok()?.rows;
     Some(rows.iter().find(|m| m.question.id == id)?.allowed)

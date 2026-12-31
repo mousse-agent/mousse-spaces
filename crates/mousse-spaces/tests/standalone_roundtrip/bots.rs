@@ -121,7 +121,7 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .acknowledge()
         .await
         .unwrap();
-    let seen = bot.mentions(start.clone(), false).await.unwrap().rows;
+    let seen = bot.mentions(start.clone(), None, false).await.unwrap().rows;
     assert_eq!(seen.len(), 1);
     assert!(seen[0].cursor > start.cursor);
     assert_eq!(seen[0].post.id(), ask.id());
@@ -144,20 +144,25 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .await
         .unwrap();
     let mut other = e.open_bot(&notes_key, g.group).await.unwrap();
-    assert!(other.mentions(0, false).await.unwrap().rows.is_empty());
-    let asked = other.mentions(0, true).await.unwrap().rows;
+    assert!(other
+        .mentions(0, None, false)
+        .await
+        .unwrap()
+        .rows
+        .is_empty());
+    let asked = other.mentions(0, None, true).await.unwrap().rows;
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].post.id(), reply.id());
     assert_eq!(asked[0].post.wrote.bot, Some(build));
     let root = asked[0].root.as_ref().unwrap();
     assert_eq!((root.id(), root.wrote.member), (ask.id(), jo_id));
     // Read again from the start: the same row and cursor.
-    let again = other.mentions(0, true).await.unwrap().rows;
+    let again = other.mentions(0, None, true).await.unwrap().rows;
     assert_eq!(again[0].cursor, asked[0].cursor);
 
     let page = person.list(&newest(g.general)).await.unwrap();
     assert_eq!(page.posts.last().unwrap().wrote.bot, Some(build));
-    let after = bot.mentions(seen[0].cursor, false).await.unwrap();
+    let after = bot.mentions(seen[0].cursor, None, false).await.unwrap();
     assert!(after.rows.is_empty());
     // The head counts Notes's invocation too.
     assert_eq!(after.head.cursor, again[0].cursor);
@@ -204,7 +209,7 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .await
         .unwrap();
     assert_eq!(resent, first);
-    let asked = other.mentions(0, true).await.unwrap().rows;
+    let asked = other.mentions(0, None, true).await.unwrap().rows;
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[1].root.as_ref().unwrap().id(), ask2.id());
 
@@ -244,7 +249,10 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .command([6; 16], Action::RemoveBot(build))
         .await
         .unwrap();
-    assert!(matches!(bot.mentions(0, false).await, Err(Error::Denied)));
+    assert!(matches!(
+        bot.mentions(0, None, false).await,
+        Err(Error::Denied)
+    ));
     assert!(e.open_bot(&build_key, g.group).await.is_err());
     server.shutdown().await;
 }
@@ -437,7 +445,7 @@ async fn bot_history_and_mentions_start_after_the_retention_floor() {
     let e = &server.endpoint;
     let mut b = e.open_bot(&bot_key, group).await.unwrap();
     // The expired mention never reaches the bot, even before a purge.
-    assert!(b.mentions(0, false).await.unwrap().rows.is_empty());
+    assert!(b.mentions(0, None, false).await.unwrap().rows.is_empty());
     let mut person = e.open(&mina, group).await.unwrap();
     let fresh = person.prepare(general, "Fresh").unwrap();
     person
@@ -701,7 +709,7 @@ async fn a_bot_answers_a_question_only_as_it_stands() {
     let jo = key(4);
     let mut jo = g.server.endpoint.open(&jo, g.group).await.unwrap();
     let first = g.ask(&mut jo, 0, "Print the poster", None).await;
-    let seen = g.bot(0).await.mentions(0, false).await.unwrap().rows;
+    let seen = g.bot(0).await.mentions(0, None, false).await.unwrap().rows;
     assert_eq!(
         (words(&seen[0].post), seen[0].version()),
         ("Print the poster", None)
@@ -716,7 +724,7 @@ async fn a_bot_answers_a_question_only_as_it_stands() {
 
     // The same row has the new words. What passed the check before is taken,
     // also when the words change once more.
-    let again = g.bot(0).await.mentions(0, false).await.unwrap().rows;
+    let again = g.bot(0).await.mentions(0, None, false).await.unwrap().rows;
     assert_eq!(again.len(), 1);
     assert_eq!(
         (again[0].cursor, words(&again[0].post)),
@@ -737,7 +745,7 @@ async fn a_bot_answers_a_question_only_as_it_stands() {
     let answer = page.posts.iter().find(|p| p.id() == answer).unwrap();
     let question = answer.question.unwrap();
     assert_eq!((question.message, question.changed), (first.id(), true));
-    let now = g.bot(0).await.mentions(0, false).await.unwrap().rows;
+    let now = g.bot(0).await.mentions(0, None, false).await.unwrap().rows;
     assert!(now[0].answered);
     let on = version(first.id(), now[0].version());
     let twice = g.reply(0, "Printed", vec![], &on).await;
@@ -753,7 +761,7 @@ async fn a_bot_asked_in_replies_answers_there_and_not_once_it_is_removed() {
     let mut jo = g.server.endpoint.open(&jo, g.group).await.unwrap();
     let topic = say(&mut jo, g.general, "The poster", None).await;
     let question = g.ask(&mut jo, 0, "Is it printed?", Some(topic.id())).await;
-    let asked = g.bot(0).await.mentions(0, false).await.unwrap().rows;
+    let asked = g.bot(0).await.mentions(0, None, false).await.unwrap().rows;
     assert_eq!(asked[0].post.parent, Some(topic.id()));
     // An answer in the main list to a question that stands elsewhere.
     let on = to(question.id());
@@ -781,7 +789,7 @@ async fn a_bot_asked_in_replies_answers_there_and_not_once_it_is_removed() {
     let left = g
         .bot(0)
         .await
-        .mentions(asked[0].cursor, false)
+        .mentions(asked[0].cursor, None, false)
         .await
         .unwrap();
     assert!(left.rows.is_empty() && left.head.cursor > asked[0].cursor);
@@ -801,7 +809,7 @@ async fn a_bot_asked_by_a_bot_is_bound_to_the_words_of_the_person() {
         .reply(0, "Which red?", vec![g.bots[1]], &on)
         .await
         .unwrap();
-    let asked = g.bot(1).await.mentions(0, true).await.unwrap().rows;
+    let asked = g.bot(1).await.mentions(0, None, true).await.unwrap().rows;
     assert_eq!((asked.len(), asked[0].post.id()), (1, asking));
     let first = asked[0].root.as_ref().unwrap();
     assert_eq!(
@@ -815,7 +823,7 @@ async fn a_bot_asked_by_a_bot_is_bound_to_the_words_of_the_person() {
     g.check(1, &on).await.unwrap();
     let blue = g.reword(&mut jo, 0, &root, "Order blue paper").await;
     assert_eq!(g.check(1, &on).await, Err(Error::QuestionChanged));
-    let again = g.bot(1).await.mentions(0, true).await.unwrap().rows;
+    let again = g.bot(1).await.mentions(0, None, true).await.unwrap().rows;
     assert_eq!((again.len(), again[0].version()), (1, blue.version()));
     // The reply that asked it goes, and it with it.
     let (_, mut found) = jo.posts(g.general, &[asking]).await.unwrap();
@@ -825,7 +833,7 @@ async fn a_bot_asked_by_a_bot_is_bound_to_the_words_of_the_person() {
     assert!(g
         .bot(1)
         .await
-        .mentions(0, true)
+        .mentions(0, None, true)
         .await
         .unwrap()
         .rows

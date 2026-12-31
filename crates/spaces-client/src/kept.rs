@@ -388,7 +388,12 @@ impl<'a, K: SpaceSigner + ?Sized> Client<'a, K> {
     pub(crate) async fn sign_in_again(&mut self) -> Result<()> {
         let again = self.again.ok_or(Error::Transport)?;
         self.transport.home = None;
+        let had_all = self.transport.server_changes;
         *self = again.sign_in().await?;
+        // Whoever asks looked at the old one. The server may be older now.
+        if had_all {
+            self.whole_messages()?;
+        }
         Ok(())
     }
 }

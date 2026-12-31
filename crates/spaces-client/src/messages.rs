@@ -16,7 +16,7 @@ use spaces_core::{
         mentions,
         messages::{
             self as wire, At, Content, Current, Get, Got, List, Listing, Partial, Place, Question,
-            Replies, Watched, MAX_IDS, WATCH_PART,
+            Replies, Since, Watched, MAX_IDS, WATCH_PART,
         },
         reactions::valid_emoji,
         Fields, Hash, SpaceSigner,
@@ -237,7 +237,8 @@ impl Post {
 pub struct Page {
     /// The message whose replies these are.
     pub parent: Option<Id>,
-    pub clock: u64,
+    /// Where the channel is with everything here in it.
+    pub place: Place,
     pub head: u64,
     pub floor: u64,
     /// Every message of this list with a number in `from..=to` is here.
@@ -267,6 +268,16 @@ pub enum Outcome {
     /// This message, the target or the chosen reply, is removed or no longer
     /// kept. Nothing was written.
     Gone { message: Id, removed: bool },
+}
+
+/// How far a member has read a list ([`Client::read_to`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Read {
+    pub at: u64,
+    /// How much is unread there, if that list counts for them.
+    pub unread: Option<u64>,
+    /// Where the channel is with everything read in it.
+    pub place: Place,
 }
 
 impl Draft {
@@ -346,7 +357,7 @@ pub(crate) async fn page(on: &mut impl Reader, ask: &List) -> Result<Page> {
     }
     Ok(Page {
         parent: page.parent,
-        clock: page.clock,
+        place: page.place,
         head: page.head,
         floor: page.floor,
         from: page.from,
@@ -360,17 +371,17 @@ pub(crate) async fn page(on: &mut impl Reader, ask: &List) -> Result<Page> {
     })
 }
 
-/// Messages by their IDs, as far as each fits, and the channel's clock before
-/// them.
+/// Messages by their IDs, as far as each fits, and where the channel was
+/// before them.
 pub(crate) async fn by_id(
     on: &mut impl Reader,
     channel: Id,
     ids: &[Id],
-) -> Result<(u64, Vec<Post>)> {
+) -> Result<(Place, Vec<Post>)> {
     if ids.is_empty() || ids.len() > MAX_IDS {
         return Err(Error::Limit);
     }
-    let mut clock = None;
+    let mut place = None;
     let mut posts = Vec::with_capacity(ids.len());
     let mut left = ids;
     loop {
@@ -379,14 +390,14 @@ pub(crate) async fn by_id(
             messages: left.to_vec(),
         };
         let got = Got::decode(on.ask(wire::GET, ask.encode()).await?)?;
-        let clock = *clock.get_or_insert(got.clock);
+        let place = *place.get_or_insert(got.place);
         for m in got.messages {
             let at = left.iter().position(|id| *id == m.id);
             left = &left[at.ok_or(Error::Invalid)? + 1..];
             posts.push(Post::verify(on.group(), channel, m)?);
         }
         if !got.more || left.is_empty() {
-            return Ok((clock, posts));
+            return Ok((place, posts));
         }
     }
 }
@@ -445,15 +456,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     /// Messages of `channel` by their IDs (1 to [`MAX_IDS`]), in the order
-    /// asked, and the channel's clock before them. One that is left out is no
+    /// asked, and where the channel was before them. One that is left out is no
     /// longer kept, or never was in this channel.
-    pub async fn posts(&mut self, channel: Id, ids: &[Id]) -> Result<(u64, Vec<Post>)> {
+    pub async fn posts(&mut self, channel: Id, ids: &[Id]) -> Result<(Place, Vec<Post>)> {
         self.whole_messages()?;
-        let (clock, mut posts) = by_id(self, channel, ids).await?;
+        let (place, mut posts) = by_id(self, channel, ids).await?;
         for post in &mut posts {
             self.complete(post).await?;
         }
-        Ok((clock, posts))
+        Ok((place, posts))
     }
 
     /// Read what a message is missing.
@@ -545,7 +556,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     /// Send a change ([`Self::sign_change`]), with the new words of an edit.
-    pub async fn change(&mut self, signed: &[u8], text: &str) -> Result<Outcome> {
+    /// What became of it, and where the channel is since.
+    pub async fn change(&mut self, signed: &[u8], text: &str) -> Result<(Outcome, Place)> {
         self.whole_messages()?;
         let (change, _) = Change::verify(signed)?;
         let (channel, message) = (change.channel, change.target.message);
@@ -568,12 +580,13 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         channel: Id,
         message: Id,
         answer: Fields,
-    ) -> Result<Outcome> {
+    ) -> Result<(Outcome, Place)> {
         let whole = |m: Box<Current>| -> Result<_> {
             ensure(m.id == message)?;
             Ok(Box::new(Post::verify(self.group, channel, *m)?))
         };
-        let mut outcome = match wire::Outcome::decode(answer)? {
+        let (outcome, place) = wire::Outcome::decode(answer)?;
+        let mut outcome = match outcome {
             wire::Outcome::Saved(m) => Outcome::Saved(whole(m)?),
             wire::Outcome::Changed(m) => Outcome::Changed(whole(m)?),
             wire::Outcome::Gone { message, removed } => Outcome::Gone { message, removed },
@@ -581,18 +594,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if let Outcome::Saved(post) | Outcome::Changed(post) = &mut outcome {
             self.complete(post).await?;
         }
-        Ok(outcome)
+        Ok((outcome, place))
     }
 
     /// Move this member's place in the main list of `channel`, or in the
-    /// replies to `parent`, forward to `seq`. Where it is now, and how much is
-    /// unread there, if that list counts for them.
-    pub async fn read_to(
-        &mut self,
-        channel: Id,
-        parent: Option<Id>,
-        seq: u64,
-    ) -> Result<(u64, Option<u64>)> {
+    /// replies to `parent`, forward to `seq`.
+    pub async fn read_to(&mut self, channel: Id, parent: Option<Id>, seq: u64) -> Result<Read> {
         self.whole_messages()?;
         let mut fields = vec![(1, bytes(&channel)), (2, Uint(seq))];
         fields.extend(parent.map(|parent| (3, bytes(&parent))));
@@ -602,19 +609,25 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             Uint(n) => Ok(n),
             _ => Err(Error::Invalid),
         });
+        let read = Read {
+            at,
+            unread: unread.transpose()?,
+            place: Place::decode(&f.bytes(3)?)?,
+        };
         f.finish()?;
-        Ok((at, unread.transpose()?))
+        Ok(read)
     }
 
-    /// Watch channels, each from the place this device kept, or from now. The
+    /// Watch channels, each from a place this device kept, or from now. The
     /// Group's changes since `revision` are told again. With `reset` a channel
     /// starts now too: the server is not where the device left it.
     pub async fn watch(
         self,
-        channels: &[(Id, Option<Place>)],
+        channels: &[impl Into<Since> + Clone],
         revision: Option<u64>,
     ) -> Result<(Subscription, Vec<Watched>)> {
         self.whole_messages()?;
+        let channels: Vec<Since> = channels.iter().cloned().map(Into::into).collect();
         let mut transport = self.transport.into_inner();
         let mut request = Id::default();
         let mut from = revision;
@@ -626,7 +639,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             let body = wire::watch(part, from, n < last);
             transport.write(wire::WATCH, request, body).await?;
             let (now, found) = wire::decode_watching(transport.read(request, "ok").await?)?;
-            let asked = part.iter().map(|(id, _)| id);
+            let asked = part.iter().map(|since| &since.channel);
             ensure(found.iter().map(|w| &w.channel).eq(asked) && from.is_none_or(|r| r <= now))?;
             // What changes between two parts is told again.
             from = from.or(Some(now));
