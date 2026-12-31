@@ -198,17 +198,18 @@ trait Runs {
 }
 impl Runs for BotSession<'_> {
     fn questions(&self, after: u64, limit: u64, bots: bool) -> Vec<Asked> {
+        let after = after.into();
         self.feed(&Ask { after, limit, bots }, ROOM, 1)
             .unwrap()
             .rows
     }
     fn head(&self) -> u64 {
         let ask = Ask {
-            after: wire::MAX,
-            limit: 1,
+            after: Default::default(),
+            limit: 0,
             bots: true,
         };
-        self.feed(&ask, ROOM, 1).unwrap().head
+        self.feed(&ask, ROOM, 1).unwrap().head.cursor
     }
     fn list(&self, channel: Id) -> spaces_store::Result<Vec<Current>> {
         let ask = List {
@@ -226,7 +227,7 @@ impl Runs for BotSession<'_> {
 /// Every question, other bots' too.
 fn every() -> Ask {
     Ask {
-        after: 0,
+        after: Default::default(),
         limit: 12,
         bots: true,
     }

@@ -2508,7 +2508,7 @@ async fn a_bots_desktop_answers_the_words_that_stand() {
     let seen = row(&mut p);
     let (_, mut post) = writer.posts(channel, &[ask.id()]).await.unwrap();
     let post = post.remove(0);
-    let want = json!({"cursor":seen["cursor"],"channelId":hex::encode(channel),
+    let want = json!({"cursor":seen["cursor"],"place":seen["place"],"channelId":hex::encode(channel),
         "messageId":hex::encode(ask.id()),"memberId":hex::encode(me),"sequence":"2",
         "text":"Print it","version":"0","parentId":hex::encode(topic.id()),
         "people":[hex::encode(me)],"allowed":true,

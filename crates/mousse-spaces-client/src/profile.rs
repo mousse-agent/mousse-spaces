@@ -1134,7 +1134,7 @@ impl Profile {
             ) STRICT;
             CREATE TABLE IF NOT EXISTS bot_starts (
                 scope TEXT NOT NULL, bot BLOB NOT NULL CHECK(length(bot)=16),
-                start INTEGER NOT NULL CHECK(start>=0),
+                start INTEGER NOT NULL CHECK(start>=0), place BLOB,
                 PRIMARY KEY(scope,bot)
             ) STRICT;
             CREATE TABLE IF NOT EXISTS bot_asks (
@@ -1247,6 +1247,9 @@ impl Profile {
             db.execute_batch(
                 "ALTER TABLE trusted_servers ADD COLUMN network TEXT NOT NULL DEFAULT 'public' CHECK(network IN ('public','private'));",
             )?;
+        }
+        if !crate::groups::has_column(&db, "bot_starts", "place")? {
+            db.execute_batch("ALTER TABLE bot_starts ADD COLUMN place BLOB")?;
         }
         if !crate::groups::has_column(&db, "drafts", "committed")? {
             db.execute_batch("ALTER TABLE drafts ADD COLUMN committed INTEGER")?;

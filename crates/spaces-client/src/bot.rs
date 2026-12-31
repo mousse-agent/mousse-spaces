@@ -8,7 +8,7 @@ use crate::{
 use mousse_net_core::identity::SoftwareKey;
 use spaces_core::{
     wire::{
-        bots::{self, Ask, Asked, Feed, Reply},
+        bots::{self, Ask, Asked, Feed, Place, Reply},
         bytes, count,
         directory::{self, ChannelSummary, Item, PAGE_LIMIT},
         ensure, flag,
@@ -64,10 +64,23 @@ impl Mention {
     }
 }
 
-/// One page of mentions and the newest mention cursor in the Group.
+/// One page of mentions, and where the Group's list of them is now.
 pub struct Mentions {
     pub rows: Vec<Mention>,
-    pub head: u64,
+    pub head: Place,
+    /// The server was restored from a copy that is older than the place asked
+    /// for. The numbers go on where that copy ends.
+    pub reset: bool,
+}
+
+impl Mentions {
+    /// Where to go on once `mention` is handled.
+    pub fn place(&self, mention: &Mention) -> Place {
+        Place {
+            cursor: mention.cursor,
+            runs: self.head.runs.clone(),
+        }
+    }
 }
 
 /// What happened to a reply whose acknowledgement was lost.
@@ -205,31 +218,31 @@ impl BotClient<'_> {
         messages::page(self, ask).await
     }
 
-    /// The newest mention cursor. A runner starting for the first time reads
-    /// it before anything else, persists it, and invokes only on mentions
+    /// Where the list of mentions is now. A runner starting for the first time
+    /// reads it before anything else, persists it, and invokes only on mentions
     /// after it. Earlier mentions are catch-up context, never invocations.
-    pub async fn mention_head(&mut self) -> Result<u64> {
-        Ok(self.mentions(spaces_core::wire::MAX, false).await?.head)
+    pub async fn mention_head(&mut self) -> Result<Place> {
+        Ok(self.feed(Place::default(), 0, false).await?.head)
     }
 
-    /// Who asks this bot after the cursor `after`, oldest first: people, and
+    async fn feed(&mut self, after: Place, limit: u64, bots: bool) -> Result<Feed> {
+        let ask = Ask { after, limit, bots };
+        let feed = self.transport.exchange(bots::FEED, ask.encode(), "ok");
+        Ok(Feed::decode(feed.await?, &ask)?)
+    }
+
+    /// Who asks this bot after the place `after`, oldest first: people, and
     /// with `bots` other bots too, each with the person's message its chain
     /// began with.
     ///
     /// Runners invoke only on live mentions: after the head they recorded at
     /// first start, and from senders they have authorized locally. The feed
-    /// is replayable: the same mention comes back for any earlier cursor,
+    /// is replayable: the same mention comes back for any earlier place,
     /// including after a reconnect, always with the words of now, until its
-    /// message is removed or no longer names this bot. Persist the last
-    /// handled cursor and dedupe by cursor and message ID before invoking.
-    pub async fn mentions(&mut self, after: u64, bots: bool) -> Result<Mentions> {
-        let ask = Ask {
-            after,
-            limit: bots::MOST,
-            bots,
-        };
-        let feed = self.transport.exchange(bots::FEED, ask.encode(), "ok");
-        let feed = Feed::decode(feed.await?, &ask)?;
+    /// message is removed or no longer names this bot. Persist the place of
+    /// the last handled one ([`Mentions::place`]).
+    pub async fn mentions(&mut self, after: impl Into<Place>, bots: bool) -> Result<Mentions> {
+        let feed = self.feed(after.into(), bots::MOST, bots).await?;
         let mut rows = Vec::with_capacity(feed.rows.len());
         for row in feed.rows {
             let root = match row.root {
@@ -249,6 +262,7 @@ impl BotClient<'_> {
         Ok(Mentions {
             rows,
             head: feed.head,
+            reset: feed.reset,
         })
     }
 

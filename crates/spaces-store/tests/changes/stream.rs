@@ -34,12 +34,12 @@ impl Atlas {
         let got = self.person(n).messages(self.general, &ids, ROOM, now);
         got.unwrap().messages[0].replies.as_ref().unwrap().unread
     }
-    fn file(&self) -> PathBuf {
+    pub(super) fn file(&self) -> PathBuf {
         let spaces = self.root.path().join("spaces");
         spaces.join(hex::encode(self.group)).join("space.sqlite")
     }
     /// Stop the server, do something with the Group's file, start it again.
-    fn restart(mut self, meanwhile: impl FnOnce(PathBuf)) -> Self {
+    pub(super) fn restart(mut self, meanwhile: impl FnOnce(PathBuf)) -> Self {
         let elsewhere = tempfile::tempdir().unwrap();
         drop(std::mem::replace(
             &mut self.store,
