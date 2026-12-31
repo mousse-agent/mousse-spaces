@@ -734,3 +734,61 @@ fn a_bot_disabled_with_its_runner_device_is_not_listed_and_takes_no_set() {
     assert_eq!(kept, 1);
     assert!(denied(a.set_limits(JO, a.jo, 63, 1, &[(helper, vec![])])));
 }
+
+/// Past 64 receipts on one device and the replay window, the oldest limits
+/// set's receipt is pruned to a tombstone. Its operation ID stays taken: a
+/// limits set (even the same one) and a mute under it are refused.
+#[test]
+fn a_pruned_limits_receipt_keeps_its_operation_id_taken() {
+    let a = atlas();
+    let sign = |op: Id, action: wire::Action, now: u64| {
+        wire::Mutation {
+            op,
+            revision: Some(a.revision()),
+            action,
+        }
+        .signed(&key(JO), Some(a.group), Some(a.jo), now + 60_000)
+    };
+    let set = |expected: u64, may_ask: Vec<Id>| wire::Action::SetBotLimits {
+        expected,
+        limits: vec![limit(a.build, &may_ask)],
+    };
+    let jo = a.person(JO);
+    let reused = [0xaa; 16];
+    jo.apply_signed(&sign(reused, set(0, vec![a.notes]), AT), AT)
+        .unwrap();
+    // More than ten minutes later, 64 newer sets, each a change, push its
+    // receipt out.
+    let later = AT + 11 * 60_000;
+    for n in 0..64u8 {
+        let mut op = [0xbb; 16];
+        op[0] = n;
+        let may_ask = if n % 2 == 0 { vec![] } else { vec![a.notes] };
+        jo.apply_signed(&sign(op, set(u64::from(n) + 1, may_ask), later), later)
+            .unwrap();
+    }
+    assert_eq!(a.limits(JO).0, 65);
+    let count = |sql: &str| -> i64 {
+        let jo_key = key(JO).public_key();
+        a.file()
+            .query_row(sql, [jo_key.as_bytes().as_slice()], |r| r.get(0))
+            .unwrap()
+    };
+    let kept = "SELECT count(*) FROM bot_limit_receipts WHERE actor=?";
+    assert_eq!(count(kept), 64);
+    let retired = "SELECT count(*) FROM bot_limit_retired WHERE actor=?";
+    assert_eq!(count(retired), 1);
+    assert!(matches!(
+        jo.apply_signed(&sign(reused, set(0, vec![a.notes]), later), later),
+        Err(Policy(Conflict))
+    ));
+    let mute = wire::Action::Mute {
+        channel: a.general,
+        muted: true,
+    };
+    assert!(matches!(
+        jo.apply_signed(&sign(reused, mute, later), later),
+        Err(Policy(Conflict))
+    ));
+    assert_eq!(a.limits(JO).0, 65);
+}
