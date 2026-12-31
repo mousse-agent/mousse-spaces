@@ -4,7 +4,7 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use mousse_spaces_client::{Operation, Profile, CAPABILITIES, CAPABILITIES_V1, FRAME, LIMIT};
+use mousse_spaces_client::{Operation, Owed, Profile, CAPABILITIES, CAPABILITIES_V1, FRAME, LIMIT};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
@@ -14,6 +14,7 @@ use std::{
     sync::mpsc,
     time::Duration,
 };
+use tokio::time::Instant;
 
 const INVALID: &str = "invalid_request";
 const STORAGE: &str = "storage_unavailable";
@@ -324,14 +325,40 @@ async fn serve(
     let mut unwatched: Vec<u64> = Vec::new();
     let delay = test_event_delay();
     let mut joining: Option<Joining> = None;
+    let mut later = Later::default();
     // The last request may still have pieces to come.
     while ids.len() < 65_536 || joining.is_some() {
-        let (generation, data) = tokio::select! {
-            data = incoming.recv() => match data {
-                Some(data) => data?,
-                None => break,
-            },
-            event = queue.next() => {
+        let next = async {
+            tokio::select! {
+                data = incoming.recv() => Next::Request(data),
+                event = queue.next() => Next::Event(event),
+            }
+        };
+        let next = tokio::select! {
+            biased;
+            () = later.overdue() => Next::Owed,
+            next = next => next,
+            () = later.quiet() => Next::Owed,
+        };
+        let (generation, data) = match next {
+            Next::Request(Some(data)) => data?,
+            Next::Request(None) => break,
+            Next::Owed => {
+                if let (Some(p), Some((watch, owed))) = (profile.as_mut(), later.take()) {
+                    if queue.live(watch) {
+                        if let Some(mut event) = p.settle(&owed).await {
+                            event["watchId"] = json!(watch.to_string());
+                            queue.push(watch, event);
+                        }
+                        for ev in p.take_events() {
+                            guarded(dog, &mut writer, &ev)?;
+                        }
+                    }
+                }
+                continue;
+            }
+            Next::Event(event) => {
+                later.waited += 1;
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
                 }
@@ -412,25 +439,17 @@ async fn serve(
                 if version < 2 {
                     Err("unsupported")
                 } else {
-                    let result =
-                        p.watch(input)
-                            .await
-                            .map_err(|e| e.code())
-                            .map(|(mut value, w)| {
-                                next_watch += 1;
-                                value["watchId"] = json!(next_watch.to_string());
-                                queue.open(next_watch, w.group_id());
-                                let task = watches.spawn(forward(w, next_watch, queue.clone()));
-                                running.insert(next_watch, task);
-                                value
-                            });
-                    // Requests that reached this owner's bots while no watch
-                    // ran (a restart) get their cards now, once.
-                    if let Ok(value) = &result {
-                        if let Some(group) = value["groupId"].as_str() {
-                            p.raise_approvals(group, None).await;
-                        }
-                    }
+                    let result = p.start_watch(input).await.map_err(|e| e.code()).map(
+                        |(mut value, w, owed)| {
+                            next_watch += 1;
+                            value["watchId"] = json!(next_watch.to_string());
+                            queue.open(next_watch, w.group_id());
+                            let task = watches.spawn(forward(w, next_watch, queue.clone()));
+                            running.insert(next_watch, task);
+                            later.owe(next_watch, owed);
+                            value
+                        },
+                    );
                     // Hosted Groups raise pass events before the reply to `groups.watch`.
                     for ev in p.take_events() {
                         if version >= 2 {
@@ -599,9 +618,73 @@ async fn serve(
         }
         dog.disarm(startup);
         dog.disarm(generation);
+        later.served();
         while watches.try_join_next().is_some() {}
     }
     Ok(())
+}
+
+/// What the serving loop does next.
+enum Next {
+    Request(Option<io::Result<(u64, Vec<u8>)>>),
+    Event((u64, Value)),
+    Owed,
+}
+
+/// What started watches still owe their Groups, each with its watch. One at a
+/// time is done, once the parent asked nothing for [`QUIET`], so a request
+/// waits for one at most. After [`TURNS`] requests and events one is done
+/// anyway: those that never stop do not hold it off.
+struct Later {
+    owed: std::collections::VecDeque<(u64, Owed)>,
+    /// Requests and events since the last one was done.
+    waited: u32,
+    answered: Instant,
+}
+/// Longer than an app needs between two requests of the same screen: the
+/// desktop took 107 ms while it drew its first channel.
+const QUIET: Duration = Duration::from_millis(300);
+const TURNS: u32 = 16;
+
+impl Default for Later {
+    fn default() -> Self {
+        Self {
+            owed: Default::default(),
+            waited: 0,
+            answered: Instant::now(),
+        }
+    }
+}
+impl Later {
+    /// A newer watch of a Group takes over what an older one still owes it.
+    fn owe(&mut self, watch: u64, owed: Vec<Owed>) {
+        if self.owed.is_empty() {
+            self.waited = 0;
+        }
+        self.owed.retain(|(_, o)| !owed.contains(o));
+        self.owed.extend(owed.into_iter().map(|o| (watch, o)));
+    }
+    fn served(&mut self) {
+        self.waited += 1;
+        self.answered = Instant::now();
+    }
+    /// Resolves when something owed waited long enough.
+    async fn overdue(&self) {
+        if self.owed.is_empty() || self.waited < TURNS {
+            std::future::pending::<()>().await;
+        }
+    }
+    /// Resolves when something is owed and the parent is quiet.
+    async fn quiet(&self) {
+        if self.owed.is_empty() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep_until(self.answered + QUIET).await;
+    }
+    fn take(&mut self) -> Option<(u64, Owed)> {
+        self.waited = 0;
+        self.owed.pop_front()
+    }
 }
 
 /// Soft threshold per watch before queued mention messages also coalesce to
@@ -638,6 +721,9 @@ impl Queue {
     }
     fn open(&self, watch: u64, group: &str) {
         self.lock().live.insert(watch, group.to_owned());
+    }
+    fn live(&self, watch: u64) -> bool {
+        self.lock().live.contains_key(&watch)
     }
     /// End every live watch of `group` as `unwatched`; returns their IDs.
     fn unwatch(&self, group: &str) -> Vec<u64> {

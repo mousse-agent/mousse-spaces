@@ -399,6 +399,15 @@ impl Relay {
         self.answered.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Wait until clients ask nothing more: what a started watch still owes
+    /// its Group is done, and counts for nothing that comes after.
+    pub async fn quiet(&self) {
+        let mut answers = usize::MAX;
+        while std::mem::replace(&mut answers, self.answers()) != answers {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        }
+    }
+
     /// Count the answers of the plan made last from now on, not from the
     /// start of a connection: for one that is kept.
     pub fn count_from_now(&self) {
@@ -433,6 +442,18 @@ impl Relay {
         })
         .await
         .expect("the answer to hold back never came");
+    }
+
+    /// Wait until the connection to cut was closed.
+    pub async fn wait_for_cut(&self) {
+        use std::time::Duration;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while self.plan.lock().unwrap().cut.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the answer to cut at never came");
     }
 
     /// When the held answer came. Fails if there was none.
