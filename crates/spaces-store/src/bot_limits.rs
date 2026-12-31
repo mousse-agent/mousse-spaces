@@ -115,15 +115,16 @@ fn owned(db: &Connection, bot: Id, owner: Id) -> Result<bool> {
     )?)
 }
 
-/// `bot` was ever a bot of this Group, active or not: a limit may name one
-/// that is paused or removed now, which starts only once it is back
-/// (mentions are recorded and delivered only for active bots).
+/// `bot` was ever a bot of this Group, active or not. A limit may name one
+/// that is inactive now: a paused bot starts again once it is active, and
+/// a removed bot's ID stays valid in a limit but never starts (mentions are
+/// recorded and delivered only for active bots).
 fn known(db: &Connection, bot: Id) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?)",
-        [bot],
-        |r| r.get(0),
-    )?)
+    Ok(
+        db.query_row("SELECT EXISTS(SELECT 1 FROM bots WHERE id=?)", [bot], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 /// Raise `owner`'s limits version by one, inside the change that calls for
