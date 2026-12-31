@@ -8493,8 +8493,9 @@ async fn an_owners_rights_read_reads_the_bots_rights_once() {
     assert_eq!(rights["version"], first["version"], "{rights}");
     assert_eq!(rights["agreements"], first["agreements"], "{rights}");
     // The owner's sealed read, then its agreements: the owner stream, the
-    // owner's term on both sides of the policy read, and the policy read.
-    assert_eq!(asked, (0, 55), "asked by one groups.rights.read");
+    // policy read, and the owner's term again. What is
+    // sent together counts once.
+    assert_eq!(asked, (0, 17), "asked by one groups.rights.read");
 
     // The sealed read's connection closes partway: an error, never part of
     // a read.
@@ -8512,7 +8513,7 @@ async fn an_owners_rights_read_reads_the_bots_rights_once() {
     let before = (relay.connections(), relay.answers());
     let current = ask(&mut p, "groups.owner.current", &current_at);
     let asked = (relay.connections() - before.0, relay.answers() - before.1);
-    assert_eq!(asked, (0, 21), "{current}");
+    assert_eq!(asked, (0, 3), "{current}");
     assert!(current["result"].is_object(), "{current}");
     // Its connection closes partway: an error, and the next read is whole.
     relay.cut(3);
@@ -8524,6 +8525,135 @@ async fn an_owners_rights_read_reads_the_bots_rights_once() {
     assert!(again["result"].is_object(), "{again}");
 
     close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// How often an app waits for the server when it opens a Group: what does not
+/// depend on another answer is asked together, on the kept connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_a_group_asks_together() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let (store, g, kim, lee, role) = agreement_group(root.path());
+    let (e, stop, task, relay) = serve_relayed(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let general = hex::encode(g.general);
+    let watched = p.call(
+        "groups.watch",
+        &json!({"groupId":handle,"channelIds":[general]}),
+    );
+    assert!(watched["result"].is_object(), "{watched}");
+    admit_notes(&mut p, &handle, &g, kim, lee, role);
+
+    let group = json!({"groupId":handle});
+    let channel = json!({"groupId":handle,"channelId":general});
+    for (method, at, trips) in [
+        // The policy with the owner's sealed records of their own bot (the
+        // directory, the rights, the records), then the Group as it is now.
+        ("groups.features", &group, 4),
+        ("groups.info", &group, 1),
+        ("groups.channels.info", &channel, 1),
+        ("groups.audience", &channel, 1),
+    ] {
+        // Whatever a first read does once is done before counting.
+        let first = ask(&mut p, method, at)["result"].clone();
+        assert!(first.is_object(), "{method}: {first}");
+        let before = (relay.connections(), relay.answers());
+        let again = ask(&mut p, method, at)["result"].clone();
+        let asked = (relay.connections() - before.0, relay.answers() - before.1);
+        assert_eq!(again, first, "{method}");
+        assert_eq!(asked, (0, trips), "{method}");
+    }
+
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// The Group gets another owner, and the reader becomes an admin, while their
+/// `groups.features` is under way: the policy read before that counts no
+/// more, and their methods are those of the new role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn features_are_of_the_group_after_a_change_while_they_are_read() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let (store, g, kim, lee, role) = agreement_group(root.path());
+    let (e, stop, task, relay) = serve_relayed(store).await;
+    // Mina owns the Group, Kim is the next owner, Lee reads.
+    let mut people = Vec::new();
+    for (device, person) in [(9, 3), (10, 4), (11, 5)] {
+        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap())).path();
+        #[cfg(unix)]
+        protect(dir, 0o700);
+        provision(dir, &e, device, &[(g.group, person)]);
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+        let general = hex::encode(g.general);
+        let watched = p.call(
+            "groups.watch",
+            &json!({"groupId":handle,"channelIds":[general]}),
+        );
+        assert!(watched["result"].is_object(), "{watched}");
+        people.push((p, handle));
+    }
+    let [(mut m, mh), (mut k, kh), (mut l, lh)] = people.try_into().ok().unwrap();
+    admit_notes(&mut m, &mh, &g, kim, lee, role);
+
+    let lists = |features: &Value, method: &str| {
+        let methods = features["result"]["methods"].as_array();
+        let methods = methods.unwrap_or_else(|| panic!("{features}"));
+        methods.iter().any(|m| m == method)
+    };
+    let at = json!({"groupId":lh});
+    let before = ask(&mut l, "groups.features", &at);
+    assert!(lists(&before, "groups.approvals.list"), "{before}");
+    assert!(!lists(&before, "groups.roles.save"), "{before}");
+
+    // Everything of the handover but its commit.
+    let info = ask(&mut m, "groups.info", &json!({"groupId":mh}))["result"].clone();
+    let offer = json!({"groupId":mh,"opId":"offer","expectedRevision":info["revision"],
+        "successorMemberId":hex::encode(kim)});
+    let offered = ask(&mut m, "groups.transfer.offer", &offer);
+    let accept = json!({"groupId":kh,"opId":"accept","expectedRevision":info["revision"],
+        "transferId":offered["result"]["transferId"]});
+    let accepted = ask(&mut k, "groups.transfer.accept", &accept);
+    assert_eq!(accepted["result"]["state"], "accepted", "{accepted}");
+
+    // Lee's policy read is under way: the last answer it needs is held.
+    relay.hold(2, std::time::Duration::from_secs(5));
+    relay.count_from_now();
+    l.write("groups.features", &at);
+    relay.wait_for_hold().await;
+    let commit = json!({"groupId":mh,"opId":"offer"});
+    let committed = ask(&mut m, "groups.transfer.status", &commit);
+    assert_eq!(committed["result"]["state"], "committed", "{committed}");
+    let kim_key = key(4);
+    let mut kim = e.open(&kim_key, g.group).await.unwrap();
+    let admin = Action::SetAdmin {
+        member: lee,
+        admin: true,
+    };
+    kim.command([0x71; 16], admin).await.unwrap();
+    let during = loop {
+        let frame = l.next_frame();
+        if frame.get("re") == Some(&json!(l.1)) {
+            break frame;
+        }
+    };
+    assert!(!lists(&during, "groups.approvals.list"), "{during}");
+    assert!(lists(&during, "groups.roles.save"), "{during}");
+    let after = ask(&mut l, "groups.features", &at);
+    assert!(lists(&after, "groups.approvals.list"), "{after}");
+
+    drop(kim);
+    [m, k, l].into_iter().for_each(close);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

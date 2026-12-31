@@ -662,16 +662,17 @@ pub(super) async fn phone_pending(profile: &mut Profile, input: &str) -> Result<
 /// a server that records bot kinds and keeps roles, and a verified genesis
 /// whose owner signed Local or Keepers (never Unspecified). In keeper mode
 /// only editors, until a verified consent view exists for anyone else.
-pub(super) async fn offered(
-    client: &mut spaces_client::Client<'_, crate::profile::Binding>,
+pub(super) fn offered(
+    client: &spaces_client::Client<'_, crate::profile::Binding>,
+    genesis: Option<&spaces_client::GenesisStatus>,
     editor: bool,
 ) -> bool {
     use spaces_core::wire::genesis::Authority;
     if !client.supports_personal() || !client.supports_roles() {
         return false;
     }
-    match client.genesis_status().await {
-        Ok(Some(g)) if super::authority::owner_verified(&g) => match g.record.authority() {
+    match genesis {
+        Some(g) if super::authority::owner_verified(g) => match g.record.authority() {
             Authority::Local => true,
             Authority::Keepers(_) => editor,
             Authority::Unspecified => false,
@@ -712,13 +713,13 @@ async fn rights_version_on(client: &mut Session<'_>, bot: Id) -> Result<u64> {
 async fn sealed_on(
     client: &mut Session<'_>,
     scope: &str,
+    place: Id,
     seal: SoftwareKey,
 ) -> Result<Vec<Vec<u8>>> {
     if !client.supports_private() {
         return Err(CANNOT_CHECK);
     }
     super::private::enroll_with(&seal, scope, client).await;
-    let place = super::owner_ops::general(client).await?;
     // A read only: no authority confirms anything here.
     let mut io = OwnerIo::new(
         client,
@@ -743,7 +744,8 @@ async fn rights_on(
     if !mine_on(client, me, bot).await? {
         return Err(personal::ACCESS_DENIED);
     }
-    let plains = sealed_on(client, scope, seal?).await?;
+    let place = super::owner_ops::general(client).await?;
+    let plains = sealed_on(client, scope, place, seal?).await?;
     let (version, body) =
         super::personal_rights::latest(&plains, &hex::encode(bot))?.ok_or(CANNOT_CHECK)?;
     // The sealed record and the server's version must be the same one.
@@ -758,7 +760,8 @@ impl Live<'_> {
     async fn sealed(&mut self) -> Result<Vec<Vec<u8>>> {
         let seal = super::private::seal_key(&self.profile.db, &self.scope)?;
         let mut client = connect(&self.profile.groups, &self.scope).await?;
-        sealed_on(&mut client, &self.scope, seal).await
+        let place = super::owner_ops::general(&mut client).await?;
+        sealed_on(&mut client, &self.scope, place, seal).await
     }
 
     /// The owner's own personal bot: its rights version and sealed body,
@@ -820,21 +823,17 @@ impl OwnerRead {
     /// personal bots, from one read of their owner stream on `client`, or
     /// `None` for one with none yet. The caller compares each version with
     /// the server's `personal.rights.version` from the same read it builds
-    /// on (`policy_local`); [`rights_on`] is the same reader with that check
-    /// made on a fresh read.
+    /// on (`policy_local`), as it took `bots` from that read's directory `d`;
+    /// [`rights_on`] is the same reader with both checks made on a fresh read.
     pub(super) async fn sealed(
         self,
         client: &mut Session<'_>,
         scope: &str,
+        d: &spaces_client::GroupDirectory,
         bots: &[Id],
     ) -> Result<Vec<(Id, Option<(u64, personal::Admission)>)>> {
-        let me = member_on(client).await?;
-        for bot in bots {
-            if !mine_on(client, me, *bot).await? {
-                return Err(personal::ACCESS_DENIED);
-            }
-        }
-        let plains = sealed_on(client, scope, self.seal?).await?;
+        let place = super::owner_ops::general_in(d)?;
+        let plains = sealed_on(client, scope, place, self.seal?).await?;
         let mut out = Vec::with_capacity(bots.len());
         for bot in bots {
             out.push((

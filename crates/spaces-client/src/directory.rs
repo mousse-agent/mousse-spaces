@@ -1,4 +1,4 @@
-use crate::{Client, Error, GroupInfo, Id, Result};
+use crate::{Ahead, Client, Error, GroupInfo, Id, Result};
 pub use spaces_core::wire::directory::{
     Bot, ChannelInfo, ChannelSummary, Member, Page, PAGE_LIMIT, ROSTER_PAGE,
 };
@@ -24,7 +24,7 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     /// The most rows of `list` this server gives at once.
-    fn page_limit(&self, list: List) -> u64 {
+    pub(crate) fn page_limit(&self, list: List) -> u64 {
         if self.transport.large_rosters {
             list.page_limit()
         } else {
@@ -63,6 +63,7 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
 
     /// A channel with everyone who has access to it.
     pub async fn channel_info(&mut self, channel: Id) -> Result<ChannelInfo> {
+        self.read_ahead(&[Ahead::Channel(channel)]).await;
         let mut info = self.channel_state(channel).await?;
         if self.transport.large_rosters {
             info.member_ids = self.channel_roster(channel, List::Members).await?;
@@ -159,6 +160,7 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     async fn read_directory(&mut self) -> Result<GroupDirectory> {
+        self.read_ahead(&[Ahead::Directory]).await;
         let settings = self.group_info().await?;
         let channels = self.collect_pages::<ChannelSummary>().await?;
         let members = self.collect_pages::<Member>().await?;

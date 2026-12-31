@@ -430,6 +430,7 @@ async fn verified_step(
             profile: &mut *profile,
             now,
             found: None,
+            seen: Default::default(),
         };
         let a = source.access(handle).await?;
         let v = source.view(handle).await?;
