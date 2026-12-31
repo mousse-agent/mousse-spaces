@@ -60,7 +60,6 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(&format!(
         "CREATE TRIGGER forget_message AFTER DELETE ON messages BEGIN {BESIDE}
             DELETE FROM mentions WHERE message=OLD.id;
-            DELETE FROM reaction_versions WHERE message_id=OLD.id;
             DELETE FROM message_changes WHERE message=OLD.id;
          END;
          CREATE TRIGGER remove_message AFTER UPDATE OF removed ON messages WHEN NEW.removed
@@ -124,10 +123,12 @@ fn older(db: &Connection) -> Result<()> {
     for name in triggers {
         db.execute_batch(&format!("DROP TRIGGER {name};"))?;
     }
-    // A running total for servers that enforced a budget, and digests that
-    // `message_identity` holds too.
+    // A running total for servers that enforced a budget, digests that
+    // `message_identity` holds too, and versions of the reactions alone.
     db.execute_batch(
         "DROP TABLE IF EXISTS usage_total;
+         DROP TABLE IF EXISTS reaction_versions;
+         DROP TABLE IF EXISTS reaction_clock;
          DROP TABLE IF EXISTS purged_file_records;",
     )?;
     Ok(())

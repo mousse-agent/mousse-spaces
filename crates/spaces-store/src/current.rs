@@ -8,8 +8,8 @@ use crate::{
 use rusqlite::{params, OptionalExtension, TransactionBehavior::Deferred};
 use spaces_core::{
     wire::messages::{
-        Answer, At, Content, Current, Got, List, Listing, Partial, Question, Replies, Stated,
-        MAX_UNREAD, ROOM,
+        Answer, At, Content, Current, Got, List, Listing, Partial, Question, Reacted, Replies,
+        Stated, MAX_UNREAD, ROOM,
     },
     Error::Limit,
 };
@@ -401,6 +401,23 @@ impl Session<'_> {
                 messages: page.messages,
                 more,
             })
+        })
+    }
+
+    /// Who reacted to `message`, after the first `skip` of them.
+    pub fn reactions(
+        &self,
+        channel: Id,
+        message: Id,
+        skip: u64,
+        room: usize,
+        now: u64,
+    ) -> Result<Reacted> {
+        self.transaction(Deferred, |db, actor| {
+            actor.channel(db, channel)?;
+            let floor = retention::floor(db, channel, now)?;
+            let m = read(db, &actor, channel, floor, message, false)?;
+            Ok(m.map_or_else(Default::default, |m| Reacted::of(m, skip, room)))
         })
     }
 }

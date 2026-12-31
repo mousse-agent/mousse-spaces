@@ -118,18 +118,13 @@ impl Session<'_> {
         })
     }
 
-    /// The caller's places in the main lists of `channels`.
-    pub fn read_positions(&self, channels: &[Id]) -> Result<(Option<Id>, Vec<u64>)> {
-        self.transaction(TransactionBehavior::Deferred, |db, actor| {
-            let Principal::Person { id: member, .. } = actor else {
-                return Ok((None, vec![0; channels.len()]));
-            };
-            let mut out = Vec::with_capacity(channels.len());
-            for &channel in channels {
-                actor.channel(db, channel)?;
-                out.push(place(db, member, channel, None)?.unwrap_or_default().0);
-            }
-            Ok((Some(member), out))
+    /// The person of this session; `None` for a bot.
+    pub fn person(&self) -> Result<Option<Id>> {
+        self.transaction(TransactionBehavior::Deferred, |_, actor| {
+            Ok(match actor {
+                Principal::Person { id, .. } => Some(id),
+                Principal::Bot(_) => None,
+            })
         })
     }
 }
@@ -184,7 +179,10 @@ mod tests {
         assert_eq!(s_owner.view().unwrap().revision, rev_before);
 
         // Does not leak to Bob.
-        assert_eq!(s_bob.read_positions(&[g.general]).unwrap().1, vec![0]);
+        assert_eq!(
+            s_bob.channel_info(g.general).unwrap().summary.max_read,
+            None
+        );
 
         // Advance Bob then remove Bob -> clears Bob's place.
         assert_eq!(s_bob.advance_read(g.general, None, 1).unwrap().seq, 1);

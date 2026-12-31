@@ -91,7 +91,7 @@ async fn admins_only_posting_and_personal_mutes() {
     let mut admin = e.open(&sam, g.group).await.unwrap();
     assert!(!admin.channel_info(design).await.unwrap().muted);
     // Mute keeps access and messages, and needs access to the channel.
-    assert_eq!(member.history(design, None).await.unwrap().rows.len(), 2);
+    assert_eq!(member.list(&newest(design)).await.unwrap().posts.len(), 2);
     let mut outsider = e.open(&lee, g.group).await.unwrap();
     assert_eq!(
         outsider

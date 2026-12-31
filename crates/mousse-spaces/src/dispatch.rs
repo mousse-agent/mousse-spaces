@@ -384,43 +384,30 @@ impl Live {
 /// Optional features declared by a client in `hello` field 3.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Features {
-    /// The client accepts history pages and live streams after a retention floor.
-    pub(crate) floor: bool,
-    /// The client accepts optional signed message annotations on live `message` events.
-    pub(crate) live_annotations: bool,
     /// The client accepts optional `addedAt` timestamps on `device.list` items.
     pub(crate) device_added_at: bool,
     /// The client pages `device.list` requests (cursor field 3, next field 4).
     pub(crate) device_request_pages: bool,
-    /// The client reads paged visibility changes (`changed` field 9).
-    pub(crate) watch_changes: bool,
     /// Mutual read-sync negotiation (`read.advance`, `maxRead`, `"read"` event).
     pub(crate) read_sync: bool,
     /// The client accepts inactive bot entries (`inactive` field 6) in `group.roster`.
     pub(crate) inactive_bots: bool,
     /// The client may send `reauth` frames on a subscribed socket.
     pub(crate) live_reauth: bool,
-    /// Resumable watch negotiation (optional cursors, revision/read baselines,
-    /// `reset_required`, and channel visibility diffs).
-    pub(crate) watch_resume: bool,
     /// PENDING architecture review (D7): the client reads a bot's signed
     /// kind (roster bot key 7, `right.read` key 8).
     pub(crate) personal: bool,
     /// The client reads the `private` live event (`private-v0`).
     pub(crate) private: bool,
-    /// The client reads the `reaction` live event (`reactions-v1`).
-    pub(crate) reactions: bool,
     /// The client uses the account-device actions and logins.
     pub(crate) account_devices: bool,
     /// The client declared `unbounded-v1` and this server echoed it: it may
     /// send and is served the mentions extension (Stage W).
     pub(crate) unbounded: bool,
-    /// Files (`files-v1`): `file.*` frames, `send` fields 3 and 4, and the
-    /// file record on history and mention rows.
+    /// Files (`files-v1`): `file.*` frames and `send` fields 3 and 4.
     pub(crate) files: bool,
-    /// Long bodies (`parts-v1`, Stage L): `send` fields 6 and 7, `body.read`,
-    /// and the body record on history (6), live (8) and mention (11) rows.
-    /// Only with files, whose uploads carry the bytes.
+    /// Long bodies (`parts-v1`, Stage L): `send` fields 6 and 7 and
+    /// `body.read`. Only with files, whose uploads carry the bytes.
     pub(crate) parts: bool,
     /// The client declared `long-names-v1`: it reads names past the old
     /// limits. Any other gets them [`spaces_core::shortened`].
@@ -701,76 +688,6 @@ impl std::fmt::Display for UpdateRequired {
 }
 impl std::error::Error for UpdateRequired {}
 
-/// Encoded bytes of one `reactions` reply body, leaving room for the frame
-/// around it.
-const REACTION_PAGE: usize = wire::FRAME - 2048;
-
-/// As many whole messages as fit `budget` bytes, in the order asked, then
-/// the start of the next one by its rows, with where to go on. Each message
-/// is read in one transaction; the client checks its version across pages.
-pub(crate) fn reaction_page(
-    session: &spaces_store::RemoteSession<'_>,
-    read: &wire::reactions::Read,
-    budget: usize,
-    now: u64,
-) -> Result<wire::reactions::Page> {
-    use wire::reactions::{Entry, Page, EMOJI_BYTES, ENTRY_BYTES, PAGE_BYTES, ROW_BYTES};
-    let mut used = PAGE_BYTES;
-    let mut entries = Vec::new();
-    for (i, &message) in read.messages.iter().enumerate() {
-        let skip = if i == 0 { read.skip } else { 0 };
-        let room = budget.saturating_sub(used + ENTRY_BYTES);
-        if room < EMOJI_BYTES + ROW_BYTES {
-            return Ok(Page {
-                entries,
-                next: Some((message, skip)),
-            });
-        }
-        let take = u64::try_from(room / ROW_BYTES).unwrap_or(u64::MAX);
-        let Some(page) = session.reaction_rows(read.channel, message, skip, take, now)? else {
-            continue;
-        };
-        used += ENTRY_BYTES;
-        let mut taken = 0;
-        let mut last: Option<&str> = None;
-        for (emoji, _) in &page.rows {
-            let cost = ROW_BYTES + if last == Some(emoji) { 0 } else { EMOJI_BYTES };
-            if used + cost > budget {
-                break;
-            }
-            used += cost;
-            last = Some(emoji);
-            taken += 1;
-        }
-        let whole = taken == page.rows.len() && !page.more;
-        // A later message with no row that fits starts the next page.
-        if !whole && taken == 0 && skip == 0 {
-            return Ok(Page {
-                entries,
-                next: Some((message, 0)),
-            });
-        }
-        let mut rows = page.rows;
-        rows.truncate(taken);
-        entries.push(Entry {
-            message,
-            version: page.version,
-            reactions: spaces_store::group_reaction_rows(rows),
-        });
-        if !whole {
-            let given = skip + u64::try_from(taken).unwrap_or(u64::MAX);
-            return Ok(Page {
-                entries,
-                next: Some((message, given)),
-            });
-        }
-    }
-    Ok(Page {
-        entries,
-        next: None,
-    })
-}
-
 /// The frames served only to a session that declared `private-v0`.
 fn private_kind(kind: &str) -> bool {
     kind.starts_with("private.") || matches!(kind, "bot.bind" | "bot.keys")
@@ -1044,21 +961,12 @@ impl Engine {
                 let features = match f.optional(3) {
                     None => Features::default(),
                     Some(Array(names)) => Features {
-                        floor: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_RETENTION_FLOOR)),
-                        live_annotations: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LIVE_ANNOTATIONS)),
                         device_added_at: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_ADDED_AT)),
                         device_request_pages: names.iter().any(
                             |n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_REQUEST_PAGES),
                         ),
-                        watch_changes: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_WATCH_CHANGES)),
                         read_sync: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_READ_SYNC)),
@@ -1068,9 +976,6 @@ impl Engine {
                         live_reauth: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LIVE_REAUTH)),
-                        watch_resume: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_WATCH_RESUME)),
                         personal: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PERSONAL)),
@@ -1087,9 +992,6 @@ impl Engine {
                             && names
                                 .iter()
                                 .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PARTS)),
-                        reactions: names.iter().any(
-                            |n| matches!(n, Text(t) if t == wire::reactions::FEATURE_REACTIONS),
-                        ),
                         account_devices: names.iter().any(
                             |n| matches!(n, Text(t) if t == wire::account::FEATURE_ACCOUNT_DEVICES),
                         ),
@@ -1128,22 +1030,13 @@ impl Engine {
                     Text(wire::FEATURE_PERSONAL.into()),
                     Text(wire::FEATURE_UNREAD.into()),
                     Text(wire::FEATURE_HELLO_NAMES.into()),
-                    // `reactions` and `react` are served to every session;
-                    // the live event only to one that declared the feature.
-                    Text(wire::reactions::FEATURE_REACTIONS.into()),
                     Text(wire::FEATURE_CHANGES.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
                 }
-                if features.watch_resume {
-                    echoed.push(Text(wire::FEATURE_WATCH_RESUME.into()));
-                }
                 if features.device_request_pages {
                     echoed.push(Text(wire::FEATURE_DEVICE_REQUEST_PAGES.into()));
-                }
-                if features.watch_resume && features.watch_changes {
-                    echoed.push(Text(wire::FEATURE_WATCH_CHANGES.into()));
                 }
                 // Offered by every server now: a Group whose owner chose
                 // local authority uses them on this server alone, and a
@@ -1959,10 +1852,6 @@ impl Engine {
                         result.push((1, Array(rows)));
                         pack(result)
                     }
-                    "reactions" => {
-                        let read = wire::reactions::Read::decode(&r.body)?;
-                        reaction_page(&session, &read, REACTION_PAGE, now)?.encode()
-                    }
                     "body.read" if features.parts => {
                         crate::body::read(&r.body, |c, m, o| Ok(session.body_read(c, m, o, now)?))?
                     }
@@ -1972,52 +1861,6 @@ impl Engine {
                     }
                     "file.begin" | "file.part" | "file.read" => {
                         return Err(spaces_store::Error::Request.into())
-                    }
-                    "history" => {
-                        let mut f = Fields::decode(&r.body)?;
-                        let channel = f.fixed(1)?;
-                        let before = match f.optional(2) {
-                            None => None,
-                            Some(Uint(n)) if n <= wire::MAX => Some(n),
-                            _ => return Err(wire::Invalid.into()),
-                        };
-                        let limit = count(&mut f, 3)?;
-                        f.finish()?;
-                        let mut page = session.history(channel, before, limit)?;
-                        page.rows = crate::bot::fit(page.rows, |r| {
-                            crate::bot::entry_size(
-                                r,
-                                features.unbounded,
-                                features.files,
-                                features.parts,
-                            )
-                        });
-                        // A client that cannot read a page with a retention gap
-                        // gets a clear error, never a page it rejects.
-                        if page.floor > 0 && !features.floor {
-                            return Err(UpdateRequired.into());
-                        }
-                        let mut result = vec![(3, Uint(page.head)), (4, Uint(1))];
-                        if page.floor > 0 {
-                            result.push((5, Uint(page.floor)));
-                        }
-                        if let Some(row) = page.rows.last().filter(|r| r.seq > page.floor + 1) {
-                            result.push((2, Uint(row.seq)))
-                        }
-                        let rows = page
-                            .rows
-                            .into_iter()
-                            .map(|r| {
-                                crate::bot::history_row(
-                                    r,
-                                    features.unbounded,
-                                    features.files,
-                                    features.parts,
-                                )
-                            })
-                            .collect();
-                        result.push((1, Array(rows)));
-                        pack(result)
                     }
                     _ => return Err(wire::Invalid.into()),
                 };

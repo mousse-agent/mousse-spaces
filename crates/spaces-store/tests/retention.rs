@@ -1,4 +1,8 @@
-use spaces_core::{wire::Message, Command, Error::*};
+use spaces_core::{
+    wire::{messages::List, Message, FRAME},
+    Command,
+    Error::*,
+};
 use spaces_store::{Error::Policy, Service, SoftwareKey};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,17 +60,27 @@ fn retention_purges_old_messages_without_reusing_sequences() {
     assert_eq!(owner.apply([4; 16], 2, days(1)).unwrap().revision, 3);
 
     // Purged rows leave history but their sequence numbers stay taken.
-    let page = owner.history(g.general, None, 12).unwrap();
-    assert_eq!((page.head, page.rows.len()), (2, 0));
+    let page = owner
+        .listing(&List::newest(g.general, 12), FRAME, now)
+        .unwrap();
+    assert_eq!((page.head, page.messages.len()), (2, 0));
     assert_eq!(owner.send(&message(12, now), now).unwrap().seq, 3);
-    let page = owner.history(g.general, None, 12).unwrap();
-    assert_eq!(page.rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [3]);
+    let page = owner
+        .listing(&List::newest(g.general, 12), FRAME, now)
+        .unwrap();
+    assert_eq!(page.messages.iter().map(|r| r.seq).collect::<Vec<_>>(), [3]);
     assert_eq!(page.floor, 2);
 
     // A retried draft of a purged message resolves to its original receipt.
     let retry = owner.send(&message(10, old), now).unwrap();
     assert_eq!((retry.seq, retry.committed), (1, old));
-    assert_eq!(owner.history(g.general, None, 12).unwrap().head, 3);
+    assert_eq!(
+        owner
+            .listing(&List::newest(g.general, 12), FRAME, now)
+            .unwrap()
+            .head,
+        3
+    );
 }
 
 fn clock() -> u64 {
@@ -103,10 +117,16 @@ fn messages_hidden_by_retention_stay_gone_when_it_is_lengthened() {
         };
         owner.send(&m.signed(&a).unwrap(), old).unwrap();
     }
-    assert!(owner.history(g.general, None, 12).unwrap().rows.is_empty());
+    assert!(owner
+        .listing(&List::newest(g.general, 12), FRAME, now)
+        .unwrap()
+        .messages
+        .is_empty());
     owner.apply([3; 16], 2, days(0)).unwrap();
-    let page = owner.history(g.general, None, 12).unwrap();
-    assert_eq!((page.rows.len(), page.floor, page.head), (0, 2, 2));
+    let page = owner
+        .listing(&List::newest(g.general, 12), FRAME, now)
+        .unwrap();
+    assert_eq!((page.messages.len(), page.floor, page.head), (0, 2, 2));
 }
 
 #[test]
@@ -171,10 +191,14 @@ fn one_clock_reading_splits_floor_and_rows_at_the_cutoff() {
     let expiry = now + 86_400_000;
     // At the last kept instant the row is visible and the floor is zero;
     // one millisecond later it is hidden and the floor covers it.
-    let kept = owner.history_at(g.general, None, 12, expiry).unwrap();
-    assert_eq!((kept.floor, kept.rows.len()), (0, 1));
-    let gone = owner.history_at(g.general, None, 12, expiry + 1).unwrap();
-    assert_eq!((gone.floor, gone.rows.len()), (1, 0));
+    let kept = owner
+        .listing(&List::newest(g.general, 12), FRAME, expiry)
+        .unwrap();
+    assert_eq!((kept.floor, kept.messages.len()), (0, 1));
+    let gone = owner
+        .listing(&List::newest(g.general, 12), FRAME, expiry + 1)
+        .unwrap();
+    assert_eq!((gone.floor, gone.messages.len()), (1, 0));
 }
 
 #[test]
@@ -205,11 +229,18 @@ fn retention_expires_only_a_prefix_when_the_clock_steps_back() {
         .apply([2; 16], 1, Command::SetRetention { days: 1, now })
         .unwrap();
     // Seq 2 cannot expire before seq 1: nothing is purged or hidden yet.
-    let page = owner.history_at(g.general, None, 12, now).unwrap();
+    let page = owner
+        .listing(&List::newest(g.general, 12), FRAME, now)
+        .unwrap();
     assert_eq!(page.floor, 0);
-    assert_eq!(page.rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(
+        page.messages.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        [1, 2]
+    );
     // Once seq 1 is past retention too, both go together.
     let later = now + 86_400_001;
-    let page = owner.history_at(g.general, None, 12, later).unwrap();
-    assert_eq!((page.floor, page.rows.len()), (2, 0));
+    let page = owner
+        .listing(&List::newest(g.general, 12), FRAME, later)
+        .unwrap();
+    assert_eq!((page.floor, page.messages.len()), (2, 0));
 }

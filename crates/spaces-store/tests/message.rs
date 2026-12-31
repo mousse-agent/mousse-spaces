@@ -1,4 +1,11 @@
-use spaces_core::{wire::Message, Command, Error::*};
+use spaces_core::{
+    wire::{
+        messages::{Content, List},
+        Message, FRAME,
+    },
+    Command,
+    Error::*,
+};
 use spaces_store::{Error::Policy, Service, SoftwareKey};
 
 #[test]
@@ -67,9 +74,17 @@ fn signed_replay_requires_live_authority() {
         .apply([4; 16], revision, Command::RevokeDevice(device))
         .unwrap();
     assert!(matches!(jo.send(&raw, 60_001), Err(Policy(Denied))));
-    assert!(jo.history(g.general, None, 1).is_err());
-    let page = owner.history(g.general, None, 1).unwrap();
+    assert!(jo
+        .listing(&List::newest(g.general, 1), FRAME, 60_001)
+        .is_err());
+    let page = owner
+        .listing(&List::newest(g.general, 1), FRAME, 60_001)
+        .unwrap();
     assert_eq!(page.head, 1);
-    assert_eq!(page.rows.len(), 1);
-    assert_eq!(page.rows[0].signed, raw);
+    assert_eq!(page.messages.len(), 1);
+    let sent = Content::Sent {
+        signed: raw,
+        body: None,
+    };
+    assert_eq!(page.messages[0].content, sent);
 }

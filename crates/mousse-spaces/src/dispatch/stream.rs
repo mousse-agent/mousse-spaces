@@ -2,7 +2,7 @@
 //! left it. A poll reads on from the last event that was sent, so catching up
 //! and live are one stream (`Session::news`).
 use super::{
-    live::{told, Events, Mark, Subscription},
+    live::{told, Events, Mark, Subscription, BATCH},
     Engine, ResetRequired, Result, State,
 };
 use spaces_core::{
@@ -17,12 +17,9 @@ use spaces_core::{
 };
 use spaces_store::RemoteSession;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::HashSet,
     time::{SystemTime, UNIX_EPOCH},
 };
-
-/// Encoded bytes in one poll before the rest waits for the next.
-const BATCH: usize = 1 << 20;
 
 /// One channel of a watch, as its device was told of it.
 pub(crate) struct Watching {
@@ -54,7 +51,7 @@ impl Engine {
             .into_iter()
             .map(|(channel, place)| Ok(session.watch(channel, place, now)?))
             .collect::<Result<Vec<_>>>()?;
-        let (member_id, private) = (session.read_positions(&[])?.0, told(&session)?);
+        let (member_id, private) = (session.person()?, told(&session)?);
         let body = messages::watching(revision, &watched);
         let State::Active { watching, .. } = state else {
             return Err(wire::Invalid.into());
@@ -72,18 +69,12 @@ impl Engine {
         let sub = Subscription {
             request: r.id,
             group,
-            channels: Vec::new(),
             revision: last,
             member_id,
-            last_reads: Vec::new(),
-            read_sync: true,
-            watch_resume: true,
             stream: std::mem::take(watching),
             next_channel: 0,
-            visible_channels: None,
-            log: Some(None),
-            private: Some(private),
-            reactions: None,
+            paging: None,
+            private,
         };
         Ok((body, Some(sub)))
     }
@@ -93,7 +84,7 @@ impl Engine {
 pub(super) fn events(
     session: &RemoteSession<'_>,
     sub: &mut Subscription,
-    gone: &BTreeSet<Id>,
+    gone: &[Id],
     out: &mut Events,
     now: u64,
 ) -> Result<bool> {
@@ -112,7 +103,7 @@ pub(super) fn events(
         used
     };
     let mut more = false;
-    let start = sub.next_channel % sub.stream.len();
+    let start = sub.next_channel % sub.stream.len().max(1);
     for i in (start..sub.stream.len()).chain(0..start) {
         let Watching {
             channel,

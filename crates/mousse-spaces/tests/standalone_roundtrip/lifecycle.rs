@@ -80,7 +80,7 @@ async fn leave_transfer_and_delete_follow_group_roles() {
     assert_eq!(departed.command_status(&leave).await, Ok(None));
     let mut departed = e.open(&jo, g.group).await.unwrap();
     assert!(matches!(
-        departed.history(g.general, None).await,
+        departed.list(&newest(g.general)).await,
         Err(Error::Denied)
     ));
     assert!(matches!(e.open(&build, g.group).await, Err(Error::Denied)));
@@ -164,7 +164,7 @@ async fn leave_transfer_and_delete_follow_group_roles() {
     lose_reply(new_owner, &delete, e, &mina, g.group).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(matches!(
-        watcher.history(g.general, None).await,
+        watcher.list(&newest(g.general)).await,
         Err(Error::Transport)
     ));
     let mut departed = e.open(&sam, g.group).await.unwrap();
@@ -225,12 +225,12 @@ async fn a_running_server_checks_a_group_file_once() {
     drop(first);
     assert!(server.endpoint.open(&key(4), g.group).await.is_err());
     let mut client = server.endpoint.open(&mina, g.group).await.unwrap();
-    assert_eq!(client.history(g.general, None).await.unwrap().head, 0);
+    assert_eq!(client.list(&newest(g.general)).await.unwrap().head, 0);
     client
         .command([2; 16], Action::Rename("Later".into()))
         .await
         .unwrap();
-    assert_eq!(client.history(g.general, None).await.unwrap().head, 0);
+    assert_eq!(client.list(&newest(g.general)).await.unwrap().head, 0);
     server.shutdown().await;
 
     let server = Keys::generate().start(root.path()).await;

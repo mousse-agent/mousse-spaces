@@ -1,10 +1,10 @@
 //! Stage W mentions end to end (`docs/groups-wire-caps.md`, sections 3 and
 //! 9.3): 40 distinct bots, a retry after a dropped reply commits once, each
-//! bot is notified exactly once, and every reader sees all 40 over history and
+//! bot is notified exactly once, and every reader sees all 40 in the list and
 //! live. A server that did not echo `unbounded-v1` gets nothing over the old
 //! cap: the send is refused locally and the connection stays usable.
 use super::{bots::to, *};
-use spaces_client::Event;
+use spaces_client::LiveEvent;
 
 /// Mina's Group with Jo: (group, general, Jo's member ID). Seeded before the
 /// server opens the store.
@@ -57,14 +57,7 @@ async fn forty_mentions_commit_once_and_reach_every_reader_and_bot() {
     let jo = key(4);
     let ids: Vec<Id> = bots.iter().map(|(id, _)| *id).collect();
     let e = &server.endpoint;
-    let (sub, _) = e
-        .open(&key(3), group)
-        .await
-        .unwrap()
-        .subscribe(&[(general, 0)])
-        .await
-        .unwrap();
-    let mut sub = sub;
+    let mut sub = live::watch(e, &key(3), group, general).await;
 
     let mut person = e.open(&jo, group).await.unwrap();
     // Every server echoes `unbounded-v1` to a client that declares it.
@@ -91,32 +84,14 @@ async fn forty_mentions_commit_once_and_reach_every_reader_and_bot() {
         .unwrap();
     assert_eq!(ack.seq, 1);
 
-    // History and live: one merged list of all 40.
-    let page = person.history(general, None).await.unwrap();
-    assert_eq!((page.head, page.rows.len()), (1, 1));
-    assert_eq!(page.rows[0].mentions(), ids);
-    assert_eq!(page.rows[0].meta.as_ref().unwrap().mentions.len(), 32);
-    loop {
-        match timeout(Duration::from_secs(10), sub.next())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Event::Message {
-                seq,
-                meta,
-                extension,
-                ..
-            } => {
-                assert_eq!(seq, 1);
-                let merged =
-                    spaces_core::wire::mentions::merged(&meta.unwrap(), extension.as_deref());
-                assert_eq!(merged, ids);
-                break;
-            }
-            Event::Changed { .. } | Event::Read { .. } => {}
-        }
-    }
+    // Read and live: one merged list of all 40.
+    let page = person.list(&newest(general)).await.unwrap();
+    assert_eq!((page.head, page.posts.len()), (1, 1));
+    assert_eq!(page.posts[0].said.as_ref().unwrap().bots, ids);
+    let LiveEvent::Messages { posts, .. } = live::next(&mut sub).await.unwrap() else {
+        panic!("expected the message");
+    };
+    assert_eq!(posts, page.posts);
 
     // Each bot is notified exactly once and sees all 40.
     for (_, n) in &bots {
@@ -145,7 +120,7 @@ async fn a_server_without_the_echo_gets_no_send_over_32_mentions() {
     ));
     // Nothing was sent and the connection still works; the draft keeps its
     // record for a later retry.
-    assert_eq!(person.history(general, None).await.unwrap().head, 0);
+    assert_eq!(person.list(&newest(general)).await.unwrap().head, 0);
     let back = person
         .restore_draft(&draft.record(), general, "Too many")
         .unwrap();
@@ -197,7 +172,7 @@ async fn a_send_frame_over_the_bound_is_refused_before_sending() {
         person.transmit(&big).await.err(),
         Some(Error::Limit)
     ));
-    assert_eq!(person.history(general, None).await.unwrap().head, 0);
+    assert_eq!(person.list(&newest(general)).await.unwrap().head, 0);
     server.shutdown().await;
 }
 
@@ -206,7 +181,7 @@ async fn a_send_frame_over_the_bound_is_refused_before_sending() {
 /// names the other 40 across both records. Each starts once: its row
 /// carries the extension (field 8) and the root (field 9), never the root's
 /// file (field 10), and the bot can't read that file or see its record in
-/// history. A person's message naming them all with a file brings fields 8
+/// the list. A person's message naming them all with a file brings fields 8
 /// and 10 together.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {

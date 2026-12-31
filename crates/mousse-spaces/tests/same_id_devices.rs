@@ -12,7 +12,7 @@ use rcgen::{
 use spaces_client::{now, pin, Endpoint, Error};
 use spaces_core::{
     pass::{issuer_key_id, IssuerKeys, Mode, PassLimits, SignedEnvelope, SpacePass},
-    wire::Action,
+    wire::{messages::List, Action},
     Id, Selection,
 };
 use spaces_store::{GroupLimits, ManagedStore, SoftwareKey, StageRequest};
@@ -323,10 +323,9 @@ async fn another_device_of_the_mousse_id_is_the_same_member() {
     assert_eq!(after.members.len(), before.members.len(), "no new member");
 
     // B reads A's history and posts as Ada; A sees it as Ada's.
-    let rows = cb.history(g.private, None).await.unwrap().rows;
-    let from_a = rows.iter().find(|r| r.message.text == "from A").unwrap();
-    assert_eq!(from_a.message.member, g.ada);
-    assert_eq!(from_a.message.author, a.public_key());
+    let posts = cb.list(&List::newest(g.private, 10)).await.unwrap().posts;
+    let from_a = &posts[0].wrote;
+    assert_eq!((from_a.member, from_a.author), (g.ada, a.public_key()));
     let draft = cb.prepare(g.private, "from B").unwrap();
     cb.transmit(&draft)
         .await
@@ -340,10 +339,9 @@ async fn another_device_of_the_mousse_id_is_the_same_member() {
         .open_managed(&a, SPACE, pass(&a, "open", ADA_ID, EP_A, None))
         .await
         .unwrap();
-    let rows = ca.history(g.private, None).await.unwrap().rows;
-    let from_b = rows.iter().find(|r| r.message.text == "from B").unwrap();
-    assert_eq!(from_b.message.member, g.ada);
-    assert_eq!(from_b.message.author, b.public_key());
+    let posts = ca.list(&List::newest(g.private, 10)).await.unwrap().posts;
+    let from_b = &posts[1].wrote;
+    assert_eq!((from_b.member, from_b.author), (g.ada, b.public_key()));
 
     // C was offline the whole time and binds on its first open.
     let mut cc = g
@@ -353,8 +351,8 @@ async fn another_device_of_the_mousse_id_is_the_same_member() {
         .await
         .unwrap();
     assert_eq!(cc.member(), g.ada);
-    let rows = cc.history(g.private, None).await.unwrap().rows;
-    assert_eq!(rows.len(), 2);
+    let posts = cc.list(&List::newest(g.private, 10)).await.unwrap().posts;
+    assert_eq!(posts.len(), 2);
     assert_eq!(
         o.group_directory().await.unwrap().members.len(),
         before.members.len()
@@ -376,7 +374,7 @@ async fn sign_out_cuts_off_only_that_device(with_deny: bool) {
         .open_managed(&b, SPACE, pass(&b, "open", ADA_ID, EP_B, None))
         .await
         .unwrap()
-        .subscribe(&[(g.private, 0)])
+        .watch(&[(g.private, None)], None)
         .await
         .unwrap();
     let mut cb = g
@@ -393,7 +391,7 @@ async fn sign_out_cuts_off_only_that_device(with_deny: bool) {
 
     let end = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Err(e) = sub.next().await {
+            if let Err(e) = sub.next_live().await {
                 return e;
             }
         }
@@ -401,7 +399,7 @@ async fn sign_out_cuts_off_only_that_device(with_deny: bool) {
     .await
     .expect("B's live stream stayed open");
     assert!(matches!(end, Error::Denied), "{end:?}");
-    assert!(cb.history(g.private, None).await.is_err());
+    assert!(cb.list(&List::newest(g.private, 10)).await.is_err());
     assert!(g
         .node
         .e
@@ -517,7 +515,7 @@ async fn removing_the_member_removes_every_device() {
         .await
         .unwrap();
 
-    assert!(cb.history(g.private, None).await.is_err());
+    assert!(cb.list(&List::newest(g.private, 10)).await.is_err());
     for (k, ep) in [(&a, EP_A), (&b, EP_B), (&c, EP_C)] {
         assert!(
             g.node

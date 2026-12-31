@@ -6,17 +6,28 @@ use spaces_core::{
     wire::{
         bots::{Ask, Reply},
         mentions::{self, Mentions},
-        messages::ROOM,
+        messages::{Content, Current, List, ROOM},
         Challenge, Frame, Login, Message, Meta, Proof,
     },
     Command,
     Error::*,
     Id, Selection,
 };
-use spaces_store::{Error::Policy, Extra, Service, SoftwareKey};
+use spaces_store::{Error::Policy, Extra, Service, Session, SoftwareKey};
 
 #[path = "old_client.rs"]
 mod old_client;
+
+fn newest(reader: &Session<'_>, channel: Id) -> Current {
+    let page = reader.listing(&List::newest(channel, 1), ROOM, 1);
+    page.unwrap().messages.remove(0)
+}
+fn signed(m: &Current) -> &[u8] {
+    match &m.content {
+        Content::Sent { signed, .. } => signed,
+        _ => panic!("nobody changed it"),
+    }
+}
 
 fn key(n: u16) -> SoftwareKey {
     let mut secret = [7; 32];
@@ -172,11 +183,11 @@ fn bursts_above_32_mentions_invoke_every_bot_once() {
         let ack = g.send(JO, &d).unwrap();
         assert_eq!(g.inbox(), vec![1; usize::from(n)], "{n} mentions");
         let mina = g.store.session(g.group, &key(MINA)).unwrap();
-        let row = mina.history(g.general, None, 12).unwrap().rows.remove(0);
+        let row = newest(&mina, g.general);
         assert_eq!(row.seq, ack.seq);
-        assert!(old_client::old_verify(&row.signed).is_some());
+        assert!(old_client::old_verify(signed(&row)).is_some());
         assert_eq!(row.extension.as_deref(), d.extension.as_deref());
-        let (m, digest) = Message::verify(&row.signed).unwrap();
+        let (m, digest) = Message::verify(signed(&row)).unwrap();
         let meta = row.meta.unwrap();
         let a = Meta::verify(&meta, &m, digest).unwrap();
         let x = Mentions::verify(&row.extension.unwrap(), &m, digest, &meta, &a).unwrap();
@@ -336,8 +347,8 @@ fn a_bot_reply_with_forty_mentions_keeps_its_bot_id() {
     assert_eq!(send(), ack);
     // Jo's message asks the bot, and its reply each of the others.
     assert_eq!(g.inbox(), vec![1; 41]);
-    let row = mina.history(g.general, None, 12).unwrap().rows.remove(0);
-    let (m, digest) = Message::verify(&row.signed).unwrap();
+    let row = newest(&mina, g.general);
+    let (m, digest) = Message::verify(signed(&row)).unwrap();
     let old = old_client::old_meta(
         &row.meta.unwrap(),
         (m.group, m.channel, m.id, m.author),

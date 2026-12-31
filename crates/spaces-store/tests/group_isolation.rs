@@ -1,5 +1,5 @@
 use spaces_core::{
-    wire::{Action, Mutation},
+    wire::{messages::List, Action, Mutation, FRAME},
     Command::*,
     Error::*,
     Id, Selection,
@@ -131,9 +131,9 @@ fn signed_selections_replace_only_channel_grants_and_recheck_receipt_access() {
     let channel = receipt.id;
     assert_eq!(receipt.revision, 6);
     assert!(matches!(owner.info(channel), Err(Policy(Denied))));
-    assert!(allowed.history(channel, None, 1).is_ok());
+    assert!(allowed.listing(&List::newest(channel, 1), FRAME, 5).is_ok());
     assert!(matches!(
-        excluded.history(channel, None, 1),
+        excluded.listing(&List::newest(channel, 1), FRAME, 5),
         Err(Policy(Denied))
     ));
     let update = |id, spec| signed(3, admin, 7, 6, Action::UpdateChannel(id, spec));
@@ -173,7 +173,9 @@ fn signed_selections_replace_only_channel_grants_and_recheck_receipt_access() {
     assert_eq!((edited.id, edited.revision), (channel, 7));
     assert_eq!(moderator.apply_signed(&edit, 3).unwrap().0, edited);
     assert_eq!(creator.info(channel).unwrap().selection.bots.len(), 2);
-    assert!(excluded.history(channel, None, 1).is_ok());
+    assert!(excluded
+        .listing(&List::newest(channel, 1), FRAME, 5)
+        .is_ok());
     let changed = update(channel, select("Review", &[admin, jo], &[build]));
     assert!(matches!(
         moderator.apply_signed(&changed, 3),
@@ -199,11 +201,11 @@ fn signed_selections_replace_only_channel_grants_and_recheck_receipt_access() {
         Err(Policy(Denied))
     ));
     assert!(matches!(
-        allowed.history(channel, None, 1),
+        allowed.listing(&List::newest(channel, 1), FRAME, 5),
         Err(Policy(Denied))
     ));
     assert!(matches!(
-        excluded.history(channel, None, 1),
+        excluded.listing(&List::newest(channel, 1), FRAME, 5),
         Err(Policy(Denied))
     ));
     let after = owner.info(g.general).unwrap().selection;

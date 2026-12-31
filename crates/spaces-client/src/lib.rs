@@ -33,7 +33,7 @@ mod transport;
 pub use directory::{
     Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT, ROSTER_PAGE,
 };
-pub use live::{ChannelAck, Event, LiveEvent, SubscribeAck, SubscribeOptions, Subscription};
+pub use live::{LiveEvent, Subscription};
 use mousse_net_core::identity::SoftwareKey;
 use renew::Renewal;
 pub use renew::{PassFuture, PassProvider};
@@ -1232,44 +1232,6 @@ pub struct Ack {
     pub seq: u64,
     pub committed: u64,
 }
-pub struct Row {
-    pub message: Message,
-    /// Mentions, and the bot ID when a bot wrote this message.
-    pub meta: Option<Meta>,
-    /// Mentions beyond the annotation's (Stage W), from a server that echoed
-    /// `unbounded-v1`.
-    pub extension: Option<Extension>,
-    /// The verified file record (`files-v1`), if the message has files.
-    pub files: Option<wire::files::MessageFiles>,
-    /// The verified body record (`parts-v1`) of a long message: the text is
-    /// its lead-in, and [`Client::long_text`] reads the whole body.
-    pub body: Option<Box<wire::body::Body>>,
-    pub seq: u64,
-    pub committed: u64,
-}
-impl Row {
-    /// Every bot this message mentions, from both records, sorted.
-    pub fn mentions(&self) -> Vec<Id> {
-        self.meta.as_ref().map_or_else(Vec::new, |m| {
-            wire::mentions::merged(m, self.extension.as_ref())
-        })
-    }
-}
-pub struct History {
-    pub rows: Vec<Row>,
-    pub head: u64,
-    /// Sequences up to this one were purged by retention.
-    pub floor: u64,
-}
-impl History {
-    /// The `before` cursor of the next older page, or `None` once this page
-    /// reaches the channel's first message or its retention floor. Paging
-    /// with it reads a channel to its floor, however long it is.
-    pub fn older(&self) -> Option<u64> {
-        let oldest = self.rows.iter().map(|r| r.seq).min()?;
-        (oldest > self.floor.saturating_add(1)).then_some(oldest)
-    }
-}
 pub struct InFlight<'s> {
     transport: &'s mut Transport,
     request: Id,
@@ -1845,22 +1807,6 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             id: draft.id(),
         })
     }
-
-    pub async fn history(&mut self, channel: Id, before: Option<u64>) -> Result<History> {
-        let f = self
-            .ask("history", history_request(channel, before))
-            .await?;
-        let files = self.transport.server_files;
-        decode_history(f, self.group, channel, before, files)
-    }
-}
-
-fn history_request(channel: Id, before: Option<u64>) -> Vec<u8> {
-    let mut body = vec![(1, bytes(&channel)), (3, Uint(12))];
-    if let Some(seq) = before {
-        body.push((2, Uint(seq)))
-    }
-    pack(body)
 }
 
 /// One message, its annotation and its mentions extension, each checked
@@ -1882,68 +1828,4 @@ pub(crate) fn verified_extended(
         (None, Some(_)) => return Err(Error::Invalid),
     };
     Ok((message, meta, extension))
-}
-
-/// An optional bytes field.
-/// With `files-v1` a page may hold fewer rows than asked, so that each fits
-/// one frame, and its rows carry file records (field 7).
-pub(crate) fn decode_history(
-    mut f: Fields,
-    group: Id,
-    channel: Id,
-    before: Option<u64>,
-    files: bool,
-) -> Result<History> {
-    let head = count(&mut f, 3)?;
-    // Sequences up to the floor were purged by retention.
-    let floor = match f.optional(5) {
-        None => 0,
-        Some(Uint(n)) if n <= head => n,
-        _ => return Err(Error::Invalid),
-    };
-    let data = f.array(1)?;
-    if data.len() > 12 || count(&mut f, 4)? != 1 {
-        return Err(Error::Invalid);
-    }
-    let mut expected = head.min(before.unwrap_or(wire::MAX).saturating_sub(1));
-    let full = expected.saturating_sub(floor).min(12);
-    let size = data.len() as u64;
-    if size != full && !(files && size >= 1 && size < full) {
-        return Err(Error::Invalid);
-    }
-    let mut rows = Vec::new();
-    for item in data {
-        let mut row = Fields::from_value(item)?;
-        let seq = count(&mut row, 1)?;
-        let committed = count(&mut row, 2)?;
-        let meta = match row.optional(4) {
-            None => None,
-            Some(Bytes(raw)) => Some(raw),
-            Some(_) => return Err(Error::Invalid),
-        };
-        let signed = row.bytes(3)?;
-        let extension = optional_bytes(&mut row, 5)?;
-        let body = body::verified_body(&signed, optional_bytes(&mut row, 6)?)?;
-        let record = match (files, row.optional(7)) {
-            (_, None) => None,
-            (true, Some(Bytes(raw))) => Some(raw),
-            _ => return Err(Error::Invalid),
-        };
-        let attached = files::verified_files(&signed, record)?;
-        let (message, meta, extension) = verified_extended(&signed, meta, extension)?;
-        if seq == 0 || seq != expected || message.group != group || message.channel != channel {
-            return Err(Error::Invalid);
-        }
-        rows.push(Row {
-            message,
-            meta,
-            extension,
-            files: attached,
-            body,
-            seq,
-            committed,
-        });
-        expected -= 1;
-    }
-    Ok(History { rows, head, floor })
 }

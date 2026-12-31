@@ -22,7 +22,6 @@ SELECT (SELECT count(*) FROM members WHERE active),
      + (SELECT 48 * count(*) FROM message_questions)
      + (SELECT 80 * count(*) FROM bot_receipts)
      + (SELECT coalesce(sum(40 + length(CAST(emoji AS BLOB))),0) FROM reactions)
-     + (SELECT 32 * count(*) FROM reaction_versions)
      + (SELECT coalesce(sum(73 + coalesce(length(signed),0) + coalesce(length(words),0)),0)
         FROM message_changes)
      + (SELECT coalesce(sum(271 + length(CAST(name AS BLOB))),0) FROM file_uploads)

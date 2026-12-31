@@ -7,7 +7,7 @@ Read against `main` 3089b15 and the wire contract #152, merged as `30a26de`: its
 
 ## Before release
 
-Neither feature may be offered (`files-v1`, `reactions-v1` echoed) until these hold. Review of this contract,
+Neither feature may be offered until these hold. Review of this contract,
 2026-12-30, findings R1–R15:
 
 1. **Format floor (R1).** The first stored file record raises the Group file's format floor, so an older server build
@@ -42,13 +42,13 @@ this version; the desktop keeps both hidden there.
 
 ## Hello names (#152 §3, commit 1095fc8)
 
-Old servers refuse a `hello` with more than 16 names. `files-v1` and `reactions-v1` stay separate names and follow
-#152's rule: toward a server that has not echoed `hello-names-v1`, the client sends today's 10 names plus new ones
-in this fixed order up to 16: `unbounded-v1`, `device-request-pages`, watch-changes, `files-v1`, `reactions-v1`,
-`account-devices`. `parts-v1` (Stage L long bodies, which ride files' uploads; it replaces the earlier `long-body-v1`),
-`long-names-v1`, `sealed-unbounded-v1` and `sealed-long-v1` follow and ride only the second hello: once a server
-echoes `hello-names-v1`, the client reconnects once with all names. A server release that adds `files-v1` or `reactions-v1` also lifts the 16-name check and
-echoes `hello-names-v1`.
+Old servers refuse a `hello` with more than 16 names. `files-v1` is a name of its own and follows #152's rule: toward
+a server that has not echoed `hello-names-v1`, the client sends today's 10 names plus new ones in this fixed order up
+to 16: `unbounded-v1`, `device-request-pages`, `files-v1`, `account-devices`. `parts-v1` (Stage L long bodies, which
+ride files' uploads; it replaces the earlier `long-body-v1`), `long-names-v1`, `sealed-unbounded-v1` and
+`sealed-long-v1` follow and ride only the second hello: once a server echoes `hello-names-v1`, the client reconnects
+once with all names. A server release that adds `files-v1` also lifts the 16-name check and echoes `hello-names-v1`.
+Reactions need no name: they are part of `message-changes-v1`.
 
 ## Bridge operation names
 
@@ -81,15 +81,13 @@ has at most 64 characters and is unique: no hyphens. Server `hello` features (`f
 
 ### Server
 
-- Wire feature `reactions-v1` in `hello`/`challenge`, sent per the hello-name rule below.
-- Commands `reactions` {1: channel, 2: [message IDs], continuation: skip cursor} and `react` {1: channel,
-  2: message ID, 3: emoji, 4: on or off}. `react` answers with the whole message as it stands now, like an edit does.
-  If its reactions do not fit one frame it says so, and the client reads them through `reactions`,
-  live event {1: "reaction", 2: channel, 3: message ID, 4: version} only to connections with the feature.
-- Store: `reactions(message_id, member_id, emoji, at, PRIMARY KEY(message_id, member_id, emoji))` and
-  `reaction_versions(message_id PRIMARY KEY, version)`, created lazily like `message_meta`. A version row stays when
-  its message has no reactions left. A trigger removes both tables' rows with their message on purge. Member removal and loss of channel access delete that member's rows and raise the
-  versions in the same transaction. Both tables join `CHARGES` and `usage_v1.sql` for usage reporting only; nothing refuses a write on usage.
+- `react` {1: channel, 2: message ID, 3: emoji, 4: on or off} answers with the whole message as it stands now, like an
+  edit does. If its reactions do not fit one frame it says so, and the client reads them with `message.reactions`
+  {1: channel, 2: message ID, 3: how many it has}. A watch tells the message again.
+- Store: `reactions(message_id, member_id, emoji, at, PRIMARY KEY(message_id, member_id, emoji))`. A trigger removes
+  the rows with their message on purge. Member removal and loss of channel access delete that member's rows and raise
+  the clock of each message in the same transaction. The table joins `CHARGES` and `usage_v1.sql` for usage reporting
+  only; nothing refuses a write on usage.
 - Each read and write checks `Principal::channel` inside its transaction.
 
 ## Files
@@ -164,7 +162,7 @@ Messages in `groups.open`, `groups.history` and bot `groups.bots.mentions` rows 
 "fallback":true   // only when the text is the fallback line
 ```
 
-Live `message` events are unchanged and carry no file record; the client reads the page as today. Names are re-sanitised by every reader
+A live message carries them too. Names are re-sanitised by every reader
 (they come from another member). The bridge verifies each file's hash at the end of a read and refuses the bytes
 on a mismatch.
 
@@ -177,9 +175,8 @@ was reclaimed), `storage_unavailable` (the disk is full or failing), `id_conflic
 - Format floor: the first stored file record raises the Group file's format floor (#152's mechanism; files took
   floor 2, the next value after W), so an older server build never serves a message without its files.
 - Wire feature `files-v1`. Commands `file.begin`, `file.part`, `file.read`; `send` body gains field 3: the signed file
-  record, and field 4: the upload IDs in record order. History rows carry the record in field 7, only to
-  connections with `files-v1`; a bot gets it only on messages that mention it (D10). That number follows the
-  fields already taken: 5 (W mentions extension) and 6 (long body). Live events carry no file record.
+  record, and field 4: the upload IDs in record order. A message carries the record wherever it
+  is read; a bot gets it only on messages that mention it (D10).
 - Backpressure: each `file.part` reply carries the bytes stored; the server reads the next frame only after
   storing the last, so a slow disk slows the sender instead of growing memory.
 - Store (D3): `file_uploads` (one row per upload: member, device, channel, sha256, size, name, type, bytes received,

@@ -364,8 +364,8 @@ async fn a_revoked_endpoint_loses_its_watch_and_is_told_to_the_supervisor() {
     let general = initialize(&r).await;
     let owner = key(0x33);
     let open = pass_by(&key(0x11), &owner, "open", [0xe0; 32]);
-    let watch = r.e.open_managed(&owner, SPACE, open).await.unwrap();
-    let (mut events, _) = watch.subscribe(&[(general, 0)]).await.unwrap();
+    let session = r.e.open_managed(&owner, SPACE, open).await.unwrap();
+    let (mut events, _) = session.watch(&[(general, None)], None).await.unwrap();
     let mut changes = mousse_spaces::admin_changes(&r.admin).await.unwrap();
     let revoke = cbor::encode(&Value::Map(vec![
         (1, Value::Text("revoke_endpoint".into())),
@@ -377,7 +377,9 @@ async fn a_revoked_endpoint_loses_its_watch_and_is_told_to_the_supervisor() {
     assert_eq!(heard(&mut changes).await, Some(SPACE));
     // An idle watch ends too, without a message to wake it.
     let wait = std::time::Duration::from_secs(5);
-    let ended = tokio::time::timeout(wait, events.next()).await.unwrap();
+    let ended = tokio::time::timeout(wait, events.next_live())
+        .await
+        .unwrap();
     assert!(matches!(ended, Err(spaces_client::Error::Denied)));
     r.server.abort();
     r.listener.abort();
@@ -434,8 +436,8 @@ async fn reload_applies_both_files_before_it_answers() {
         let p = pass_by(&key(issuer), &owner, "open", [0xe0; 32]);
         r.e.open_managed(&owner, SPACE, p)
     };
-    let subscribed = open(0x11).await.unwrap();
-    let (mut events, _) = subscribed.subscribe(&[(general, 0)]).await.unwrap();
+    let watching = open(0x11).await.unwrap();
+    let (mut events, _) = watching.watch(&[(general, None)], None).await.unwrap();
 
     // A new file alone changes nothing: the server never looks by itself.
     std::fs::write(&issuers, keys(0x12)).unwrap();
@@ -460,7 +462,9 @@ async fn reload_applies_both_files_before_it_answers() {
     assert!(open(0x12).await.is_err());
     // An idle subscription ends too, without a message to wake it.
     let wait = std::time::Duration::from_secs(5);
-    let ended = tokio::time::timeout(wait, events.next()).await.unwrap();
+    let ended = tokio::time::timeout(wait, events.next_live())
+        .await
+        .unwrap();
     assert!(matches!(ended, Err(spaces_client::Error::Denied)));
     listener.abort();
     r.server.abort();

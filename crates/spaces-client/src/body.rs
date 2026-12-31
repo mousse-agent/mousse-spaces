@@ -126,26 +126,6 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             id: long.id(),
         })
     }
-
-    /// The whole long body of a row that has one, read page by page and
-    /// checked against its record and lead-in.
-    pub async fn long_text(&mut self, row: &crate::Row) -> Result<String> {
-        if row.body.is_some() && !self.supports_parts() {
-            return Err(Error::UpdateRequired);
-        }
-        read_long(self.ready().await?, row).await
-    }
-}
-
-/// Read a row's long body with `body.read`, page by page, and check it.
-pub(crate) async fn read_long(
-    t: &mut crate::transport::Transport,
-    row: &crate::Row,
-) -> Result<String> {
-    let record = row.body.as_deref().ok_or(Error::Invalid)?;
-    let (channel, message) = (row.message.channel, row.message.id);
-    let text = read_whole(t, channel, message, record.length, record.sha256).await?;
-    Ok(record.check(&row.message.text, text.as_bytes())?)
 }
 
 /// The long words of a message, if they are the ones that were signed.

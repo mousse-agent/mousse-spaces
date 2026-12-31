@@ -4,10 +4,16 @@ use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
-use spaces_client::{now, pin, Address, Endpoint, Error, PendingState};
+use spaces_client::{
+    messages::Text, now, pin, Address, Client, Endpoint, Error, LiveEvent, PendingState,
+    Subscription,
+};
 use spaces_core::{
     pass::{issuer_key_id, IssuerKeys, Mode, PassLimits, SignedEnvelope, SpacePass},
-    wire::{Action, Owner},
+    wire::{
+        messages::{List, Place},
+        Action, Owner,
+    },
     Id,
 };
 use spaces_store::{GroupLimits, ManagedStore, Service, SoftwareKey, StageRequest};
@@ -30,6 +36,27 @@ const LIMITS: GroupLimits = GroupLimits {
 
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+}
+
+/// Watch a channel from its first message on.
+async fn watch(client: Client<'_>, channel: Id) -> Subscription {
+    let from = [(channel, Some(Place::default()))];
+    client.watch(&from, None).await.unwrap().0
+}
+
+/// The next event, which must be one message: its number and words.
+async fn heard(sub: &mut Subscription) -> (u64, String) {
+    let next = tokio::time::timeout(Duration::from_secs(10), sub.next_live());
+    match next.await.expect("no event").unwrap() {
+        LiveEvent::Messages { mut posts, .. } if posts.len() == 1 => {
+            let post = posts.remove(0);
+            match post.said.unwrap().text {
+                Text::Whole(text) => (post.seq, text),
+                Text::Long { .. } => panic!("expected short words"),
+            }
+        }
+        _ => panic!("expected one message"),
+    }
 }
 
 struct Tls {
@@ -677,7 +704,6 @@ fn private_dir(path: &Path) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscription_delivers_and_closes_at_the_deadline() {
-    use spaces_client::Event;
     let dir = tempfile::tempdir().unwrap();
     let r = start(&dir.path().join("managed")).await;
     let (issuer, owner) = (key(0x11), key(0x33));
@@ -702,13 +728,8 @@ async fn subscription_delivers_and_closes_at_the_deadline() {
             ..NORMAL
         },
     );
-    let (mut sub, _) =
-        r.e.open_managed(&owner, SPACE, short)
-            .await
-            .unwrap()
-            .subscribe(&[(general, 0)])
-            .await
-            .unwrap();
+    let session = r.e.open_managed(&owner, SPACE, short).await.unwrap();
+    let mut sub = watch(session, general).await;
     let mut writer =
         r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
             .await
@@ -722,19 +743,10 @@ async fn subscription_delivers_and_closes_at_the_deadline() {
         .await
         .unwrap();
     let wait = Duration::from_secs(10);
-    match tokio::time::timeout(wait, sub.next())
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        Event::Message { seq, message, .. } => {
-            assert_eq!((seq, message.text.as_str()), (1, "live"))
-        }
-        Event::Changed { .. } | Event::Read { .. } => panic!("expected the message"),
-    }
+    assert_eq!(heard(&mut sub).await, (1, "live".into()));
     // Idle and subscribed: the pass deadline closes the socket.
     let started = std::time::Instant::now();
-    let end = tokio::time::timeout(wait, sub.next()).await.unwrap();
+    let end = tokio::time::timeout(wait, sub.next_live()).await.unwrap();
     assert!(matches!(end, Err(Error::Denied)), "{:?}", end.err());
     assert!(started.elapsed() < Duration::from_secs(4));
     drop(writer);
@@ -743,7 +755,6 @@ async fn subscription_delivers_and_closes_at_the_deadline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_queued_at_the_deadline_is_dropped_not_flushed() {
-    use spaces_client::Event;
     let dir = tempfile::tempdir().unwrap();
     // A small buffer stalls the stalled reader quickly; the long send timeout
     // leaves the blocked send waiting until the pass deadline.
@@ -775,13 +786,8 @@ async fn an_event_queued_at_the_deadline_is_dropped_not_flushed() {
             ..NORMAL
         },
     );
-    let (mut sub, _) =
-        r.e.open_managed(&owner, SPACE, short)
-            .await
-            .unwrap()
-            .subscribe(&[(general, 0)])
-            .await
-            .unwrap();
+    let session = r.e.open_managed(&owner, SPACE, short).await.unwrap();
+    let mut sub = watch(session, general).await;
     let started = std::time::Instant::now();
     let mut writer =
         r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
@@ -807,9 +813,8 @@ async fn an_event_queued_at_the_deadline_is_dropped_not_flushed() {
     // event first and arrived as Denied; the dropped socket ends instead.
     let end = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            match sub.next().await {
-                Ok(Event::Message { .. } | Event::Changed { .. } | Event::Read { .. }) => {}
-                Err(e) => return e,
+            if let Err(e) = sub.next_live().await {
+                return e;
             }
         }
     })
@@ -822,7 +827,6 @@ async fn an_event_queued_at_the_deadline_is_dropped_not_flushed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_denied_subscriber_gets_no_more_events_and_is_closed() {
-    use spaces_client::Event;
     let dir = tempfile::tempdir().unwrap();
     let r = start(&dir.path().join("managed")).await;
     let (issuer, owner) = (key(0x11), key(0x33));
@@ -838,13 +842,11 @@ async fn a_denied_subscriber_gets_no_more_events_and_is_closed() {
         .await
         .unwrap()
         .general;
-    let (mut sub, _) =
+    let session =
         r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
             .await
-            .unwrap()
-            .subscribe(&[(general, 0)])
-            .await
             .unwrap();
+    let mut sub = watch(session, general).await;
     let send = |text: &'static str| {
         let e = r.e.clone();
         let (issuer, owner) = (issuer.clone(), owner.clone());
@@ -863,21 +865,13 @@ async fn a_denied_subscriber_gets_no_more_events_and_is_closed() {
         }
     };
     send("before").await;
-    let wait = Duration::from_secs(10);
-    match tokio::time::timeout(wait, sub.next())
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        Event::Message { message, .. } => assert_eq!(message.text, "before"),
-        Event::Changed { .. } | Event::Read { .. } => panic!("expected the message"),
-    }
+    assert_eq!(heard(&mut sub).await, (1, "before".into()));
     // Deny and lift at once: the subscriber admitted before is still closed.
     let now = spaces_client::now().unwrap();
     r.denials.deny([0xe0; 32], now + 60_000, now).unwrap();
     r.denials.undeny(&[0xe0; 32]);
     // Woken by the denial itself: no other change is needed to close it.
-    let end = tokio::time::timeout(Duration::from_secs(3), sub.next())
+    let end = tokio::time::timeout(Duration::from_secs(3), sub.next_live())
         .await
         .expect("the denied subscriber was not woken");
     assert!(
@@ -903,7 +897,6 @@ async fn admin_deny(path: &Path, endpoint: [u8; 32], until: u64) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deny_waits_for_an_authorized_event_and_nothing_follows_it() {
-    use spaces_client::Event;
     let dir = tempfile::tempdir().unwrap();
     let pause = std::sync::Arc::new(mousse_spaces::Pause::default());
     let live = mousse_spaces::LiveLimits {
@@ -924,13 +917,11 @@ async fn deny_waits_for_an_authorized_event_and_nothing_follows_it() {
         .await
         .unwrap()
         .general;
-    let (mut sub, _) =
+    let session =
         r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
             .await
-            .unwrap()
-            .subscribe(&[(general, 0)])
-            .await
             .unwrap();
+    let mut sub = watch(session, general).await;
     let mut w =
         r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
             .await
@@ -960,15 +951,8 @@ async fn deny_waits_for_an_authorized_event_and_nothing_follows_it() {
     assert_eq!(deny.await.unwrap(), "denied");
     // The event written before `deny` returned arrives; nothing after it.
     let wait = Duration::from_secs(10);
-    match tokio::time::timeout(wait, sub.next())
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        Event::Message { message, .. } => assert_eq!(message.text, "authorized"),
-        Event::Changed { .. } | Event::Read { .. } => panic!("expected the message"),
-    }
-    let end = tokio::time::timeout(wait, sub.next()).await.unwrap();
+    assert_eq!(heard(&mut sub).await, (1, "authorized".into()));
+    let end = tokio::time::timeout(wait, sub.next_live()).await.unwrap();
     assert!(
         matches!(end, Err(Error::Denied)),
         "expected access_denied, got {:?}",
@@ -1013,7 +997,7 @@ async fn deny_waits_for_a_request_that_still_runs() {
     assert!(early.is_err(), "deny returned while a request still ran");
     // It holds already for all others.
     assert!(r.denials.denied(&[0xe0; 32], now().unwrap()));
-    assert!(late.history(general, None).await.is_err());
+    assert!(late.list(&List::newest(general, 1)).await.is_err());
     let messages = || -> i64 {
         blocker
             .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
@@ -1055,12 +1039,8 @@ fn a_denial_holds_while_the_server_has_no_thread() {
             r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
         };
         let mut writer = open().await.unwrap();
-        let (mut sub, _) = open()
-            .await
-            .unwrap()
-            .subscribe(&[(general, 0)])
-            .await
-            .unwrap();
+        let session = open().await.unwrap();
+        let mut sub = watch(session, general).await;
         // Its first look for messages needs a thread too: only then is it idle.
         assert_eq!(polls.recv().await, Some(SPACE));
 
@@ -1086,7 +1066,7 @@ fn a_denial_holds_while_the_server_has_no_thread() {
         let path = r.admin.clone();
         let deny = tokio::spawn(async move { admin_deny(&path, endpoint, until).await });
         // The session that is idle ends at once.
-        let end = tokio::time::timeout(Duration::from_secs(3), sub.next()).await;
+        let end = tokio::time::timeout(Duration::from_secs(3), sub.next_live()).await;
         let end = end.expect("the denial waited for a thread");
         assert!(matches!(end, Err(Error::Denied)));
         assert!(r.denials.denied(&endpoint, now().unwrap()));
@@ -1823,13 +1803,11 @@ async fn subscribed_session_survives_lease_renewals_and_delivers() {
             .await
             .unwrap();
     let general = client.group_directory().await.unwrap().channels[0].id;
-    let (mut sub, _) =
+    let session =
         r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
             .await
-            .unwrap()
-            .subscribe(&[(general, 0)])
-            .await
             .unwrap();
+    let mut sub = watch(session, general).await;
     // Wait until all renewals finished (~2.5 s, well past the initial 1 s lease).
     renewer.await.unwrap();
     // Subscription must still be open and deliver a new message immediately.
@@ -1845,14 +1823,7 @@ async fn subscribed_session_survives_lease_renewals_and_delivers() {
         .acknowledge()
         .await
         .unwrap();
-    let ev = timeout(Duration::from_secs(5), sub.next())
-        .await
-        .expect("timed out waiting for event after lease renewal")
-        .expect("subscription closed during lease renewals");
-    assert!(matches!(
-        ev,
-        spaces_client::Event::Message { seq: 1, ref message, .. } if message.text == "after-renewal"
-    ));
+    assert_eq!(heard(&mut sub).await, (1, "after-renewal".into()));
     drop(sub);
     r.shutdown().await;
 }
@@ -1868,13 +1839,11 @@ async fn subscribed_session_stays_open_across_live_reauth_and_rejects_bad_pass()
             .await
             .unwrap();
     let general = client.group_directory().await.unwrap().channels[0].id;
-    let (mut sub, _) =
+    let session =
         r.e.open_managed(&owner, SPACE, short_pass(0x33, 1_500))
             .await
-            .unwrap()
-            .subscribe(&[(general, 0)])
-            .await
             .unwrap();
+    let mut sub = watch(session, general).await;
     assert!(sub.can_reauth());
     // Extend in place with a fresh pass before the 1.5 s pass expires.
     let end = sub.reauth(short_pass(0x33, 60_000)).await.unwrap();
@@ -1893,17 +1862,10 @@ async fn subscribed_session_stays_open_across_live_reauth_and_rejects_bad_pass()
         .acknowledge()
         .await
         .unwrap();
-    let ev = timeout(Duration::from_secs(5), sub.next())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        ev,
-        spaces_client::Event::Message { seq: 1, ref message, .. } if message.text == "post-reauth"
-    ));
+    assert_eq!(heard(&mut sub).await, (1, "post-reauth".into()));
     // A non-extending pass closes the subscription at once.
     assert!(sub.reauth(short_pass(0x33, 1_000)).await.is_err());
-    assert!(timeout(Duration::from_secs(2), sub.next())
+    assert!(timeout(Duration::from_secs(2), sub.next_live())
         .await
         .unwrap()
         .is_err());
@@ -1921,13 +1883,11 @@ async fn subscribed_session_still_closes_when_pass_expires_during_lease_renewal(
             .await
             .unwrap();
     let general = client.group_directory().await.unwrap().channels[0].id;
-    let (mut sub, _) =
+    let session =
         r.e.open_managed(&owner, SPACE, short_pass(0x33, 800))
             .await
-            .unwrap()
-            .subscribe(&[(general, 0)])
-            .await
             .unwrap();
+    let mut sub = watch(session, general).await;
     // Renew the lease continuously; the pass itself is NOT renewed.
     let assignments = r.assignments.clone();
     let renewer = tokio::spawn(async move {
@@ -1936,7 +1896,7 @@ async fn subscribed_session_still_closes_when_pass_expires_during_lease_renewal(
             assignments.set(SPACE, assignment(60_000));
         }
     });
-    let err = timeout(Duration::from_secs(5), sub.next())
+    let err = timeout(Duration::from_secs(5), sub.next_live())
         .await
         .expect("subscription stayed open past pass expiry")
         .err();
@@ -1956,16 +1916,14 @@ async fn subscribed_session_ends_at_once_on_assignment_removal_or_changed_terms(
             .unwrap();
     let general = client.group_directory().await.unwrap().channels[0].id;
     // 1. Direct removal closes idle subscription immediately.
-    let (mut sub1, _) =
+    let session =
         r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
             .await
-            .unwrap()
-            .subscribe(&[(general, 0)])
-            .await
             .unwrap();
+    let mut sub1 = watch(session, general).await;
     r.assignments.remove(SPACE);
     assert_eq!(
-        timeout(Duration::from_secs(2), sub1.next())
+        timeout(Duration::from_secs(2), sub1.next_live())
             .await
             .expect("removed assignment did not close subscriber")
             .err(),
@@ -1973,18 +1931,16 @@ async fn subscribed_session_ends_at_once_on_assignment_removal_or_changed_terms(
     );
     // 2. Changed terms (history_days) closes idle subscription immediately.
     r.assignments.set(SPACE, assignment(60_000));
-    let (mut sub2, _) =
+    let session =
         r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
             .await
-            .unwrap()
-            .subscribe(&[(general, 0)])
-            .await
             .unwrap();
+    let mut sub2 = watch(session, general).await;
     let mut changed = assignment(60_000);
     changed.history_days = 7;
     r.assignments.set(SPACE, changed);
     assert_eq!(
-        timeout(Duration::from_secs(2), sub2.next())
+        timeout(Duration::from_secs(2), sub2.next_live())
             .await
             .expect("changed terms did not close subscriber")
             .err(),
@@ -2024,18 +1980,13 @@ async fn message_in_ninth_unopened_channel_during_lease_rollover() {
     }
     // Now switch to a short 1 s lease and roll it while creating the 9th channel.
     r.assignments.set(SPACE, assignment(1_000));
-    let opts: Vec<(Id, Option<u64>)> = first_eight.iter().map(|id| (*id, Some(0))).collect();
-    let (mut sub, _) =
+    let start = Some(Place::default());
+    let mut channels: Vec<_> = first_eight.iter().map(|id| (*id, start)).collect();
+    let session =
         r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
             .await
-            .unwrap()
-            .subscribe_with(spaces_client::SubscribeOptions {
-                channels: &opts,
-                revision: None,
-                read_marks: &[],
-            })
-            .await
             .unwrap();
+    let (mut sub, _) = session.watch(&channels, None).await.unwrap();
     // Roll the 1 s lease while creating the 9th channel and posting into it.
     tokio::time::sleep(Duration::from_millis(400)).await;
     r.assignments.set(SPACE, assignment(1_000));
@@ -2062,48 +2013,17 @@ async fn message_in_ninth_unopened_channel_during_lease_rollover() {
     tokio::time::sleep(Duration::from_millis(750)).await;
     r.assignments.set(SPACE, assignment(1_000));
     // Existing subscription stays open across the rollover and reports the 9th channel.
-    let ev = timeout(Duration::from_secs(5), sub.next_live())
-        .await
-        .expect("timed out waiting for changed event across lease rollover")
-        .expect("watch closed during lease rollover");
-    match ev {
-        spaces_client::LiveEvent::Changed {
-            channels_added,
-            channels_removed,
-            ..
-        } => {
-            assert_eq!(channels_added, vec![ninth]);
-            assert!(channels_removed.is_empty());
-        }
-        other => panic!(
-            "expected Changed event, got {:?}",
-            std::mem::discriminant(&other)
-        ),
-    }
-    // Re-subscribe to all 9 channels starting at 0 for the new one and receive its message.
-    let mut all_nine = opts;
-    all_nine.push((ninth, Some(0)));
-    let (mut sub9, ack9) =
+    let (_, added, removed) = changed(&mut sub).await;
+    assert_eq!((added, removed), (vec![ninth], vec![]));
+    // Watch all nine, the new one from its start, and receive its message.
+    channels.push((ninth, start));
+    let session =
         r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
             .await
-            .unwrap()
-            .subscribe_with(spaces_client::SubscribeOptions {
-                channels: &all_nine,
-                revision: None,
-                read_marks: &[],
-            })
-            .await
             .unwrap();
-    assert_eq!(ack9.channels.len(), 9);
-    let msg = timeout(Duration::from_secs(5), sub9.next_live())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        msg,
-        spaces_client::LiveEvent::Message { channel, seq: 1, ref message, .. }
-            if channel == ninth && message.text == "hello-ninth"
-    ));
+    let (mut sub, watched) = session.watch(&channels, None).await.unwrap();
+    assert_eq!(watched.len(), 9);
+    assert_eq!(heard(&mut sub).await, (1, "hello-ninth".into()));
     r.shutdown().await;
 }
 
@@ -2120,7 +2040,7 @@ async fn revoke_endpoint_closes_the_device_stream_without_a_deny() {
             .await
             .unwrap();
     let general = c.group_directory().await.unwrap().channels[0].id;
-    let (mut sub, _) = c.subscribe(&[(general, 0)]).await.unwrap();
+    let mut sub = watch(c, general).await;
 
     let body = cbor::encode(&Value::Map(vec![
         (1, Value::Text("revoke_endpoint".into())),
@@ -2134,7 +2054,7 @@ async fn revoke_endpoint_closes_the_device_stream_without_a_deny() {
 
     let end = timeout(Duration::from_secs(5), async {
         loop {
-            if let Err(e) = sub.next().await {
+            if let Err(e) = sub.next_live().await {
                 return e;
             }
         }
@@ -2151,13 +2071,13 @@ async fn revoke_endpoint_closes_the_device_stream_without_a_deny() {
 }
 
 /// The next event, which must be a change: its revision, gains and losses.
-async fn changed(sub: &mut spaces_client::Subscription) -> (u64, Vec<Id>, Vec<Id>) {
+async fn changed(sub: &mut Subscription) -> (u64, Vec<Id>, Vec<Id>) {
     match timeout(Duration::from_secs(5), sub.next_live())
         .await
         .expect("no event")
         .unwrap()
     {
-        spaces_client::LiveEvent::Changed {
+        LiveEvent::Changed {
             revision,
             channels_added,
             channels_removed,
@@ -2189,7 +2109,7 @@ fn fill_channels(root: &Path, me: Id, from: u64, to: u64) {
     tx.commit().unwrap();
 }
 
-/// With `watch-changes`, a watch over any number of channels is told each
+/// A watch over any number of channels is told each
 /// revision's visibility changes from the Group's log: nothing for an
 /// unrelated change, pages of channels for a large one (seen by the client
 /// as one event), and a reset only when it is behind what the log keeps.
@@ -2207,20 +2127,10 @@ async fn a_watch_over_many_channels_is_told_changes_from_the_log() {
     let general = directory.channels[0].id;
     let me = directory.my_member_id;
     fill_channels(&root, me, 0, 1100);
-    let watch = || async {
+    let open = || {
         r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
-            .await
-            .unwrap()
-            .subscribe_with(spaces_client::SubscribeOptions {
-                channels: &[(general, Some(0))],
-                revision: None,
-                read_marks: &[],
-            })
-            .await
-            .unwrap()
-            .0
     };
-    let mut sub = watch().await;
+    let mut sub = watch(open().await.unwrap(), general).await;
     // Unrelated revisions: an empty change each, never a reset.
     let mut last = 0;
     for n in 0..3u8 {
@@ -2261,7 +2171,8 @@ async fn a_watch_over_many_channels_is_told_changes_from_the_log() {
         let file = root.join("spaces").join(hex::encode(SPACE));
         let db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
         db.busy_timeout(Duration::from_secs(5)).unwrap();
-        db.execute("UPDATE visibility_floor SET rev=rev+100", [])
+        let kept = [revision as i64 + 1];
+        db.execute("UPDATE visibility_floor SET rev=?", kept)
             .unwrap();
     }
     writer
@@ -2276,7 +2187,7 @@ async fn a_watch_over_many_channels_is_told_changes_from_the_log() {
         .unwrap();
     assert_eq!(reset.err(), Some(Error::ResetRequired));
     // Starting over works, and every channel can be listed to the end.
-    let _again = watch().await;
+    let _again = watch(open().await.unwrap(), general).await;
     let mut seen = 0;
     let mut after = None;
     loop {
@@ -2291,8 +2202,8 @@ async fn a_watch_over_many_channels_is_told_changes_from_the_log() {
     r.shutdown().await;
 }
 
-/// A `watch-changes` watch that went away before it was told a change (here
-/// with both pages unread) is told it in full when it subscribes again from
+/// A watch that went away before it was told a change (here
+/// with both pages unread) is told it in full when it watches again from
 /// its revision; from a revision older than the log keeps, it starts over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_watch_resumes_changes_from_its_revision() {
@@ -2315,16 +2226,12 @@ async fn a_watch_resumes_changes_from_its_revision() {
             e.open_managed(owner, SPACE, pass)
                 .await
                 .unwrap()
-                .subscribe_with(spaces_client::SubscribeOptions {
-                    channels: &[(general, Some(0))],
-                    revision,
-                    read_marks: &[],
-                })
+                .watch(&[(general, None)], revision)
                 .await
         }
     };
-    let (sub, ack) = watch(None).await.unwrap();
-    let at = ack.revision;
+    let (sub, _) = watch(None).await.unwrap();
+    let at = sub.revision();
     // 600 channels and one more are gained while the watch reads nothing,
     // then it goes away.
     fill_channels(&root, me, 3000, 3600);
@@ -2341,8 +2248,8 @@ async fn a_watch_resumes_changes_from_its_revision() {
         .unwrap()
         .unwrap();
     drop(sub);
-    let (mut sub, ack) = watch(Some(at)).await.unwrap();
-    assert_eq!(ack.revision, at);
+    let (mut sub, _) = watch(Some(at)).await.unwrap();
+    assert_eq!(sub.revision(), at);
     let (revision, added, removed) = changed(&mut sub).await;
     assert_eq!(revision, at + 1);
     assert_eq!(added.len(), 601);
@@ -2366,7 +2273,7 @@ async fn a_watch_resumes_changes_from_its_revision() {
     r.shutdown().await;
 }
 
-/// The revision a caller is shown, in the subscribe reply and on each
+/// The revision a caller is shown, as a watch starts and on each
 /// change, is one it may save: reconnecting from it, also after a watch
 /// stopped right after the first page of a change, skips no change and tells
 /// none twice.
@@ -2391,19 +2298,15 @@ async fn a_saved_checkpoint_never_skips_or_repeats_a_change() {
             e.open_managed(owner, SPACE, pass)
                 .await
                 .unwrap()
-                .subscribe_with(spaces_client::SubscribeOptions {
-                    channels: &[(general, Some(0))],
-                    revision,
-                    read_marks: &[],
-                })
+                .watch(&[(general, None)], revision)
                 .await
                 .unwrap()
         }
     };
     // What the caller has applied, and the checkpoint it saved.
     let mut applied: std::collections::BTreeSet<Id> = std::collections::BTreeSet::new();
-    let (sub, ack) = watch(None).await;
-    let mut saved = ack.revision;
+    let (sub, _) = watch(None).await;
+    let mut saved = sub.revision();
     drop(sub);
 
     // A change of two pages: the watch stops right after decoding the first.
@@ -2420,8 +2323,8 @@ async fn a_saved_checkpoint_never_skips_or_repeats_a_change() {
         .await
         .unwrap()
         .unwrap();
-    let (mut sub, ack) = watch(Some(saved)).await;
-    assert_eq!(ack.revision, saved, "the reply never runs ahead");
+    let (mut sub, _) = watch(Some(saved)).await;
+    assert_eq!(sub.revision(), saved, "the reply never runs ahead");
     let page = timeout(Duration::from_secs(5), sub.next_frame())
         .await
         .expect("no page")
@@ -2444,8 +2347,8 @@ async fn a_saved_checkpoint_never_skips_or_repeats_a_change() {
         .await
         .unwrap()
         .unwrap();
-    let (mut sub, ack) = watch(Some(saved)).await;
-    assert_eq!(ack.revision, saved);
+    let (mut sub, _) = watch(Some(saved)).await;
+    assert_eq!(sub.revision(), saved);
     let (revision, added, removed) = changed(&mut sub).await;
     assert!(removed.is_empty());
     for id in &added {
@@ -2458,8 +2361,8 @@ async fn a_saved_checkpoint_never_skips_or_repeats_a_change() {
     drop(sub);
 
     // Third reconnect, from the checkpoint after the change: nothing again.
-    let (mut sub, ack) = watch(Some(saved)).await;
-    assert_eq!(ack.revision, saved);
+    let (mut sub, _) = watch(Some(saved)).await;
+    assert_eq!(sub.revision(), saved);
     assert!(timeout(Duration::from_millis(300), sub.next_live())
         .await
         .is_err());
@@ -2502,7 +2405,7 @@ async fn a_deletion_closes_sessions_from_before_it_and_spares_those_after() {
     // The session from before is closed by the deletion.
     let closed = timeout(Duration::from_secs(5), async {
         loop {
-            if before.history(general, None).await.is_err() {
+            if before.list(&List::newest(general, 1)).await.is_err() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

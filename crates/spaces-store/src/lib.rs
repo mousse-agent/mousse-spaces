@@ -39,7 +39,7 @@ mod limits;
 mod managed;
 mod message_body;
 mod message_files;
-pub use exchange::{Ack, Entry, Extra, Lookup, Page, RemoteSession};
+pub use exchange::{Ack, Extra, Lookup, RemoteSession};
 pub use genesis::{Authority as GroupAuthority, StoredGenesis, Transfer as OwnerTransfer};
 pub use limits::{GroupLimits, GroupUsage};
 pub use managed::{
@@ -55,9 +55,6 @@ mod private;
 mod private_abilities;
 pub use private_abilities::{DeviceAbilities, EpochMark};
 mod reactions;
-pub use reactions::{
-    group_rows as group_reaction_rows, Change as ReactionChange, RowPage as ReactionRows,
-};
 mod read_state;
 pub use read_state::ReadPlace;
 mod recovery;

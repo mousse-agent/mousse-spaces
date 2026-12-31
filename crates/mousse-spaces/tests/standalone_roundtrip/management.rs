@@ -172,18 +172,10 @@ async fn a_page_and_a_watch_start_where_messages_were_deleted() {
 
     let server = Keys::generate().start(root.path()).await;
     let mut current = server.endpoint.open(&mina, g.group).await.unwrap();
-    let page = current.history(g.general, None).await.unwrap();
-    assert_eq!((page.head, page.floor, page.rows.len()), (2, 2, 0));
+    let page = current.list(&newest(g.general)).await.unwrap();
+    assert_eq!((page.head, page.floor, page.posts.len()), (2, 2, 0));
     // Live delivery from before the floor skips the purged messages.
-    let (mut sub, heads) = server
-        .endpoint
-        .open(&mina, g.group)
-        .await
-        .unwrap()
-        .subscribe(&[(g.general, 0)])
-        .await
-        .unwrap();
-    assert_eq!(heads, [2]);
+    let mut sub = live::watch(&server.endpoint, &mina, g.group, g.general).await;
     let mut sender = server.endpoint.open(&mina, g.group).await.unwrap();
     let draft = sender.prepare(g.general, "After").unwrap();
     sender
@@ -193,14 +185,9 @@ async fn a_page_and_a_watch_start_where_messages_were_deleted() {
         .acknowledge()
         .await
         .unwrap();
-    let event = timeout(Duration::from_secs(20), sub.next())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        event,
-        spaces_client::Event::Message { seq: 3, .. }
-    ));
-    assert_eq!(sub.cursors(), [(g.general, 3)]);
+    assert_eq!(
+        live::heard(&mut sub, 1).await.unwrap(),
+        [(3, "After".into())]
+    );
     server.shutdown().await;
 }

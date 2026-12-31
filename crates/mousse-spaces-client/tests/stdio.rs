@@ -4857,12 +4857,11 @@ async fn sent_text_never_reaches_the_disk_and_a_killed_client_still_retries_once
         .open(&key(3), group)
         .await
         .unwrap()
-        .history(ids[0], None)
+        .list(&List::newest(ids[0], 100))
         .await
         .unwrap()
-        .rows[0]
-        .message
-        .id;
+        .posts[0]
+        .id();
     let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":hex::encode(ids[0]),
         "text":REPLY,"replyTo":hex::encode(asked),"version":"0"});
     assert_eq!(
@@ -4906,7 +4905,7 @@ async fn sent_text_never_reaches_the_disk_and_a_killed_client_still_retries_once
         .open(&owner, group)
         .await
         .unwrap()
-        .history(ids[0], None)
+        .list(&List::newest(ids[0], 100))
         .await
         .unwrap();
     assert_eq!(page.head, 2, "each committed once");
@@ -5119,7 +5118,7 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
         .open(&owner, group)
         .await
         .unwrap()
-        .history(ids[0], None)
+        .list(&List::newest(ids[0], 100))
         .await
         .unwrap();
     assert_eq!(page.head, 4, "each message exactly once");
@@ -5211,7 +5210,7 @@ async fn a_damaged_outline_is_never_sent_as_a_new_message() {
         .open(&key(3), group)
         .await
         .unwrap()
-        .history(ids[0], None)
+        .list(&List::newest(ids[0], 100))
         .await
         .unwrap();
     assert_eq!(page.head, 1);
@@ -5976,8 +5975,8 @@ async fn a_message_is_posted_once_however_many_were_sent_before_its_retry() {
     close(p);
     let owner = key(3);
     let mut observer = e.open(&owner, group).await.unwrap();
-    let page = observer.history(general, None).await.unwrap();
-    assert_eq!((page.head, page.rows.len()), (2, 2), "each is there once");
+    let page = observer.list(&List::newest(general, 100)).await.unwrap();
+    assert_eq!((page.head, page.posts.len()), (2, 2), "each is there once");
     assert_eq!(
         count(dir, "SELECT count(*) FROM drafts"),
         2 + 4096 + later() as i64
@@ -6186,7 +6185,11 @@ async fn a_group_is_handed_over_once_with_4096_transfers_before_each_retry() {
     let done = twice(od, None, "groups.transfer.status", &status);
     assert_eq!(done["state"], "committed");
 
-    let head = observer.history(g.general, None).await.unwrap().head;
+    let head = observer
+        .list(&List::newest(g.general, 100))
+        .await
+        .unwrap()
+        .head;
     assert_eq!(head, 2, "one offer and one acceptance");
     assert_eq!(observer.group_info().await.unwrap().revision, revision + 1);
     drop(observer);
@@ -6534,7 +6537,11 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
     p.0.kill().unwrap();
     p.0.wait().unwrap();
     assert_eq!(
-        observer.history(g.general, None).await.unwrap().head,
+        observer
+            .list(&List::newest(g.general, 100))
+            .await
+            .unwrap()
+            .head,
         2,
         "the server has it"
     );
@@ -6570,7 +6577,14 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
     assert_eq!(retried["messageId"], rows[1]["messageId"]);
     let asked = p.call("groups.open", &asking(&mine, ids));
     assert_eq!(named(&asked), names(&[("2", "canary-local-id")]));
-    assert_eq!(observer.history(g.general, None).await.unwrap().head, 2);
+    assert_eq!(
+        observer
+            .list(&List::newest(g.general, 100))
+            .await
+            .unwrap()
+            .head,
+        2
+    );
     p.finish();
     other.finish();
     drop((observer, relay));
@@ -6995,10 +7009,10 @@ async fn a_repeated_send_gets_its_first_receipt_from_an_older_and_from_a_new_sto
         assert_eq!(next["result"]["sequence"], "2");
         close(p);
         let mut observer = e.open(&owner, group).await.unwrap();
-        let there = observer.history(*id, None).await.unwrap();
-        assert_eq!((there.head, there.rows.len()), (2, 2));
-        assert_eq!(first["messageId"], hex::encode(there.rows[1].message.id));
-        assert_eq!(send["createdAt"], there.rows[1].message.created);
+        let there = observer.list(&List::newest(*id, 100)).await.unwrap();
+        assert_eq!((there.head, there.posts.len()), (2, 2));
+        assert_eq!(first["messageId"], hex::encode(there.posts[0].id()));
+        assert_eq!(send["createdAt"], there.posts[0].wrote.created);
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -7058,7 +7072,14 @@ async fn a_changed_send_is_refused_and_leaves_the_original_repeatable() {
         }
     }
     for (channel, head) in [(ids[0], 1), (side, 0)] {
-        assert_eq!(observer.history(channel, None).await.unwrap().head, head);
+        assert_eq!(
+            observer
+                .list(&List::newest(channel, 100))
+                .await
+                .unwrap()
+                .head,
+            head
+        );
     }
     drop(observer);
     stop.send(()).unwrap();
@@ -7141,7 +7162,14 @@ async fn a_recoverable_send_is_asked_for_exactly_and_older_callers_keep_theirs()
     close(p);
     let owner = key(3);
     let mut observer = e.open(&owner, group).await.unwrap();
-    assert_eq!(observer.history(ids[0], None).await.unwrap().head, 3);
+    assert_eq!(
+        observer
+            .list(&List::newest(ids[0], 100))
+            .await
+            .unwrap()
+            .head,
+        3
+    );
     drop(observer);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -7196,12 +7224,26 @@ async fn a_recoverable_send_waits_for_access() {
     for send in [&arrived, &waiting] {
         assert_eq!(p.call("groups.send", send)["error"], "access_denied");
     }
-    assert_eq!(observer.history(shared, None).await.unwrap().head, 1);
+    assert_eq!(
+        observer
+            .list(&List::newest(shared, 100))
+            .await
+            .unwrap()
+            .head,
+        1
+    );
     let back = Action::UpdateChannel(shared, team(both));
     observer.command([6; 16], back).await.unwrap();
     assert_eq!(p.call("groups.send", &arrived)["result"], first);
     assert_eq!(p.call("groups.send", &waiting)["result"]["sequence"], "2");
-    assert_eq!(observer.history(shared, None).await.unwrap().head, 2);
+    assert_eq!(
+        observer
+            .list(&List::newest(shared, 100))
+            .await
+            .unwrap()
+            .head,
+        2
+    );
     close(p);
     drop(observer);
     stop.send(()).unwrap();
