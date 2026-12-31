@@ -319,10 +319,7 @@ fn a_reply_naming_a_bot_outside_its_limit_posts_but_starts_nothing() {
     assert_eq!(a.asks(NOTES), [(2, Some((a.build, [1; 16])))]);
     // Jo lets Build start Calc only. The Group revision stays.
     let revision = a.revision();
-    assert_eq!(
-        a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![calc])]),
-        Ok(1)
-    );
+    assert_eq!(a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![calc])]).unwrap(), 1);
     assert_eq!(a.revision(), revision);
     a.says(3, &[a.build]);
     a.ask(BUILD, a.build, 4, 3, &[a.notes, calc]).unwrap();
@@ -346,7 +343,7 @@ fn an_empty_limit_starts_no_bot() {
     a.grant(a.build, 30);
     a.grant(a.notes, 31);
     a.grant(calc, 32);
-    assert_eq!(a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![])]), Ok(1));
+    assert_eq!(a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![])]).unwrap(), 1);
     a.says(1, &[a.build]);
     a.ask(BUILD, a.build, 2, 1, &[a.notes, calc]).unwrap();
     assert!(a.asks(NOTES).is_empty());
@@ -459,10 +456,7 @@ fn only_the_bots_owner_sets_or_reads_its_limit() {
     assert_eq!(a.limits(MINA), (0, vec![]));
     assert_eq!(a.limits(JO), (1, vec![limit(a.build, &[a.notes])]));
     // A limit may name another owner's bot.
-    assert_eq!(
-        a.set_limits(MINA, a.owner, 54, 0, &[(calc, vec![a.build])]),
-        Ok(1)
-    );
+    assert_eq!(a.set_limits(MINA, a.owner, 54, 0, &[(calc, vec![a.build])]).unwrap(), 1);
     assert_eq!(a.limits(MINA), (1, vec![limit(calc, &[a.build])]));
     assert_eq!(a.limits(JO).0, 1);
     // A bot key neither reads nor sets limits, its own included.
@@ -487,10 +481,7 @@ fn a_set_checks_the_owners_version_and_answers_a_retry_from_its_receipt() {
     let jo = a.person(JO);
     assert_eq!(jo.apply_signed(&first, AT).unwrap().0.revision, 1);
     // A set naming only Notes leaves Build's limit as it was.
-    assert_eq!(
-        a.set_limits(JO, a.jo, 52, 1, &[(a.notes, vec![a.build])]),
-        Ok(2)
-    );
+    assert_eq!(a.set_limits(JO, a.jo, 52, 1, &[(a.notes, vec![a.build])]).unwrap(), 2);
     let mut both = vec![limit(a.build, &[calc]), limit(a.notes, &[a.build])];
     both.sort_by_key(|l| l.bot);
     assert_eq!(a.limits(JO), (2, both));
@@ -504,10 +495,7 @@ fn a_set_checks_the_owners_version_and_answers_a_retry_from_its_receipt() {
         Err(Policy(Conflict))
     ));
     // Content already saved keeps the version.
-    assert_eq!(
-        a.set_limits(JO, a.jo, 53, 2, &[(a.build, vec![calc])]),
-        Ok(2)
-    );
+    assert_eq!(a.set_limits(JO, a.jo, 53, 2, &[(a.build, vec![calc])]).unwrap(), 2);
     // A status for an operation never used finds nothing.
     let unused = a.limits_record(JO, a.jo, 54, 2, &[(a.build, vec![])]);
     assert!(denied(jo.command_status(&unused)));
@@ -519,10 +507,7 @@ fn a_limit_lists_any_bot_the_group_knows_and_a_set_names_at_most_64() {
     let calc = a.calc(40);
     // A removed bot may be listed (it starts nothing while it is gone)...
     a.by(MINA, 41, RemoveBot(calc)).unwrap();
-    assert_eq!(
-        a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![calc])]),
-        Ok(1)
-    );
+    assert_eq!(a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![calc])]).unwrap(), 1);
     // ...but never an ID that was not a bot here.
     assert!(matches!(
         a.set_limits(JO, a.jo, 51, 1, &[(a.build, vec![[0x99; 16]])]),
@@ -544,17 +529,15 @@ fn a_limit_lists_any_bot_the_group_knows_and_a_set_names_at_most_64() {
     assert!(denied(a.set_limits(JO, a.jo, 52, 1, &[(spare, vec![])])));
     // A limit lists any number of bots; a set names at most 64 limits.
     let many = sorted(&a.many_bots(65));
-    assert_eq!(
-        a.set_limits(JO, a.jo, 53, 1, &[(a.build, many.clone())]),
-        Ok(2)
-    );
+    let wide = a.set_limits(JO, a.jo, 53, 1, &[(a.build, many.clone())]);
+    assert_eq!(wide.unwrap(), 2);
     assert_eq!(a.limits(JO).1[0].may_ask.len(), 65);
     let limits: Vec<(Id, Vec<Id>)> = many.iter().map(|b| (*b, vec![])).collect();
     assert!(matches!(
         a.set_limits(JO, a.jo, 54, 2, &limits),
         Err(Policy(Limit))
     ));
-    assert_eq!(a.set_limits(JO, a.jo, 55, 2, &limits[..64]), Ok(3));
+    assert_eq!(a.set_limits(JO, a.jo, 55, 2, &limits[..64]).unwrap(), 3);
 }
 
 #[test]
@@ -627,7 +610,7 @@ fn a_file_with_mute_tombstones_takes_bot_limits_beside_them() {
             rusqlite::params![key(JO).public_key().as_bytes().as_slice(), [71u8; 16]],
         )
         .unwrap();
-    assert_eq!(a.set_limits(JO, a.jo, 72, 0, &[(a.build, vec![])]), Ok(1));
+    assert_eq!(a.set_limits(JO, a.jo, 72, 0, &[(a.build, vec![])]).unwrap(), 1);
     // Both mute namespaces still hold their IDs for a limits set.
     for op in [70, 71] {
         assert!(matches!(
