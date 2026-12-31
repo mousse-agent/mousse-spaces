@@ -423,8 +423,7 @@ impl BotClient<'_> {
         reply_to: Option<Id>,
         authorization: Option<&[u8]>,
     ) -> Result<InFlight<'_>> {
-        self.transmit_guarded(draft, reply_to, authorization, None)
-            .await
+        self.transmit_guarded(draft, reply_to, authorization, None).await
     }
 
     /// [`Self::transmit_authorized`] that commits only while the Group is at
@@ -472,8 +471,7 @@ impl BotClient<'_> {
         authorization: Option<&[u8]>,
         expected: Option<u64>,
     ) -> Result<()> {
-        self.reply_body(draft, reply_to, authorization, expected)
-            .map(|_| ())
+        self.reply_body(draft, reply_to, authorization, expected).map(|_| ())
     }
 
     /// Whether a reply may name the revision it commits at: the server

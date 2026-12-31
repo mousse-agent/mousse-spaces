@@ -2070,7 +2070,8 @@ fn a_guarded_reply_commits_only_at_the_revision_its_readers_were_checked() {
     assert!(now > checked);
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 3, vec![]);
     let id = Message::verify(&raw).unwrap().0.id;
-    let guarded = |rev| build.send_guarded(&raw, &meta, None, Some([1; 16]), None, None, Some(rev), 1);
+    let guarded =
+        |rev| build.send_guarded(&raw, &meta, None, Some([1; 16]), None, None, Some(rev), 1);
     assert!(matches!(guarded(checked), Err(Policy(Stale))));
     // Nothing is kept and the revision is unchanged, so the same draft can go
     // again once its readers are checked at the new revision.
@@ -2095,7 +2096,8 @@ fn every_change_of_a_channels_readers_ends_a_guarded_reply_checked_before_it() {
     a.grant(a.build, 50);
     a.says(JO, a.design, 1, vec![a.build]).unwrap();
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 3, vec![]);
-    let guarded = |rev| build.send_guarded(&raw, &meta, None, Some([1; 16]), None, None, Some(rev), 1);
+    let guarded =
+        |rev| build.send_guarded(&raw, &meta, None, Some([1; 16]), None, None, Some(rev), 1);
     let design = |members: Vec<Id>, bots: Vec<Id>| {
         Update(
             a.design,
