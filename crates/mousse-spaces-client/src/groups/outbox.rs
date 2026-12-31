@@ -152,18 +152,19 @@ async fn acknowledged_files(
     let saved = profile
         .db
         .query_row(
-            "SELECT channel,record,seq FROM drafts WHERE scope=? AND client_id=? AND seq IS NOT NULL",
+            "SELECT channel,record,seq,committed FROM drafts WHERE scope=? AND client_id=? AND seq IS NOT NULL",
             params![req.group_id, token],
             |row| {
                 Ok((
                     row.get::<_, Id>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((original, record, seq)) = saved else {
+    let Some((original, record, seq, committed)) = saved else {
         return Ok(None);
     };
     // Current access first, through the server grant, as every other retry.
@@ -192,10 +193,16 @@ async fn acknowledged_files(
     }
     // Fresh uploads a restart began for this retry: their names go too.
     super::files::drop_names(&profile.db, &req.group_id, &req.files)?;
-    Ok(Some(json!({
+    let mut receipt = json!({
         "groupId":req.group_id, "channelId":req.channel_id, "clientMessageId":token,
-        "messageId":hex::encode(outline.id), "sequence":u64::try_from(seq).map_err(|_| STORAGE)?.to_string()
-    })))
+        "messageId":hex::encode(outline.id), "sequence":u64::try_from(seq).map_err(|_| STORAGE)?.to_string(),
+        "created":outline.created
+    });
+    // Not known for one saved before the column was.
+    if let Some(committed) = committed {
+        receipt["committed"] = json!(committed);
+    }
+    Ok(Some(receipt))
 }
 
 /// What a send transmits: an ordinary message, or a long one (`parts-v1`).
@@ -340,13 +347,14 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         ack => ack?,
     };
     let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
+    let committed = i64::try_from(ack.committed).map_err(|_| STORAGE)?;
     // The receipt, and for a file send the end of its uploads' names, in one
     // transaction: until it commits, a retry still sends the same record.
     let tx = profile.db.transaction()?;
     if tx.execute(
-        "UPDATE drafts SET seq=?1 WHERE scope=?2 AND client_id=?3
+        "UPDATE drafts SET seq=?1,committed=?4 WHERE scope=?2 AND client_id=?3
          AND (seq IS NULL OR seq=?1)",
-        params![seq, req.group_id, token],
+        params![seq, req.group_id, token, committed],
     )? != 1
     {
         return Err(STORAGE);
@@ -357,6 +365,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     tx.commit()?;
     Ok(json!({
         "groupId":req.group_id, "channelId":req.channel_id, "clientMessageId":token,
-        "messageId":hex::encode(ack.id), "sequence":ack.seq.to_string()
+        "messageId":hex::encode(ack.id), "sequence":ack.seq.to_string(),
+        "created":draft.draft().outline().created, "committed":ack.committed
     }))
 }

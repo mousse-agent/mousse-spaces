@@ -92,7 +92,7 @@ pub(super) fn expire(db: &Connection, now: u64) -> Result<()> {
     Ok(())
 }
 
-fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+pub(crate) fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
         params![table, column],
