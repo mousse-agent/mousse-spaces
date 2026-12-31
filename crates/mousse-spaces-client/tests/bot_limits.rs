@@ -7,7 +7,7 @@ mod common;
 use common::key;
 use mousse_spaces_client::{Enrollment, Id, Operation, Profile};
 use serde_json::{json, Value};
-use spaces_core::Command;
+use spaces_core::{rights::BotLimit, wire::Action, Command};
 use spaces_store::Service;
 
 const MINA: u8 = 3;
@@ -257,4 +257,46 @@ async fn a_server_without_bot_limits_offers_neither_method() {
         .await,
         Err("unknown_operation".into())
     );
+}
+
+/// A set signed for a server that keeps limits, replayed to one from
+/// before them, is refused as such a server refuses a command it cannot
+/// read, and nothing is kept.
+#[tokio::test]
+async fn a_server_without_bot_limits_refuses_a_set_it_is_sent() {
+    let data = folder();
+    let s = seed(data.path());
+    let build: Id = hex::decode(&s.build).unwrap().try_into().unwrap();
+    let (endpoint, stop, task) = common::serve(Service::open(data.path()).unwrap()).await;
+    let newer = endpoint.open(&key(JO), s.group).await.unwrap();
+    let action = Action::SetBotLimits {
+        expected: 0,
+        limits: vec![BotLimit {
+            bot: build,
+            may_ask: vec![],
+        }],
+    };
+    let record = newer.prepare_command([5; 16], action).unwrap().record();
+    drop(newer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (endpoint, stop, task) =
+        common::serve_without_bot_limits(Service::open(data.path()).unwrap()).await;
+    let mut older = endpoint.open(&key(JO), s.group).await.unwrap();
+    let saved = older.restore_command(&record).unwrap();
+    assert_eq!(
+        older.set_bot_limits(&saved).await,
+        Err(spaces_client::Error::Denied)
+    );
+    drop(older);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let store = Service::open(data.path()).unwrap();
+    let (version, limits) = store
+        .session(s.group, &key(JO))
+        .unwrap()
+        .bot_limits()
+        .unwrap();
+    assert_eq!((version, limits.len()), (0, 0));
 }

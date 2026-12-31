@@ -1755,6 +1755,23 @@ impl Engine {
                     }
                     "command" | "status" => {
                         let signed = Upload::signed(upload, &r.body)?;
+                        // A server from before bot limits cannot read a set:
+                        // its store refuses the record as unverifiable.
+                        if !self.bot_limits {
+                            let me = session.view()?.people.ok_or(wire::Invalid)?.me;
+                            let read = wire::Mutation::verify_record(
+                                &signed,
+                                proof.actor(),
+                                proof.group(),
+                                Some(me),
+                            );
+                            if let Ok((m, _)) = read {
+                                if matches!(m.action, Action::SetBotLimits { .. }) {
+                                    let denied = spaces_core::Error::Denied;
+                                    return Err(spaces_store::Error::from(denied).into());
+                                }
+                            }
+                        }
                         // A writer sent names shortened keeps longer ones it sends back.
                         let names = features.name_rule();
                         let (receipt, action) = if kind == "status" {
