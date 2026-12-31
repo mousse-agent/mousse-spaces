@@ -171,6 +171,16 @@ impl Error {
         }
     }
 
+    /// What is wrong, for whoever runs the server.
+    fn reason(&self) -> String {
+        match self {
+            Self::Storage(e) => e.to_string(),
+            Self::Io(e) => e.to_string(),
+            Self::Invalid => "its file is missing, damaged or from a newer version".into(),
+            other => other.to_string(),
+        }
+    }
+
     /// A full disk or a failing one: SQLite's `SQLITE_FULL` or `SQLITE_IOERR`,
     /// or a file operation that failed with a disk-full, quota, or I/O error.
     /// A failure inside a transaction rolls back; one during a post-commit
@@ -386,9 +396,8 @@ impl Service {
         if !self.ready(group)? {
             return Err(Denied.into());
         }
-        let mut db = files::database(&self.spaces, group, false, |_| Ok(()))?;
+        let db = files::database(&self.spaces, group, false, |_| Ok(()))?;
         files::enable_wal(&db)?;
-        upgrade::run(&mut db)?;
         Ok(db)
     }
 

@@ -878,29 +878,23 @@ async fn group_permissions_bind_signed_retries_and_retire_only_member_invites() 
     restarted.shutdown().await;
 }
 
-async fn denied_before_access(endpoint: &Endpoint, group: Id) {
+/// What somebody without access is told about a Group.
+async fn told_a_stranger(endpoint: &Endpoint, group: Id) -> [Error; 4] {
     let stranger = key(4);
     let unknown = [9; 16];
-    assert!(matches!(
-        endpoint.open(&stranger, group).await,
-        Err(Error::Denied)
-    ));
-    assert!(matches!(
-        endpoint.join(&stranger, group, unknown, "Jo").await,
-        Err(Error::Denied)
-    ));
-    assert_eq!(
-        endpoint.pending_status(&stranger, group, unknown).await,
-        Err(Error::Denied)
-    );
-    assert_eq!(
-        endpoint.cancel_pending(&stranger, group, unknown).await,
-        Err(Error::Denied)
-    );
+    let joined = endpoint.join(&stranger, group, unknown, "Jo").await;
+    let status = endpoint.pending_status(&stranger, group, unknown).await;
+    let cancelled = endpoint.cancel_pending(&stranger, group, unknown).await;
+    [
+        endpoint.open(&stranger, group).await.err().unwrap(),
+        joined.err().unwrap(),
+        status.unwrap_err(),
+        cancelled.unwrap_err(),
+    ]
 }
 
 #[tokio::test]
-async fn storage_failure_is_private_until_group_access_is_established() {
+async fn a_storage_failure_is_told_only_of_a_group_that_exists() {
     let root = tempfile::tempdir().unwrap();
     let owner = key(3);
     let group = Service::open(root.path())
@@ -910,7 +904,11 @@ async fn storage_failure_is_private_until_group_access_is_established() {
     let server = Keys::generate().start(root.path()).await;
     let mut client = server.endpoint.open(&owner, group.group).await.unwrap();
     assert_eq!(client.list(&newest(group.general)).await.unwrap().head, 0);
-    denied_before_access(&server.endpoint, group.group).await;
+    let refused = [const { Error::Denied }; 4];
+    assert_eq!(
+        told_a_stranger(&server.endpoint, group.group).await,
+        refused
+    );
     // Simulate the Group volume becoming unavailable after authentication.
     let directory = root.path().join("spaces").join(hex::encode(group.group));
     let offline = root.path().join("offline");
@@ -923,16 +921,17 @@ async fn storage_failure_is_private_until_group_access_is_established() {
         std::fs::hard_link(directory.join("space.sqlite"), &link).unwrap();
         assert!(matches!(
             server.endpoint.open(&owner, group.group).await,
-            Err(Error::Denied)
+            Err(Error::StorageUnavailable)
         ));
         std::fs::remove_file(link).unwrap();
     }
     std::fs::rename(&directory, &offline).unwrap();
-    denied_before_access(&server.endpoint, group.group).await;
-    // Even the owner's fresh proof cannot establish membership without storage.
+    let fault = [const { Error::StorageUnavailable }; 4];
+    assert_eq!(told_a_stranger(&server.endpoint, group.group).await, fault);
+    assert_eq!(told_a_stranger(&server.endpoint, [9; 16]).await, refused);
     assert!(matches!(
         server.endpoint.open(&owner, group.group).await,
-        Err(Error::Denied)
+        Err(Error::StorageUnavailable)
     ));
     let result = client.list(&newest(group.general)).await;
     std::fs::rename(offline, directory).unwrap();

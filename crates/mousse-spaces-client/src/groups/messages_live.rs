@@ -873,6 +873,55 @@ async fn a_file_of_a_message_that_came_only_live_is_checked() {
     stopped(running).await;
 }
 
+/// The server can't use the Group's file when it starts, as with a full disk.
+/// To everybody it is a server that doesn't answer right now: the Group stays
+/// in the list, and all goes on as soon as there is room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_of_the_server_costs_nobody_the_group_or_a_message() {
+    let room = Room::new();
+    let running = room.serve(room.data.path(), None).await;
+    let endpoint = running.0.clone();
+    let at = endpoint.address.loopback();
+    let mut mina = room.person(&endpoint, MINA).await;
+    let first = mina.says("Hello", json!({})).await["messageId"].clone();
+    mina.profile.request(Operation::List, "{}").await.unwrap();
+    stopped(running).await;
+    let folder = room
+        .data
+        .path()
+        .join("spaces")
+        .join(hex::encode(room.group));
+    let away = room.data.path().join("away");
+    std::fs::rename(&folder, &away).unwrap();
+
+    let running = room.serve(room.data.path(), at).await;
+    let list = mina.profile.request(Operation::List, "{}").await.unwrap();
+    assert_eq!(
+        list["groups"],
+        json!([{"groupId": mina.handle, "name": "Atlas", "unreachable": "unavailable",
+            "channels": []}])
+    );
+    let unsent = json!({"clientMessageId": "once", "text": "Friday?", "mentions": []});
+    for _ in 0..2 {
+        let answer = mina.ask(Operation::Send, unsent.clone()).await;
+        assert_eq!(answer, Err("unavailable"));
+    }
+    let place = json!({"groupId": mina.handle, "channelIds": [mina.general]}).to_string();
+    let watched = mina.profile.watch(&place).await.map_err(|e| e.code());
+    assert_eq!(watched.err(), Some("unavailable"));
+
+    std::fs::rename(&away, &folder).unwrap();
+    let list = mina.profile.request(Operation::List, "{}").await.unwrap();
+    assert_eq!(list["groups"][0].get("unreachable"), None);
+    assert_eq!(mina.message(&first).await["text"], "Hello");
+    let sent = mina.ask(Operation::Send, unsent.clone()).await.unwrap();
+    let again = mina.ask(Operation::Send, unsent).await.unwrap();
+    assert_eq!(sent["messageId"], again["messageId"]);
+    let mut jo = room.person(&endpoint, JO).await;
+    assert_eq!(jo.unread().await.0, 2);
+    stopped(running).await;
+}
+
 /// Every row a database holds.
 fn rows(db: &rusqlite::Connection) -> Vec<String> {
     let tables = "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name";

@@ -70,9 +70,8 @@ impl ManagedStore {
     pub(super) fn database(&self, receipt: StageReceipt) -> Result<Connection> {
         let policy = self.policy(receipt.space_id)?;
         let dir = files::slot(&self.spaces, receipt.space_id, false)?;
-        let mut db = receipt.connect(&dir, false, policy)?;
+        let db = receipt.connect(&dir, false, policy)?;
         files::enable_wal(&db)?;
-        crate::upgrade::run(&mut db)?;
         Ok(db)
     }
 

@@ -226,7 +226,7 @@ impl spaces_client::SignIn<Binding> for Binding {
                 Ok(Login::Refused) | Err(PASS_REQUIRED) => Err(Error::PassRequired),
                 Err(DENIED) => Err(Error::Denied),
                 Err(UNAVAILABLE) => Err(Error::Transport),
-                Err(_) => Err(Error::StorageUnavailable),
+                Err(_) => Err(Error::Outbox),
             }
         })
     }

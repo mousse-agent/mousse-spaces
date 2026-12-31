@@ -75,6 +75,8 @@ pub enum Error {
     NameUnavailable,
     #[error("invalid_name")]
     InvalidName,
+    /// The server can't read or write its own files now: its disk is full, or
+    /// a file is damaged.
     #[error("storage_unavailable")]
     StorageUnavailable,
     #[error("busy")]
@@ -87,6 +89,7 @@ pub enum Error {
     Limit,
     #[error("pairing_failed")]
     Pairing,
+    /// This device can't read or write its own files.
     #[error("outbox_unavailable")]
     Outbox,
     #[error("update_required")]

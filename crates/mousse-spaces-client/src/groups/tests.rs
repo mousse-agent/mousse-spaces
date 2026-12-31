@@ -1,6 +1,5 @@
 use super::listed_directory;
-use crate::DENIED;
-use crate::{Enrollment, Operation, Profile};
+use crate::{Enrollment, Failure, Operation, Profile, DENIED, UNAVAILABLE};
 use common::{key, serve};
 use serde_json::json;
 use spaces_core::{wire::Action, Command};
@@ -15,13 +14,18 @@ async fn a_look_keeps_the_reason_it_failed() {
     for (error, expected) in [
         (Error::Trust, "trust_failed"),
         (Error::Transport, "unavailable"),
-        (Error::StorageUnavailable, "storage_unavailable"),
+        // Only this device's own fault is told as one of storage.
+        (Error::StorageUnavailable, "unavailable"),
+        (Error::Outbox, "storage_unavailable"),
     ] {
         assert_eq!(
             listed_directory(Err(error)).await.unwrap_err().code(),
             expected
         );
     }
+    // The list passes over the other Groups of a server that doesn't answer.
+    // One with a fault did answer.
+    assert_ne!(Failure::from(Error::StorageUnavailable), UNAVAILABLE);
 }
 
 #[tokio::test]
