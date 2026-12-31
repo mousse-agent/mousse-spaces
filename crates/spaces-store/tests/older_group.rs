@@ -584,9 +584,7 @@ fn no_update_begins_without_its_copy() {
     assert!(store.session(old.group, &key(MINA)).is_err());
     assert!(old.dump() == before);
 
-    // The rest of one that a power cut broke off.
     std::fs::remove_dir(old.copy()).unwrap();
-    std::fs::write(old.copy(), [7; 9000]).unwrap();
     store.session(old.group, &key(MINA)).unwrap();
     drop(store);
     std::fs::rename(old.copy(), old.file()).unwrap();

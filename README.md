@@ -646,10 +646,13 @@ Before a standalone server changes a Group's file, it copies it to
 room for that: the size of the file once more, and about a fifth of it for the
 change. Without the copy nothing is changed. The log says why, and the next use
 of the Group tries again. A managed server makes no copies, so keep backups.
+Only a whole copy has this name. One ending in `-part` was cut off: don't use
+it, the server removes it.
 
-The copy still holds what people delete later. The server removes it with the
-Group, and seven days after the update by the copy's own date. It looks when it
-starts and then once a day.
+The copy still holds what people delete later. The server removes it seven days
+after the update by the copy's own date. It looks when it starts and then once
+a day. It also removes it just before it deletes the Group, so a Group whose
+deletion fails is still there, but without its copy.
 
 To go back within these days:
 
