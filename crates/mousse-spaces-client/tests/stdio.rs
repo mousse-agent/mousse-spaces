@@ -11106,3 +11106,83 @@ async fn an_old_server_gets_no_guarded_reply() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A message posted as its owner, checked at one revision, is refused once
+/// the Group moved on and its draft is kept: the same `clientMessageId` then
+/// goes once at the new revision, and a repeat is answered from its receipt.
+/// Only one copy is ever in the channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_send_goes_once_at_the_revision_it_names() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids, mut p, handle, _bot, _) = bot_group(dir).await;
+    let general = hex::encode(ids[0]);
+    let checked = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    // Another bot joins the Group meanwhile: it reads #general.
+    let register = json!({"groupId":handle,"opId":"bot-2","expectedRevision":checked,
+        "name":"Other"});
+    assert!(p.call("groups.bots.register", &register)["result"].is_object());
+    let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    let send = |rev: &Value| {
+        json!({"groupId":handle,"channelId":general,"clientMessageId":"summary-1",
+            "text":"Summary","mentions":[],"expectedRevision":rev})
+    };
+    let refused = p.call("groups.send", &send(&checked));
+    assert_eq!(refused["error"], "stale_revision", "{refused}");
+    assert_eq!(
+        count(dir, "SELECT count(*) FROM drafts WHERE seq IS NULL"),
+        1
+    );
+    let sent = p.call("groups.send", &send(&now))["result"].clone();
+    assert!(sent["messageId"].is_string(), "{sent}");
+    assert_eq!(p.call("groups.send", &send(&checked))["result"], sent);
+    let page = p.call(
+        "groups.open",
+        &json!({"groupId":handle,"channelId":general}),
+    )["result"]
+        .clone();
+    let copies = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["text"] == "Summary")
+        .count();
+    assert_eq!(copies, 1, "{page}");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A server from before `guarded-send-v1` gets no guarded message: it is
+/// `unsupported` before anything is sent or kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_server_gets_no_guarded_send() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = Loopback::new()
+        .serve_without_guarded(
+            "127.0.0.1:0".parse().unwrap(),
+            store,
+            key(2).public_key(),
+        )
+        .await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    let send = json!({"groupId":handle,"channelId":hex::encode(g.general),
+        "clientMessageId":"summary-1","text":"Summary","mentions":[],"expectedRevision":now});
+    assert_eq!(p.call("groups.send", &send)["error"], "unsupported");
+    assert_eq!(count(dir, "SELECT count(*) FROM drafts"), 0);
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
