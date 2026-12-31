@@ -403,6 +403,32 @@ tombstone. A device may make any number of mutes. A device keeps its last
 64 mute receipts and those of the last ten minutes; tombstones last while
 the device can sign, and go when it is revoked or its member removed.
 
+### Bot limits
+
+A bot's reply can start other bots by mentioning them. Its owner can limit
+which ones. Every server echoes `bot-limits-v1` (clients never declare it),
+and only then does a client send these:
+
+- `bot.limits.set`, a signed command: expected limits version at key 1,
+  limits at key 2, each `[bot ID, [bot IDs it may start]]`, sorted, without
+  repeats and without the bot itself. It replaces the limits it names and
+  leaves the owner's others. Only a device of the bot's owner may set it;
+  a bot key, the Group owner and admins get `access_denied`. At most 64
+  limits per set (`limit`). A listed ID must be a bot the Group knows,
+  active or not, else `invalid_request`. The version is per owner, starts
+  at 0 and goes up by one for each set that changes something; a wrong
+  version is `stale_revision`. Like a mute, it never changes the Group
+  revision and shares the device's operation ID space, with its own
+  receipts and tombstones. Its reply is `{1: limits version}`.
+- `bot.limits.read` (empty request): `{1: version, 2: limits}` for the
+  caller's own bots only. Devices only.
+
+A bot without a limit starts bots as before. A reply that names a bot
+outside its limit still posts, and that bot is not started. The limit as
+it is now also decides whether the mention is delivered and whether the
+asked bot's answer commits. People's mentions are never limited. A limit
+goes when its bot is removed or its owner leaves.
+
 ### Sending messages
 
 Save each `Draft` to a new file in a private profile outbox before calling
