@@ -269,7 +269,7 @@ impl Session<'_> {
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS bot_limits (
                     bot BLOB PRIMARY KEY CHECK(length(bot)=16),
-                    may_ask BLOB NOT NULL CHECK(length(may_ask)%16=0 AND length(may_ask)<=1024)
+                    may_ask BLOB NOT NULL CHECK(length(may_ask)%16=0)
                  ) STRICT;
                  CREATE TABLE IF NOT EXISTS bot_limit_versions (
                     owner BLOB PRIMARY KEY CHECK(length(owner)=16),
