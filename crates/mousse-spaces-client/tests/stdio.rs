@@ -8480,6 +8480,9 @@ async fn a_personal_bot_asked_by_another_bot_needs_both_people_in_its_grant() {
     assert_eq!(seen["askerId"], json!(hex::encode(lee)), "{seen}");
     assert_eq!(seen["memberId"], json!(hex::encode(kim)), "{seen}");
     assert_eq!(seen["allowed"], true, "{seen}");
+    let on = json!({"groupId":mh,"botId":notes,"channelId":general,"replyTo":to,"version":"0"});
+    let checked = ask(&mut m, "groups.bots.check", &on);
+    assert_eq!(checked["result"], json!({"current":true}), "{checked}");
     let answered = answer(&mut m, "answer-1", to.as_str());
     assert!(answered["result"]["sequence"].is_string(), "{answered}");
 

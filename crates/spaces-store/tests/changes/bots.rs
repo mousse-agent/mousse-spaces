@@ -278,6 +278,15 @@ fn a_bot_asked_in_a_reply_that_was_removed_runs_no_second_time() {
     a.posts(BUILD, 3, None, vec![a.notes], &more).unwrap();
     assert!(a.asked(NOTES).is_empty());
     assert!(denied(a.answers(NOTES, 4, &to(3, None))));
+
+    // It stops too when the person removes what they asked Build.
+    a.question(5, vec![a.build]);
+    a.posts(BUILD, 6, None, vec![a.notes], &to(5, None))
+        .unwrap();
+    assert_eq!(a.asked(NOTES).len(), 1);
+    saved(a.remove(MINA, 5));
+    assert!(a.asked(NOTES).is_empty());
+    assert!(is_removed(a.checks(NOTES, &to(6, None))));
 }
 
 #[test]

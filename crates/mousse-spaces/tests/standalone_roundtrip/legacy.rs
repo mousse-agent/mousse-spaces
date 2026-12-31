@@ -43,6 +43,8 @@ struct Fixture {
     echo: Mutex<Vec<&'static str>>,
     /// Sign the challenge with a key other than the pinned server key.
     forge: AtomicBool,
+    /// Take the next sign-in for a bot's.
+    bot: AtomicBool,
 }
 impl Fixture {
     fn hellos(&self) -> Vec<Vec<u64>> {
@@ -155,7 +157,13 @@ async fn old_server(keys: &Keys) -> (Endpoint, Arc<Fixture>) {
                     return;
                 };
                 let auth = Frame::decode(&raw).unwrap();
-                let opened = pack(vec![
+                let bot = pack(vec![
+                    (1, Value::Bytes(vec![1; 16])),
+                    (2, Value::Bytes(vec![2; 16])),
+                    (6, Value::Uint(1)),
+                    (7, text("bot")),
+                ]);
+                let member = pack(vec![
                     (1, Value::Bytes(vec![1; 16])),
                     (2, text("member")),
                     (3, Value::Bytes(vec![2; 16])),
@@ -164,6 +172,7 @@ async fn old_server(keys: &Keys) -> (Endpoint, Arc<Fixture>) {
                     (6, Value::Uint(1)),
                     (7, text("standalone")),
                 ]);
+                let opened = if state.bot.load(SeqCst) { bot } else { member };
                 ws.send(reply(auth.id, auth.group, "ok", opened))
                     .await
                     .unwrap();
@@ -244,6 +253,10 @@ async fn a_server_without_changes_has_to_be_updated() {
     assert_eq!(asked.err(), Some(Error::ServerUpdateRequired));
     let watching = client.watch(&[([6; 16], None)], None).await;
     assert_eq!(watching.err(), Some(Error::ServerUpdateRequired));
+    // It would take a bot's answer to words that changed.
+    server.bot.store(true, SeqCst);
+    let bot = endpoint.open_bot(&device, [5; 16]).await;
+    assert_eq!(bot.err(), Some(Error::ServerUpdateRequired));
 }
 
 /// Eighteen names: 16 unknown ones, then `read-sync`, which is echoed in

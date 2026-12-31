@@ -241,4 +241,47 @@ mod tests {
         assert!(outline.is(&author, &row(None)));
         assert!(!outline.is(&author, &row(Some([7; 16]))));
     }
+
+    /// A reply sent again after a lost receipt stands where it was written, and
+    /// only its own text goes with it.
+    #[test]
+    fn a_reply_prepared_again_is_the_same_reply() {
+        let device = SoftwareKey::from_secret_bytes(&[3; 32]).unwrap();
+        let message = Message {
+            group: [1; 16],
+            channel: [4; 16],
+            id: [5; 16],
+            member: [2; 16],
+            author: device.public_key(),
+            created: 6,
+            text: "here".into(),
+        };
+        let signed = message.signed(&device).unwrap();
+        let draft = Draft::sign(
+            device.public_key(),
+            message,
+            signed,
+            vec![],
+            Some([7; 16]),
+            &device,
+        );
+        let draft = draft.unwrap();
+        let draft = draft.within(Some([8; 16]), false, vec![], None, &device);
+        let draft = draft.unwrap();
+        let again = |raw: &[u8], text| {
+            let author = Author {
+                server: device.public_key(),
+                group: [1; 16],
+                member: [2; 16],
+                bot: Some([7; 16]),
+                key: &device,
+            };
+            Outline::decode(raw).unwrap().rebuild(author, text)
+        };
+        let kept = draft.outline().encode();
+        assert_eq!(again(&kept, "here").unwrap().send_body(), draft.send_body());
+        assert!(matches!(again(&kept, "there"), Err(Error::Conflict)));
+        let saved = Outline::of_record(&draft.record()).unwrap();
+        assert_eq!(saved.encode(), kept);
+    }
 }
