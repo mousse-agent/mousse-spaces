@@ -231,10 +231,8 @@ fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
     pack(ack_fields(ack))
 }
 
-/// A `send` body: the signed message and an optional signed annotation.
-/// A bot's `send`: the signed message, its annotation and, as field 3, the
-/// mention it answers.
-/// The signed message, its annotation, the mention it answers, the owner's
+/// A bot's `send`: the signed message, its annotation, the mention it
+/// answers (field 3), the owner's
 /// authorization, the mentions extension and, as field 8
 /// (`guarded-send-v1`), the Group revision it may commit at only.
 type BotSend = (

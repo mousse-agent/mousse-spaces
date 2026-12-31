@@ -130,8 +130,8 @@ pub(crate) struct Transport {
     /// The server serves bots' mentions of other bots on request
     /// (`bot-asks-v1`).
     pub(crate) server_bot_asks: bool,
-    /// The server echoed `guarded-send-v1`: a bot's `send` may name the
-    /// Group revision it commits at only.
+    /// The server echoed `guarded-send-v1`: a `send`, a bot's or a
+    /// person's, may name the Group revision it commits at only.
     pub(crate) server_guarded: bool,
     /// The server echoed `role-pages`: `role.list` reads in pages.
     pub(crate) server_role_pages: bool,
