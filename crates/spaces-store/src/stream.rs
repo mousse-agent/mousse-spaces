@@ -117,6 +117,8 @@ fn moved(db: &Connection, actor: &Principal, channel: Id) -> Result<u64> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct News {
     pub floor: u64,
+    /// When the next message expires (Unix ms), if one ever does.
+    pub expires: Option<u64>,
     pub changes: Option<Changes>,
     pub reads: Vec<Read>,
     /// This is not all of it: ask again after the last place here.
@@ -128,8 +130,6 @@ impl Session<'_> {
     /// has none, or one this server never got to.
     pub fn watch(&self, channel: Id, place: Option<Place>, now: u64) -> Result<Watched> {
         self.transaction(Deferred, |db, actor| {
-    /// When the next message expires (Unix ms), if one ever does.
-    pub expires: Option<u64>,
             actor.channel(db, channel)?;
             let reset = match place {
                 Some(place) => !known(db, channel, place)?,
@@ -158,7 +158,7 @@ impl Session<'_> {
                 place,
                 head: counter(retention::head(db, channel)?)?,
                 floor: retention::floor(db, channel, now)?,
-                read: read.map(|(seq, _)| seq),
+                read,
                 reset,
             })
         })
@@ -208,6 +208,7 @@ impl Session<'_> {
             let (reads, more_reads) = reads(db, &actor, channel, floor, place)?;
             Ok(Some(News {
                 floor,
+                expires: retention::next(db, channel, floor)?,
                 changes: (!page.messages.is_empty()).then_some(Changes {
                     place,
                     messages: page.messages,
@@ -219,7 +220,6 @@ impl Session<'_> {
         })
     }
 }
-                expires: retention::next(db, channel, floor)?,
 
 /// The reader's places that moved after `place`, each where it is now, and
 /// whether there are more of them.

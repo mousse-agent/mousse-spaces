@@ -311,6 +311,30 @@ fn a_reply_in_both_lists_is_unread_once() {
     assert_eq!(a.reads(MINA, None, 3), Some(0), "read in the channel");
 }
 
+/// Kim was never in the replies. Being named in one says nothing about those
+/// before it.
+#[test]
+fn a_mention_reads_nothing_for_who_is_named() {
+    let a = atlas();
+    a.says(MINA, 1, "Which poster?", With::default());
+    a.reads(KIM, None, 1);
+    let reply = |also, people| With {
+        parent: Some(1),
+        also,
+        people,
+        ..With::default()
+    };
+    a.says(JO, 2, "The blue one", reply(true, vec![]));
+    a.replies(JO, 3, 1);
+    a.says(JO, 4, "Kim?", reply(false, vec![a.member(KIM)]));
+    assert_eq!(a.unread(KIM, 1), (1, 1));
+    assert_eq!(a.page(KIM, Some(1), At::Newest, 9).read, None);
+    a.reads(KIM, Some(1), 4);
+    assert_eq!(a.unread(KIM, 1), (0, 0));
+    a.replies(JO, 5, 1);
+    assert_eq!(a.unread(KIM, 1), (0, 1));
+}
+
 #[test]
 fn places_in_replies_go_with_the_last_of_them() {
     let a = atlas();
@@ -320,13 +344,16 @@ fn places_in_replies_go_with_the_last_of_them() {
     a.now.set(5 * DAY / 2);
     a.replies(JO, 3, 1);
     a.keep_a_day();
-    assert_eq!(a.page(MINA, Some(1), At::Newest, 9).read, Some(1));
+    let db = rusqlite::Connection::open(a.file()).unwrap();
+    let places = || -> i64 {
+        db.query_row("SELECT count(*) FROM read_places", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(places(), 2, "Mina who asked, and Jo who replied");
     assert_eq!(a.news(MINA, place, ROOM).unwrap().floor, 2);
     a.now.set(6 * DAY);
     a.says(JO, 4, "Printed", With::default());
-    let db = rusqlite::Connection::open(a.file()).unwrap();
-    let count = |sql| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
-    assert_eq!(count("SELECT count(*) FROM read_places"), 0);
+    assert_eq!(places(), 0);
 }
 
 /// Every message that is taken can be read again.

@@ -66,8 +66,8 @@ CREATE TABLE read_places (
     channel BLOB NOT NULL REFERENCES channels(id),
     parent BLOB NOT NULL CHECK(length(parent) IN (0,16)),
     seq INTEGER NOT NULL CHECK(seq>=0),
-    -- New replies there count as unread for them.
-    following INTEGER NOT NULL CHECK(following IN (0,1) AND (NOT following OR length(parent)=16)),
+    -- Replies above this number count as unread for them. NULL: none do.
+    follows INTEGER CHECK(follows IS NULL OR (follows>=0 AND length(parent)=16)),
     UNIQUE(channel,parent,member)
 ) STRICT;
 CREATE INDEX read_moves ON read_places(member,channel,moved);
