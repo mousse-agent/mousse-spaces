@@ -13,7 +13,7 @@ pub use profile::{Enrollment, HostedKeyStore, PrivateServer, Profile};
 use serde::Deserialize;
 use serde_json::Value;
 use spaces_client::Error;
-pub use spaces_client::{Address, Endpoint, Reach, Trust};
+pub use spaces_client::{Address, Connections, Endpoint, Reach, Trust};
 pub use spaces_core::{
     wire::{Purpose, SpaceRecord, SpaceSigner},
     Id, PublicKey,
@@ -569,6 +569,12 @@ impl Profile {
         )
         .await
         .map_err(|_| UNAVAILABLE)?
+    }
+
+    /// Whether this profile keeps a connection to each Group between requests.
+    /// Take it once: it works while a request runs, on any thread.
+    pub fn connections(&self) -> Connections {
+        self.connections.clone()
     }
 
     /// Accept one JSON input object and return its result without an IPC envelope.

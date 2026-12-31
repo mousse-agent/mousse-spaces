@@ -22,7 +22,7 @@ pub mod private;
 mod reactions;
 mod renew;
 pub use bot::{Ask, BotClient, Mention, Mentions, ReplyStatus};
-pub use kept::{Kept, SignIn, SigningIn};
+pub use kept::{Connections, Kept, SignIn, SigningIn};
 pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
 mod kept;

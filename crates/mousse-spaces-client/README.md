@@ -36,6 +36,13 @@ async fn start(
   server closes it or the profile is dropped. A request that finds it in use
   opens another, and a watch always has its own. A read that finds it lost is
   asked once more on a new one. Nothing else is sent twice.
+* A phone calls `connections.keep(false)` when its app goes to the background and
+  `connections.keep(true)` when it is back, with `connections` taken once from
+  `profile.connections()`. The first closes the kept connections of all Groups
+  of the profile, which would otherwise ping every 25 seconds. It does not wait
+  for a running request: that one ends as usual and its connection closes then.
+  Until the second call each request signs in anew and leaves nothing open.
+  A watch is not affected.
 * Implement `SpaceSigner: Send + Sync` with `public_key(&self) -> PublicKey`
   and `sign(&self, record: &SpaceRecord) -> std::result::Result<RawSignature, SignerError>`.
   All types are re-exported. Bind the native handle to its enrolled Group

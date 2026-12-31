@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// How long to wait for the kept connection to be handed out. Only a pass
 /// being renewed on it right now takes any time.
@@ -31,9 +31,33 @@ const HANDOVER: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub struct Kept(Arc<Place>);
 
-/// The way to the task that holds the connection. Dropping it ends the task.
 #[derive(Default)]
-struct Place(Mutex<Option<mpsc::UnboundedSender<Order>>>);
+struct Place {
+    /// The way to the task that holds the connection. Dropping it ends the task.
+    orders: Mutex<Option<mpsc::UnboundedSender<Order>>>,
+    all: Connections,
+}
+
+/// Whether connections are kept at all, for the places made with it
+/// ([`Kept::among`]). They are until the host says otherwise.
+#[derive(Clone)]
+pub struct Connections(Arc<watch::Sender<bool>>);
+
+impl Default for Connections {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(true)))
+    }
+}
+
+impl Connections {
+    /// With `false`, close every kept connection now and keep none from here
+    /// on: one that is in use closes when its client is done with it. With
+    /// `true`, keep them again. Waits for nothing.
+    pub fn keep(&self, keep: bool) {
+        self.0
+            .send_if_modified(|now| std::mem::replace(now, keep) != keep);
+    }
+}
 
 pub type SigningIn<'a, K> = Pin<Box<dyn Future<Output = Result<Client<'a, K>>> + Send + 'a>>;
 
@@ -75,7 +99,7 @@ impl Place {
         orders: Option<mpsc::UnboundedSender<Order>>,
     ) -> Option<mpsc::UnboundedSender<Order>> {
         std::mem::replace(
-            &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *self.orders.lock().unwrap_or_else(|e| e.into_inner()),
             orders,
         )
     }
@@ -85,14 +109,32 @@ impl Place {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let mut keep = self.all.0.subscribe();
+        if !*keep.borrow_and_update() {
+            return;
+        }
         let (orders, received) = mpsc::unbounded_channel();
-        runtime.spawn(hold(held, received));
+        runtime.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = keep.changed() => {}
+                () = hold(held, received) => {}
+            }
+        });
         // Of two that were out at once the last one stays.
         self.swap(Some(orders));
     }
 }
 
 impl Kept {
+    /// A place whose connection is kept only while `all` are.
+    pub fn among(all: &Connections) -> Self {
+        Self(Arc::new(Place {
+            orders: Mutex::default(),
+            all: all.clone(),
+        }))
+    }
+
     /// Close the connection.
     pub fn close(&self) {
         self.0.swap(None);
@@ -102,7 +144,7 @@ impl Kept {
     /// not end with the old one. If it is refused the connection is closed,
     /// and the next request signs in.
     pub fn renew(&self, pass: Vec<u8>) {
-        let orders = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        let orders = self.0.orders.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(orders) = orders.as_ref() {
             let _ = orders.send(Order::Renew(pass));
         }

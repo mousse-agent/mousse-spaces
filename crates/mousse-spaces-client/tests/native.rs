@@ -1,6 +1,6 @@
 mod common;
 
-use common::{key, serve};
+use common::{key, serve, serve_relayed};
 use mousse_spaces_client::{
     Endpoint, Enrollment, Id, Operation, Profile, PublicKey, Purpose, RawSignature, SignerError,
     SpaceRecord, SpaceSigner, Trust, LIMIT,
@@ -14,6 +14,7 @@ use std::{
         atomic::{AtomicUsize, Ordering::SeqCst},
         Arc,
     },
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -258,6 +259,71 @@ async fn native_profiles_isolate_positions_and_retry_the_same_message() {
         }
     }
     assert_eq!(std::env::current_dir().unwrap(), cwd);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// What a phone does when its app goes to the background, and when it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_closes_the_kept_connections_also_one_in_use() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(dir.path(), 0o700);
+    let mut store = Service::open(data.path()).unwrap();
+    let mut enrollments = Vec::new();
+    for (n, name) in [(1, "Atlas"), (2, "Beta")] {
+        let g = store.create(&key(3), [n; 16], name, "Mina").unwrap();
+        enrollments.push(Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        });
+    }
+    let (endpoint, stop, task, relay) = serve_relayed(store).await;
+    let mut profile = Profile::open(dir.path(), [1; 16], endpoint, enrollments).unwrap();
+    let connections = profile.connections();
+    // A page of the list for each Group.
+    let first = profile.request(Operation::List, "{}").await.unwrap();
+    let next = json!({"cursor":first["next"]}).to_string();
+    profile.request(Operation::List, &next).await.unwrap();
+    let info = json!({"groupId":first["groups"][0]["groupId"]}).to_string();
+    relay.left_open(2).await;
+    let made = relay.connections();
+
+    // One is in use, the other closes at once. The request still ends well.
+    relay.hold(1, Duration::from_secs(2));
+    relay.count_from_now();
+    let asked = info.clone();
+    let running = tokio::spawn(async move {
+        let answer = profile.request(Operation::Info, &asked).await;
+        (profile, answer)
+    });
+    relay.wait_for_hold().await;
+    connections.keep(false);
+    relay.left_open(1).await;
+    assert!(!running.is_finished());
+    let (mut profile, answer) = running.await.unwrap();
+    assert_eq!(answer.unwrap()["members"][0]["name"], "Mina");
+    relay.left_open(0).await;
+    assert_eq!(relay.connections(), made);
+
+    // A request meanwhile signs in for itself and leaves nothing open.
+    profile.request(Operation::Info, &info).await.unwrap();
+    relay.left_open(0).await;
+    let made = relay.connections();
+
+    connections.keep(true);
+    for _ in 0..2 {
+        profile.request(Operation::Info, &info).await.unwrap();
+        relay.left_open(1).await;
+    }
+    assert_eq!(relay.connections(), made + 1);
+
+    // Away and back at once: what was open before is closed all the same.
+    connections.keep(false);
+    connections.keep(true);
+    relay.left_open(0).await;
+    drop(profile);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

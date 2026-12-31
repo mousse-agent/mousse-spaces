@@ -232,6 +232,8 @@ server checks access on every request, so a removed device is refused on the
 next one. A kept connection may be lost without a sign: the first read on it
 is then asked once more after `again` signed in, and anything else is sent
 only once the server was heard.
+Places made with `Kept::among(&connections)` close together with
+`connections.keep(false)`, and keep nothing until `connections.keep(true)`.
 
 ### Recovering an administrative command
 
@@ -446,7 +448,8 @@ The server has 64 sign-in slots. Other connections wait, even if they are
 for a different Group. There is no fixed limit on signed-in or live devices.
 When sizing the file descriptor limit (`ulimit -n`, `LimitNOFILE=`), count
 one per socket and allow for each open database and its `-wal` and `-shm`
-files. If the system runs out of descriptors, new sockets wait and connected
+files. A device usually has two sockets for each of its Groups: one that
+watches and one kept between requests. An idle one takes about 30 KB of memory. If the system runs out of descriptors, new sockets wait and connected
 devices stay. A socket has no limit on how many requests it sends; it has one
 outstanding request at a time, a 60-second idle timeout and a 5-second write timeout.
 A server takes any number of Groups. A Group has no limit on people, bots,

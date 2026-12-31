@@ -273,6 +273,7 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     profile.initializing.remove(&op);
     enroll_hosted_signer(
         &mut profile.groups,
+        &profile.connections,
         profile.profile_id,
         created.group,
         key,
@@ -862,6 +863,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
             let signer = store.open(&alias).map_err(|_| crate::STORAGE)?;
             enroll_hosted_signer(
                 &mut profile.groups,
+                &profile.connections,
                 profile.profile_id,
                 space,
                 signer,
@@ -897,6 +899,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
             if !profile.groups.iter().any(|g| g.hosts(space)) {
                 enroll_hosted_signer(
                     &mut profile.groups,
+                    &profile.connections,
                     profile.profile_id,
                     space,
                     signer,
@@ -948,6 +951,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
         let signer = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
         enroll_hosted_signer(
             &mut profile.groups,
+            &profile.connections,
             profile.profile_id,
             space,
             Box::new(signer),
