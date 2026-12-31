@@ -17,7 +17,6 @@ use super::{owner_stream::OwnerIo, requests::Appended as Outcome, Profile};
 use crate::profile::Binding;
 use crate::{Failure, Result};
 use mousse_net_core::identity::PublicKey;
-use mousse_net_core::identity::SoftwareKey;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -177,14 +176,18 @@ pub(crate) async fn uncapped(io: &mut OwnerIo<'_, '_>, ability: &str) -> bool {
 }
 
 /// Append this device's record announcing `wanted`, when what it says or
-/// who can read it changed. `Ok(true)`: a record was written. The intent
-/// names the head it follows, so a retry replays and a later record of the
+/// who can read it changed. Gives what was read when nothing had to be
+/// written, and `None` once a record was. The intent names the head it follows, so a retry replays and a later record of the
 /// same words is a new entry.
-pub(crate) async fn publish(io: &mut OwnerIo<'_, '_>, wanted: &BTreeSet<String>) -> Result<bool> {
+pub(crate) async fn publish(
+    io: &mut OwnerIo<'_, '_>,
+    wanted: &BTreeSet<String>,
+) -> Result<Option<Announced>> {
     let (head, devices, entries) = io.read_attributed(STREAM).await?;
     let me = io.seal_public();
-    if !Announced::read(&devices, entries).needs(&me, wanted) {
-        return Ok(false);
+    let announced = Announced::read(&devices, entries);
+    if !announced.needs(&me, wanted) {
+        return Ok(Some(announced));
     }
     let plain = Record::new(&me, wanted).encode();
     let intent: Hash = {
@@ -202,36 +205,52 @@ pub(crate) async fn publish(io: &mut OwnerIo<'_, '_>, wanted: &BTreeSet<String>)
         h.finalize().into()
     };
     match io.write(STREAM, &head, &intent, &plain, false).await {
-        Outcome::Recorded => Ok(true),
+        Outcome::Recorded => Ok(None),
         Outcome::Limit => Err(Failure("limit")),
         _ => Err(Failure("cannot_check")),
     }
 }
 
-// ——— Publishing on start ———
+// ——— After a watch started ———
 
-/// On a Group's first verified watch for this profile: publish this
-/// device's record announcing `wanted` (what the host declared,
-/// [`crate::Profile::declare_abilities`]). Not fatal; `true` once written
-/// or already current, so the caller asks no more in this session. The
-/// database is read before the returned future starts, which holds no
-/// reference to it (as [`super::private::enroll`]).
-pub(super) fn on_start<'a>(
+/// Announce `wanted` (what the host declared,
+/// [`crate::Profile::declare_abilities`]) when it is not `None`, then read
+/// both gates: (approvals, bot text). The database is read before the
+/// returned future starts, which holds no reference to it (as
+/// [`super::private::enroll`]).
+pub(super) fn settle<'a>(
     db: &Connection,
     groups: &'a [Binding],
     handle: &'a str,
-    wanted: BTreeSet<String>,
-) -> impl std::future::Future<Output = bool> + use<'a> {
-    let seal = super::private::seal_key(db, handle).ok();
+    wanted: Option<BTreeSet<String>>,
+) -> impl std::future::Future<Output = Result<(bool, bool)>> + use<'a> {
+    let seal = super::private::seal_key(db, handle);
     async move {
-        let Some(seal) = seal else {
-            return false;
+        let mut client = super::connect(groups, handle).await?;
+        let place = super::owner_ops::general(&mut client).await?;
+        let mut io = OwnerIo::new(
+            &mut client,
+            handle.to_owned(),
+            seal?,
+            place,
+            super::authority::Authority::Unknown,
+        );
+        let current = match wanted {
+            Some(wanted) => publish(&mut io, &wanted).await?,
+            None => None,
         };
-        publish_with(seal, groups, handle, &wanted).await.is_ok()
+        let a = match current {
+            Some(current) => current,
+            None => {
+                let (_, devices, entries) = io.read_attributed(STREAM).await?;
+                Announced::read(&devices, entries)
+            }
+        };
+        Ok((a.all(APPROVALS_UNCAPPED), a.all(BOT_TEXT_UNCAPPED)))
     }
 }
 
-/// [`publish`] in the Group `handle` of `profile`, on a session of its own.
+/// [`publish`] in the Group `handle` of `profile`: whether a record was written.
 #[cfg(test)]
 pub(super) async fn publish_in(
     profile: &mut Profile,
@@ -239,16 +258,7 @@ pub(super) async fn publish_in(
     wanted: &BTreeSet<String>,
 ) -> Result<bool> {
     let seal = super::private::seal_key(&profile.db, handle)?;
-    publish_with(seal, &profile.groups, handle, wanted).await
-}
-
-async fn publish_with(
-    seal: SoftwareKey,
-    groups: &[Binding],
-    handle: &str,
-    wanted: &BTreeSet<String>,
-) -> Result<bool> {
-    let mut client = super::connect(groups, handle).await?;
+    let mut client = super::connect(&profile.groups, handle).await?;
     let place = super::owner_ops::general(&mut client).await?;
     let mut io = OwnerIo::new(
         &mut client,
@@ -257,37 +267,7 @@ async fn publish_with(
         place,
         super::authority::Authority::Unknown,
     );
-    publish(&mut io, wanted).await
-}
-
-/// Both gates in `handle`, read once: (approvals, bot text). Any failure:
-/// neither. The database is read before the returned future starts.
-pub(super) fn state<'a>(
-    db: &Connection,
-    groups: &'a [Binding],
-    handle: &'a str,
-) -> impl std::future::Future<Output = (bool, bool)> + use<'a> {
-    let seal = super::private::seal_key(db, handle).ok();
-    async move {
-        let Some(seal) = seal else {
-            return (false, false);
-        };
-        let Ok(mut client) = super::connect(groups, handle).await else {
-            return (false, false);
-        };
-        let Ok(place) = super::owner_ops::general(&mut client).await else {
-            return (false, false);
-        };
-        let mut io = OwnerIo::new(
-            &mut client,
-            handle.to_owned(),
-            seal,
-            place,
-            super::authority::Authority::Unknown,
-        );
-        let a = announced(&mut io).await;
-        (a.all(APPROVALS_UNCAPPED), a.all(BOT_TEXT_UNCAPPED))
-    }
+    Ok(publish(&mut io, wanted).await?.is_none())
 }
 
 /// Whether every device of `profile`'s member in `handle` announces

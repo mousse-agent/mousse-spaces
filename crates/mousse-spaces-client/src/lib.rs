@@ -7,7 +7,7 @@ mod paths;
 mod profile;
 mod scrub;
 
-pub use groups::{preview_hosted_join, Watch};
+pub use groups::{preview_hosted_join, Owed, Watch};
 pub use mousse_net_core::identity::{RawSignature, SignerError};
 pub use profile::{Enrollment, HostedKeyStore, PrivateServer, Profile};
 use serde::Deserialize;
@@ -569,6 +569,37 @@ impl Profile {
         )
         .await
         .map_err(|_| UNAVAILABLE)?
+    }
+
+    /// [`Profile::watch`] that answers as soon as its events come. `uncapped`
+    /// is then as told last in this session, or the old caps. Pass each
+    /// [`Owed`] to [`Profile::settle`], in order, between requests.
+    pub async fn start_watch(&mut self, input: &str) -> Result<(Value, Watch, Vec<Owed>)> {
+        if input.len() >= LIMIT {
+            return Err(FULL);
+        }
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Box::pin(groups::start_watch(self, input)),
+        )
+        .await
+        .map_err(|_| UNAVAILABLE)?
+    }
+
+    /// Do one thing a started watch still owes its Group. Gives a notice for
+    /// that watch's events, if there is one; others come with
+    /// [`Profile::take_events`]. What cannot be done now ends nothing: the
+    /// Group's next watch owes it again.
+    pub async fn settle(&mut self, owed: &Owed) -> Option<Value> {
+        match owed {
+            Owed::Abilities { group, asked } => {
+                Box::pin(groups::settle_abilities(self, group, *asked)).await
+            }
+            Owed::Cards { group } => {
+                self.raise_approvals(group, None).await;
+                None
+            }
+        }
     }
 
     /// Whether this profile keeps a connection to each Group between requests.
