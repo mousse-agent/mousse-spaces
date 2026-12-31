@@ -371,3 +371,41 @@ async fn one_bots_list_of_66_comes_back_whole_and_a_later_set_leaves_it() {
         json!({"groupId":handle,"version":"2","bots":bots})
     );
 }
+
+/// A set whose signed command would not fit one control frame (16 KiB)
+/// could never commit: it is `limit` before anything is journaled, so the
+/// same opId sets a smaller list afterwards.
+#[tokio::test]
+async fn an_oversize_set_is_limit_and_keeps_nothing() {
+    let data = folder();
+    let s = seed(data.path());
+    let running = common::serve(Service::open(data.path()).unwrap()).await;
+    let root = folder();
+    let (mut jo, handle) = open(root.path(), [8; 16], &running.0, s.group, JO).await;
+    let many: Vec<String> = (0..1000u16)
+        .map(|n| {
+            let mut id = [0x77; 16];
+            id[..2].copy_from_slice(&n.to_be_bytes());
+            hex::encode(id)
+        })
+        .collect();
+    let big = json!({"groupId":handle,"opId":"big","expectedVersion":"0",
+        "bots":[{"botId":s.build,"mayAsk":many}]});
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", big).await,
+        Err("limit".into())
+    );
+    let status = json!({"groupId":handle,"opId":"big"});
+    assert_eq!(
+        call(&mut jo, "groups.commands.status", status).await,
+        Err("unknown_operation".into())
+    );
+    let small = json!({"groupId":handle,"opId":"big","expectedVersion":"0",
+        "bots":[{"botId":s.build,"mayAsk":[s.notes]}]});
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", small)
+            .await
+            .unwrap()["version"],
+        "1"
+    );
+}

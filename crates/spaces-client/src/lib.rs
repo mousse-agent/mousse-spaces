@@ -1449,6 +1449,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             action,
         };
         let signed = command.signed_with(self.device, self.group, self.member, now()? + 60_000)?;
+        // A server reads a signed command past one control frame only for a
+        // channel's access list: a larger limits set could never commit, so
+        // it is refused before anyone journals it.
+        if matches!(command.action, Action::SetBotLimits { .. }) && signed.len() > wire::CONTROL {
+            return Err(Error::Limit);
+        }
         Ok(PreparedCommand {
             server: self.server,
             signed,
