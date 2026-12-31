@@ -41,6 +41,9 @@ mod authority;
 mod files_live;
 mod handoff;
 mod history;
+mod messages;
+#[cfg(test)]
+mod messages_live;
 mod outbox;
 mod owner;
 mod owner_ops;
@@ -52,7 +55,6 @@ mod policy;
 mod policy_local;
 mod policy_source;
 mod publication;
-mod reactions;
 mod receipt_log;
 mod receipts;
 mod requests;
@@ -69,13 +71,16 @@ mod wake;
 use crate::{
     object,
     profile::{fixed, pinned, Admission, Binding, Home, Pins, Profile, Supplied, PASS_REQUIRED},
-    Failure, Operation, Result, DENIED, FULL, INVALID, UNAVAILABLE,
+    Failure, Operation, Result, DENIED, INVALID, UNAVAILABLE,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use spaces_client::{ChannelSummary, Client, GroupDirectory};
-use spaces_core::{wire::MAX, Id};
+use spaces_core::{
+    wire::{messages::Place, MAX},
+    Id,
+};
 use std::time::{Duration, Instant};
 
 /// The longest one Group may take while listing, well under the deadline of
@@ -122,20 +127,6 @@ struct Info {
     group_id: String,
     #[serde(default)]
     include_look: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Open {
-    group_id: String,
-    channel_id: String,
-    #[serde(default, deserialize_with = "present")]
-    after: Option<String>,
-    #[serde(default)]
-    include_meta: bool,
-    /// Sends of this profile to name in the reply, where they are on the page.
-    #[serde(default, deserialize_with = "present")]
-    client_message_ids: Option<Vec<String>>,
 }
 
 /// How logging in to one enrolled Group ended. Short-lived, so the size
@@ -267,61 +258,19 @@ fn awaiting_baseline(db: &Connection, handle: &str) -> Result<bool> {
     )?)
 }
 
-/// How many of the messages after `read` this device sent itself, by the
-/// sequences the server acknowledged. A send without a receipt yet is not
-/// known here, and still counts as unread until its receipt is.
-fn own_sends(db: &Connection, handle: &str, c: &ChannelSummary, read: u64) -> Result<u64> {
-    if c.head <= read {
-        return Ok(0);
-    }
-    let (Ok(after), Ok(head)) = (i64::try_from(read), i64::try_from(c.head)) else {
-        return Ok(0);
-    };
-    let own: i64 = db.query_row(
-        "SELECT count(DISTINCT seq) FROM drafts
-         WHERE scope=? AND channel=? AND seq>? AND seq<=?",
-        params![handle, c.id, after, head],
-        |row| row.get(0),
-    )?;
-    Ok(u64::try_from(own).unwrap_or(0))
-}
-
-/// One channel's entry. `server` is the server's count of messages after the
-/// read that are not the member's own from any device, when it gave one.
-fn summary(
-    db: &Connection,
-    handle: &str,
-    c: &ChannelSummary,
-    server: Option<u64>,
-) -> Result<Value> {
-    let mut seen: Option<i64> = db
-        .query_row(
-            "SELECT head FROM positions WHERE scope=? AND channel=?",
-            params![handle, c.id],
-            |row| row.get(0),
-        )
-        .optional()?;
+/// One channel's entry, with what is unread in its main list.
+fn summary(db: &Connection, handle: &str, c: &ChannelSummary, unread: u64) -> Result<Value> {
     // A newly enrolled device starts each channel read at its first observed
     // head. Only this device's position moves; the shared one is untouched.
-    if seen.is_none() && awaiting_baseline(db, handle)? {
+    if awaiting_baseline(db, handle)? {
         let head = i64::try_from(c.head).map_err(|_| INVALID)?;
         db.execute(
             "INSERT OR IGNORE INTO positions VALUES(?,?,?)",
             params![handle, c.id, head],
         )?;
-        seen = Some(head);
     }
-    let read = (seen.unwrap_or_default() as u64).max(c.max_read.unwrap_or(0));
-    // Purged messages are never unread.
-    let read = read.max(c.floor);
-    let after = c.head.saturating_sub(read);
-    let unread = match server {
-        // Never more than the head shows, should messages arrive in between.
-        Some(count) => count.min(after),
-        None => after.saturating_sub(own_sends(db, handle, c, read)?),
-    }
-    .min(u32::MAX as u64);
-    let mut out = json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread});
+    let mut out = json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,
+        "unread":unread,"unreadReplies":c.unread_replies});
     if let Some(max_read) = c.max_read {
         out["maxRead"] = json!(max_read.to_string());
     }
@@ -340,7 +289,14 @@ fn directory(
     let channels = d
         .channels
         .iter()
-        .map(|c| summary(db, handle, c, counts.get(&c.id).copied()))
+        .map(|c| {
+            summary(
+                db,
+                handle,
+                c,
+                counts.get(&c.id).copied().unwrap_or_default(),
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     if baseline {
         // Every channel now has a position: the baseline is complete.
@@ -420,7 +376,7 @@ async fn read_directory(client: &mut Client<'_, Binding>) -> Result<Option<Group
 /// `Send` (a shared database handle is not).
 async fn look(
     seal: Option<mousse_net_core::identity::SoftwareKey>,
-    local: Option<unread::Local>,
+    local: unread::Local,
     entry: &Binding,
 ) -> Result<Option<(GroupDirectory, genesis::Seen, unread::Counts)>> {
     let now = spaces_client::now().map_err(|_| UNAVAILABLE)?;
@@ -447,11 +403,10 @@ async fn look(
             if let (Some(seal), genesis::Seen::Held(_)) = (seal.as_ref(), &seen) {
                 private::enroll_with(seal, &entry.handle, &mut client).await;
             }
-            // Access that ended before the count is a refused directory read.
-            let Ok(counts) =
-                unread::ask(&mut client, entry, local.as_ref(), &directory.channels).await
-            else {
-                return Ok(None);
+            let counts = match unread::ask(&mut client, &local, &directory.channels).await {
+                // Access that ended before the count is a refused directory read.
+                Err(DENIED) => return Ok(None),
+                counts => counts?,
             };
             Ok(Some((directory, seen, counts)))
         }
@@ -518,7 +473,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
             Err(UNAVAILABLE)
         } else {
             let seal = private::seal_key(&profile.db, &entry.handle).ok();
-            let local = unread::Local::read(&profile.db, &entry.handle).ok();
+            let local = unread::Local::read(&profile.db, &entry.handle)?;
             tokio::time::timeout(GROUP_TIMEOUT, look(seal, local, entry))
                 .await
                 .unwrap_or(Err(UNAVAILABLE))
@@ -566,234 +521,6 @@ fn counter(s: &str) -> Result<u64> {
         return Err(INVALID);
     }
     Ok(n)
-}
-
-/// The signed hashes of the file records on a page, for `groups.files.read`.
-fn remember_files(checks: &mut FileChecks, scope: &str, rows: &[spaces_client::Row]) {
-    for row in rows {
-        if let Some(record) = &row.files {
-            checks.remember(scope, row.message.id, record);
-        }
-    }
-}
-
-/// The text to show for `row`: a long message's whole body (`parts-v1`),
-/// read and checked against its record, else the message's own text (for a
-/// long one read without `parts-v1`, its bounded lead-in).
-async fn full_text<K: spaces_client::SpaceSigner + ?Sized>(
-    client: &mut spaces_client::Client<'_, K>,
-    row: &spaces_client::Row,
-) -> Result<Option<String>> {
-    if row.body.is_none() || !client.supports_parts() {
-        return Ok(None);
-    }
-    Ok(Some(client.long_text(row).await?))
-}
-
-fn message_json(
-    row: &spaces_client::Row,
-    text: Option<String>,
-    include_meta: bool,
-    sent: Option<&&str>,
-) -> Value {
-    let mut message = json!({
-        "messageId": hex::encode(row.message.id),
-        "sequence": row.seq.to_string(),
-        "memberId": hex::encode(row.message.member),
-        "created": row.message.created,
-        "committed": row.committed,
-        "text": text.as_deref().unwrap_or(&row.message.text)
-    });
-    if let Some(token) = sent {
-        message["clientMessageId"] = json!(token);
-    }
-    files::annotate(&mut message, row.files.as_ref());
-    if include_meta {
-        if let Some(meta) = &row.meta {
-            if let Some(bot) = meta.bot {
-                message["botId"] = json!(hex::encode(bot));
-            }
-            // One list: the annotation's mentions and the extension's.
-            let mentions = row.mentions();
-            if !mentions.is_empty() {
-                message["mentions"] = json!(mentions.iter().map(hex::encode).collect::<Vec<_>>());
-            }
-        }
-    }
-    message
-}
-
-async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
-    let asked = req.client_message_ids.as_deref();
-    outbox::check(profile, asked)?;
-    let group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
-    let id: Id = fixed(&req.channel_id)?;
-    let after = req.after.as_deref().map(counter).transpose()?;
-    let mut client = connect(&profile.groups, &group_id).await?;
-    // Whether this device had read this channel before this open; checked
-    // before a new device's baseline is set.
-    let had_local: Option<i64> = profile
-        .db
-        .query_row(
-            "SELECT head FROM positions WHERE scope=? AND channel=?",
-            params![group_id, id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if awaiting_baseline(&profile.db, &group_id)? {
-        let view = client.group_directory().await?;
-        directory(
-            &profile.db,
-            &group_id,
-            view,
-            false,
-            false,
-            &Default::default(),
-        )?;
-    }
-    let history = client.history(id, None).await?;
-    // Purged sequences cannot be delivered; start after the retention floor.
-    let after = after.map(|seq| seq.max(history.floor.min(history.head)));
-    if let Some(seq) = after {
-        if seq > history.head {
-            return Err(INVALID);
-        }
-        if history.head - seq > history.rows.len() as u64 {
-            return Err(FULL);
-        }
-    }
-    let mut result = json!({"groupId":group_id,"channelId":req.channel_id,
-        "head":history.head.to_string(),"messages":[]});
-    // Messages up to the floor were removed by retention; say so when there are any.
-    if history.floor > 0 {
-        if profile.floorless {
-            return Err(Failure("update_required"));
-        }
-        result["floor"] = json!(history.floor.min(history.head).to_string());
-    }
-    // Owner decision #3: first open on a new device seeds local positions at
-    // the observed head WITHOUT advancing the shared read position. Subsequent
-    // reads advance synced read state when the server negotiated read-sync.
-    let syncs = had_local.is_some() && client.supports_read_sync();
-    // Budget the frame tag, the widest reply ID and the read position, which
-    // is only known once the page is marked as read. The signed page is bounded
-    // separately and JSON escaping can expand its text several times over.
-    let head = history.head.to_string();
-    let mut frame = json!({"re":u32::MAX,"result":&result});
-    if syncs {
-        frame["result"]["maxRead"] = json!(head);
-    }
-    let mut size = 1 + serde_json::to_vec(&frame).map_err(|_| FULL)?.len();
-    let sent = outbox::sent(&profile.db, &client, &group_id, id, asked, &history.rows)?;
-    remember_files(&mut profile.file_checks, &group_id, &history.rows);
-    let mut messages = Vec::new();
-    for row in history.rows {
-        if row.seq <= after.unwrap_or_default() {
-            break;
-        }
-        let text = full_text(&mut client, &row).await?;
-        let message = message_json(&row, text, req.include_meta, sent.get(&row.seq));
-        let with = size
-            + serde_json::to_vec(&message).map_err(|_| FULL)?.len()
-            + usize::from(!messages.is_empty());
-        if with > crate::FRAME {
-            // One message larger than a frame by itself (thousands of files)
-            // goes out alone, and the reply goes in parts (`groups.reply.parts`).
-            // It is never refused while it is the only message left to cover,
-            // or no page would ever get past it.
-            if messages.is_empty() && after.is_none_or(|seq| row.seq == seq + 1) {
-                size = with;
-                messages.push(message);
-                break;
-            }
-            // Only an initial open may omit older messages. An explicit
-            // continuation must cover every sequence or leave unread intact.
-            if after.is_some() || messages.is_empty() {
-                return Err(FULL);
-            }
-            break;
-        }
-        size = with;
-        messages.push(message);
-    }
-    messages.reverse();
-    result["messages"] = Value::Array(messages);
-    profile.db.execute(
-        "INSERT INTO positions VALUES(?,?,?)
-        ON CONFLICT(scope,channel) DO UPDATE SET head=max(head,excluded.head)",
-        params![group_id, id, history.head as i64],
-    )?;
-    if syncs {
-        if let Ok((max_read, _)) = client.read_to(id, None, history.head).await {
-            let max_read = max_read.to_string();
-            // Another device may have read past this page meanwhile. Then the
-            // number can be longer than `head`. The page is marked as read by
-            // now, so it goes out without the position rather than not at all.
-            if size + max_read.len().saturating_sub(head.len()) <= crate::FRAME {
-                result["maxRead"] = json!(max_read);
-            }
-        }
-    }
-    Ok(result)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Older {
-    group_id: String,
-    channel_id: String,
-    before: String,
-    #[serde(default)]
-    include_meta: bool,
-    #[serde(default, deserialize_with = "present")]
-    client_message_ids: Option<Vec<String>>,
-}
-
-/// Messages just before `before`, ascending. Read positions are unchanged.
-/// Page on with the lowest returned sequence until it is "1" or none remain.
-async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
-    let asked = req.client_message_ids.as_deref();
-    outbox::check(profile, asked)?;
-    let id: Id = fixed(&req.channel_id)?;
-    let before = counter(&req.before)?;
-    if before == 0 {
-        return Err(INVALID);
-    }
-    let mut client = connect(&profile.groups, &req.group_id).await?;
-    let page = client.history(id, Some(before)).await?;
-    let mut result = json!({"groupId":req.group_id,"channelId":req.channel_id,
-        "head":page.head.to_string(),"messages":[]});
-    if page.floor > 0 {
-        if profile.floorless {
-            return Err(Failure("update_required"));
-        }
-        result["floor"] = json!(page.floor.min(page.head).to_string());
-    }
-    let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
-        .map_err(|_| FULL)?
-        .len();
-    let sent = outbox::sent(&profile.db, &client, &req.group_id, id, asked, &page.rows)?;
-    remember_files(&mut profile.file_checks, &req.group_id, &page.rows);
-    let mut messages = Vec::new();
-    // Rows arrive newest first. Keep the contiguous run that fits next to `before`.
-    for row in page.rows {
-        let text = full_text(&mut client, &row).await?;
-        let message = message_json(&row, text, req.include_meta, sent.get(&row.seq));
-        size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
-            + usize::from(!messages.is_empty());
-        if size > crate::FRAME {
-            // A message larger than a frame by itself goes out alone, in
-            // parts (`groups.reply.parts`), so the next page goes on past it.
-            if messages.is_empty() {
-                messages.push(message);
-            }
-            break;
-        }
-        messages.push(message);
-    }
-    messages.reverse();
-    result["messages"] = Value::Array(messages);
-    Ok(result)
 }
 
 /// Make an operation's future inside this call and return it boxed. In a
@@ -911,10 +638,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             let mut client = connect(&profile.groups, &group_id).await?;
             let directory_view = client.group_directory().await?;
             let local = unread::Local::read(&profile.db, &group_id)?;
-            let entry = profile.groups.iter().find(|g| g.handle == group_id);
-            let entry = entry.ok_or(DENIED)?;
-            let channels = &directory_view.channels;
-            let counts = unread::ask(&mut client, entry, Some(&local), channels).await?;
+            let counts = unread::ask(&mut client, &local, &directory_view.channels).await?;
             directory(
                 &profile.db,
                 &group_id,
@@ -931,11 +655,9 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             let info = client.channel_info(id).await?;
             let local = unread::Local::read(&profile.db, &req.group_id)?;
             let channel = std::slice::from_ref(&info.summary);
-            let entry = profile.groups.iter().find(|g| g.handle == req.group_id);
-            let entry = entry.ok_or(DENIED)?;
-            let counts = unread::ask(&mut client, entry, Some(&local), channel).await?;
-            let server = counts.get(&id).copied();
-            let mut result = summary(&profile.db, &req.group_id, &info.summary, server)?;
+            let counts = unread::ask(&mut client, &local, channel).await?;
+            let unread = counts.get(&id).copied().unwrap_or_default();
+            let mut result = summary(&profile.db, &req.group_id, &info.summary, unread)?;
             result["groupId"] = json!(req.group_id);
             result["revision"] = json!(info.revision.to_string());
             result["memberIds"] =
@@ -1064,10 +786,14 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         }
         Operation::PrivateDraftsList => boxed(move || drafts::list(profile, input)).await,
         Operation::PrivateDraftsSave => boxed(move || drafts::save(profile, input)).await,
-        Operation::Open => {
-            let req = object(input)?;
-            boxed(move || open(profile, req)).await
+        Operation::Open | Operation::History | Operation::MessagesGet => {
+            boxed(move || messages::read(profile, op, input)).await
         }
+        Operation::MessagesRead => boxed(move || messages::mark(profile, input)).await,
+        Operation::MessagesEdit => boxed(move || messages::edit(profile, input)).await,
+        Operation::MessagesRemove => boxed(move || messages::remove(profile, input)).await,
+        Operation::MessagesAnswer => boxed(move || messages::choose(profile, input)).await,
+        Operation::React => boxed(move || messages::react(profile, input)).await,
         Operation::Send => boxed(move || outbox::send(profile, input)).await,
         Operation::FilesBegin => boxed(move || files::begin(profile, input)).await,
         Operation::FilesPart => boxed(move || files::part(profile, input)).await,
@@ -1078,12 +804,6 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::CommandStatus => boxed(move || commands::status(profile, input)).await,
         Operation::ChannelCreate => boxed(move || commands::channel(profile, input, false)).await,
         Operation::ChannelUpdate => boxed(move || commands::channel(profile, input, true)).await,
-        Operation::History => {
-            let req = object(input)?;
-            boxed(move || history(profile, req)).await
-        }
-        Operation::Reactions => boxed(move || reactions::read(profile, input)).await,
-        Operation::React => boxed(move || reactions::react(profile, input)).await,
         Operation::Permissions => boxed(move || commands::permissions(profile, input)).await,
         Operation::Retention => boxed(move || commands::retention(profile, input)).await,
         Operation::ChannelPosting => boxed(move || commands::posting(profile, input)).await,
@@ -1201,14 +921,6 @@ fn abilities_declare(profile: &mut Profile, input: &str) -> Result<Value> {
 struct WatchRequest {
     group_id: String,
     channel_ids: Vec<String>,
-    #[serde(default)]
-    mentions: bool,
-    #[serde(default)]
-    read_sync: bool,
-    /// Opt in to `reason: "reaction"` notices. Only a Group whose server
-    /// echoed `reactions-v1` sends any.
-    #[serde(default)]
-    reactions: bool,
     /// Opt in to `limits: {unbounded, longBody}` in the reply and to
     /// `groups.changed` with reason `capabilities`. Without it the reply keeps
     /// its earlier shape, which strict readers check key by key.
@@ -1221,20 +933,13 @@ struct WatchRequest {
     /// those caps while true. Without it the reply keeps its earlier shape.
     #[serde(default)]
     uncapped: bool,
-    /// Opt in to the resumable watch reply shape (`revision`, per-channel
-    /// `floor` / `maxRead`, and explicit `reason: "reset"` floor events).
+    /// Where to go on in each channel: the last `place` the host kept.
+    /// Channels left out start now.
     #[serde(default)]
-    resume: bool,
-    /// Optional start sequence per channel ID (`channelId -> decimal seq`).
-    /// Channels omitted from the map start at the server's current head.
-    #[serde(default)]
-    cursors: Option<std::collections::HashMap<String, String>>,
+    places: std::collections::HashMap<String, String>,
     /// Optional last seen Group revision (decimal string).
     #[serde(default)]
     revision: Option<String>,
-    /// Optional last seen synced read position per channel ID.
-    #[serde(default)]
-    read_marks: Option<std::collections::HashMap<String, String>>,
 }
 
 /// Live credential renewal state for a hosted Group watch.
@@ -1284,15 +989,11 @@ impl HostedRenewal {
     }
 }
 
-/// Live change notices for one Group, from each channel's current head.
+/// Live changes of one Group.
 pub struct Watch {
     handle: String,
     subscription: spaces_client::Subscription,
-    mentions: bool,
-    read_sync: bool,
-    /// Opted in, on a server that offers reactions.
-    reactions: bool,
-    resumable: bool,
+    signed_files: files::SignedFiles,
     hosted_renewal: Option<HostedRenewal>,
     /// Notices already decided, written before reading the socket again.
     pending: std::collections::VecDeque<Value>,
@@ -1412,32 +1113,6 @@ impl Watch {
                 }
             };
             match event {
-                spaces_client::LiveEvent::Message {
-                    channel,
-                    seq,
-                    message,
-                    meta,
-                    extension,
-                    ..
-                } => {
-                    let mut event = json!({
-                        "ev":"groups.changed","groupId":self.handle,"channelId":hex::encode(channel),
-                        "reason":"message","head":seq.to_string()
-                    });
-                    if self.mentions {
-                        // One list: the annotation's mentions and the extension's.
-                        let mentions = meta
-                            .map(|m| spaces_core::wire::mentions::merged(&m, extension.as_deref()));
-                        if let Some(mentions) = mentions.filter(|m| !m.is_empty()) {
-                            event["mentions"] =
-                                json!(mentions.iter().map(hex::encode).collect::<Vec<_>>());
-                            // The annotation was verified against this message; the parent
-                            // matches highlights by ID, not by sequence alone.
-                            event["messageId"] = json!(hex::encode(message.id));
-                        }
-                    }
-                    return Ok(event);
-                }
                 spaces_client::LiveEvent::Changed {
                     revision,
                     channels_added,
@@ -1458,15 +1133,12 @@ impl Watch {
                         "ev":"groups.changed","groupId":self.handle,
                         "reason":"revision","revision":revision.to_string()
                     });
-                    if self.resumable {
-                        if !channels_added.is_empty() {
-                            event["channelsAdded"] =
-                                json!(channels_added.iter().map(hex::encode).collect::<Vec<_>>());
-                        }
-                        if !channels_removed.is_empty() {
-                            event["channelsRemoved"] =
-                                json!(channels_removed.iter().map(hex::encode).collect::<Vec<_>>());
-                        }
+                    if !channels_added.is_empty() {
+                        event["channelsAdded"] = channels_added.iter().map(hex::encode).collect();
+                    }
+                    if !channels_removed.is_empty() {
+                        event["channelsRemoved"] =
+                            channels_removed.iter().map(hex::encode).collect();
                     }
                     return Ok(event);
                 }
@@ -1486,43 +1158,44 @@ impl Watch {
                         return Ok(event);
                     }
                 }
-                spaces_client::LiveEvent::Read { channel, max_read } => {
-                    if self.read_sync {
-                        return Ok(json!({
-                            "ev":"groups.changed","groupId":self.handle,
-                            "channelId":hex::encode(channel),
-                            "reason":"read","maxRead":max_read.to_string()
-                        }));
-                    }
-                }
-                // Only a `Client::watch` gets these.
-                spaces_client::LiveEvent::Messages { .. }
-                | spaces_client::LiveEvent::Expired { .. }
-                | spaces_client::LiveEvent::Moved(_) => {}
-                spaces_client::LiveEvent::Floor { channel, floor } => {
-                    if self.resumable {
-                        return Ok(json!({
-                            "ev":"groups.changed","groupId":self.handle,
-                            "channelId":hex::encode(channel),
-                            "reason":"reset","cause":"floor","floor":floor.to_string()
-                        }));
-                    }
-                }
-                spaces_client::LiveEvent::Reaction {
+                spaces_client::LiveEvent::Messages {
                     channel,
-                    message,
-                    version,
+                    place,
+                    posts,
+                    more,
                 } => {
-                    // Which message and its version only: the desktop reads
-                    // `groups.reactions` for it.
-                    if self.reactions {
-                        return Ok(json!({
-                            "ev":"groups.changed","groupId":self.handle,
-                            "channelId":hex::encode(channel),"reason":"reaction",
-                            "messageId":hex::encode(message),"version":version.to_string()
-                        }));
+                    for post in &posts {
+                        self.signed_files.remember(&self.handle, post);
                     }
+                    let events = messages::events(&self.handle, channel, place, &posts, more)?;
+                    self.pending.extend(events);
                 }
+                spaces_client::LiveEvent::Moved(read) => {
+                    let mut event = json!({
+                        "ev":"groups.changed","groupId":self.handle,"reason":"read",
+                        "channelId":hex::encode(read.channel),"maxRead":read.seq.to_string(),
+                        "place":hex::encode(read.place.encode())
+                    });
+                    if let Some(parent) = read.parent {
+                        event["parentId"] = json!(hex::encode(parent));
+                        event["unread"] = json!(read.unread.unwrap_or(0));
+                    }
+                    return Ok(event);
+                }
+                spaces_client::LiveEvent::Expired {
+                    channel,
+                    floor,
+                    place,
+                } => {
+                    return Ok(json!({
+                        "ev":"groups.changed","groupId":self.handle,
+                        "channelId":hex::encode(channel),
+                        "reason":"reset","cause":"floor","floor":floor.to_string(),
+                        "place":hex::encode(place.encode())
+                    }));
+                }
+                // Only an older subscription gets these.
+                _ => {}
             }
         }
     }
@@ -1575,27 +1248,18 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     if channels.is_empty() || !channels.iter().all(|id| seen.insert(*id)) {
         return Err(INVALID);
     }
-    let resumable =
-        req.resume || req.cursors.is_some() || req.revision.is_some() || req.read_marks.is_some();
-    if req.read_marks.is_some() && !req.read_sync {
+    let place = |raw: &String| Place::decode(&hex::decode(raw).ok()?).ok();
+    let from = channels
+        .iter()
+        .map(|id| match req.places.remove(&hex::encode(id)) {
+            Some(raw) => Ok((*id, Some(place(&raw).ok_or(INVALID)?))),
+            None => Ok((*id, None)),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // A place of a channel that isn't watched.
+    if !req.places.is_empty() {
         return Err(INVALID);
     }
-    let parse_map =
-        |map: Option<std::collections::HashMap<String, String>>| -> Result<Vec<(Id, u64)>> {
-            let mut out = Vec::new();
-            if let Some(map) = map {
-                for (k, v) in map {
-                    let id: Id = fixed(&k)?;
-                    if !channels.contains(&id) {
-                        return Err(INVALID);
-                    }
-                    out.push((id, counter(&v)?));
-                }
-            }
-            Ok(out)
-        };
-    let cursor_map = parse_map(req.cursors)?;
-    let read_marks = parse_map(req.read_marks)?;
     let last_revision = req.revision.as_deref().map(counter).transpose()?;
     // Watching opens the Group: a discovered one is enrolled, as by
     // `groups.open`, once the request is known to be well formed.
@@ -1650,52 +1314,44 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             }
         }
     }
-    let reactions = req.reactions && reactions::offered(&client);
-    let opts_channels: Vec<(Id, Option<u64>)> = channels
-        .iter()
-        .map(|id| {
-            let after = cursor_map.iter().find(|(c, _)| c == id).map(|(_, s)| *s);
-            (*id, after)
-        })
-        .collect();
     // Read before the connection becomes the subscription.
     let unbounded = client.supports_unbounded();
     // Long bodies (`parts-v1`, Stage L) on this watch's connection.
     let long_body = client.supports_parts();
-    let subscribed = client
-        .subscribe_with(spaces_client::SubscribeOptions {
-            channels: &opts_channels,
-            revision: last_revision,
-            read_marks: &read_marks,
-        })
-        .await;
+    let subscribed = client.watch(&from, last_revision).await;
     // A directory read that fails leaves private unoffered and goes on; a
     // removed member is refused here at the latest.
-    let (subscription, ack) = match subscribed {
+    let (subscription, watched) = match subscribed {
         Ok(subscribed) => subscribed,
         Err(e) => {
             return Err(refused(profile, &req.group_id, e.into()).await);
         }
     };
-    let listed: Vec<Value> = ack
-        .channels
+    let listed: Vec<Value> = watched
         .iter()
         .map(|c| {
-            let mut item = json!({"channelId":hex::encode(c.id),"head":c.head.to_string()});
-            if resumable {
-                if c.floor > 0 {
-                    item["floor"] = json!(c.floor.to_string());
-                }
-                if req.read_sync {
-                    if let Some(max_read) = c.max_read {
-                        item["maxRead"] = json!(max_read.to_string());
-                    }
-                }
+            let mut item = json!({"channelId":hex::encode(c.channel),
+                "place":hex::encode(c.place.encode()),"head":c.head.to_string()});
+            if c.floor > 0 {
+                item["floor"] = json!(c.floor.to_string());
+            }
+            if let Some(read) = c.read {
+                item["maxRead"] = json!(read.to_string());
+            }
+            if c.reset {
+                item["reset"] = json!(true);
             }
             item
         })
         .collect();
-    let mut reply = json!({"groupId":req.group_id,"channels":listed});
+    let restored: Vec<Id> = watched
+        .iter()
+        .filter(|c| c.reset)
+        .map(|c| c.channel)
+        .collect();
+    messages::restored(profile, &req.group_id, &restored)?;
+    let mut reply = json!({"groupId":req.group_id,"channels":listed,
+        "revision":subscription.revision().to_string()});
     if has_private {
         reply["private"] = json!(true);
     }
@@ -1737,13 +1393,6 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
                 "groupId":req.group_id,"uncapped":uncapped}));
         }
     }
-    if resumable {
-        reply["revision"] = json!(ack.revision.to_string());
-        if !ack.not_live.is_empty() {
-            let ids: Vec<String> = ack.not_live.iter().map(hex::encode).collect();
-            reply["notLive"] = json!({"channelIds":ids,"reason":"server_update"});
-        }
-    }
     // Verified once subscribed on a server that echoed `private-v0`. When the
     // owner could not be proven unchanged yet (a hosted Group's genesis is
     // sent by the first list, which may come after this watch), the watch
@@ -1754,16 +1403,16 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     // private work available (before it, the session is not offered and
     // nothing could be recorded); never fails the watch.
     private::retry_asks(profile, &req.group_id).await;
+    // Bounded: what is left goes with the next watch.
+    let again = messages::remove_again(profile, &req.group_id);
+    let _ = tokio::time::timeout(Duration::from_secs(10), again).await;
     Ok((
         reply,
         Watch {
             requests: owner_ops::Notices::new(&req.group_id),
             handle: req.group_id,
             subscription,
-            mentions: req.mentions,
-            read_sync: req.read_sync,
-            reactions,
-            resumable,
+            signed_files: profile.file_checks.signed.clone(),
             hosted_renewal,
             pending,
             private: verified,

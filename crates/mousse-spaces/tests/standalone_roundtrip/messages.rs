@@ -36,8 +36,8 @@ pub(super) async fn say(
 pub(super) async fn change(client: &mut Client<'_>, post: &Post, state: State, text: &str) -> Post {
     let id = change_id(post, text);
     let (target, now) = (post.wrote.clone(), now().unwrap());
-    let outcome = client.change(post.channel, id, now, target, state, text);
-    match outcome.await.unwrap() {
+    let signed = client.sign_change(post.channel, id, now, target, state, text);
+    match client.change(&signed.unwrap(), text).await.unwrap() {
         Outcome::Saved(post) => *post,
         other => panic!("{other:?}"),
     }
@@ -223,6 +223,13 @@ async fn a_watch_goes_on_where_the_device_left_it() {
     server.shutdown().await;
 }
 
+/// Unread in the main list after a number, and among the replies.
+async fn counts(client: &mut Client<'_>, channel: Id, after: u64) -> (u64, u64) {
+    let main = client.unread_counts(&[(channel, after)]).await.unwrap();
+    let info = client.channel_info(channel).await.unwrap();
+    (main[0], info.summary.unread_replies)
+}
+
 /// Jo reads on one device. Another one that is open hears of it, one that
 /// was closed hears of it as it returns, and Mina never does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -244,8 +251,7 @@ async fn what_one_device_read_is_read_on_the_others() {
     let (mut open, watched) = watch(&jo, None).await;
     let (mut hers, _) = watch(&mina, None).await;
     assert_eq!(watched[0].read, None);
-    let counts = j.unread_counts(&[(general, 0)]).await;
-    assert_eq!(counts.unwrap(), [(1, 2)]);
+    assert_eq!(counts(&mut j, general, 0).await, (1, 2));
 
     assert_eq!(j.read_to(general, None, 4).await.unwrap(), (4, Some(0)));
     let (parent, seq, unread, place) = moved(&mut open).await;
@@ -254,8 +260,7 @@ async fn what_one_device_read_is_read_on_the_others() {
     assert_eq!(j.read_to(general, id, 2).await.unwrap(), (2, Some(1)));
     let (parent, seq, unread, _) = moved(&mut open).await;
     assert_eq!((parent, seq, unread), (id, 2, Some(1)));
-    let counts = j.unread_counts(&[(general, 4)]).await;
-    assert_eq!(counts.unwrap(), [(0, 1)]);
+    assert_eq!(counts(&mut j, general, 4).await, (0, 1));
 
     let (mut back, watched) = watch(&jo, Some(place)).await;
     assert_eq!(watched[0].read, Some(4));
@@ -466,7 +471,6 @@ async fn a_device_watches_thousands_of_channels_at_once() {
         let made = session.apply(op, n, Command::Create(selection));
         channels.push(made.unwrap().id);
     }
-    drop(session);
     drop(store);
     let server = Keys::generate().start(root.path()).await;
     let open = || server.endpoint.open(&mina, g.group);

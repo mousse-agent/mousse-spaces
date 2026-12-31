@@ -31,11 +31,11 @@ pub(crate) fn main(db: &Connection, member: Id, channel: Id, after: u64) -> Resu
     counter(n)
 }
 
-/// How many replies are unread under a followed message (`r`), above the
-/// number `?3`.
-fn under() -> String {
+/// `what` of the replies (`m`) that are unread under a followed message
+/// (`r`), above the number `?3`.
+fn under(what: &str) -> String {
     format!(
-        "(SELECT count(*) FROM messages m WHERE m.parent=r.parent AND m.seq>max(r.seq,?3)
+        "(SELECT {what} FROM messages m WHERE m.parent=r.parent AND m.seq>max(r.seq,?3)
             AND NOT m.also AND {OTHERS})"
     )
 }
@@ -52,7 +52,7 @@ pub(crate) fn replies(
     db.prepare_cached(&format!(
         "SELECT {} FROM read_places r
          WHERE r.member=?1 AND r.channel=?2 AND r.parent=?4 AND r.following",
-        under()
+        under("count(*)")
     ))?
     .query_row(params![member, channel, integer(floor)?, parent], |r| {
         r.get(0)
@@ -63,23 +63,46 @@ pub(crate) fn replies(
 }
 
 /// Unread for `member` among all replies in `channel` that they follow.
-fn all_replies(db: &Connection, member: Id, channel: Id, floor: u64) -> Result<u64> {
+pub(crate) fn all_replies(db: &Connection, member: Id, channel: Id, floor: u64) -> Result<u64> {
     let n = db
         .prepare_cached(&format!(
             "SELECT coalesce(sum({}),0) FROM read_places r
              WHERE r.member=?1 AND r.channel=?2 AND r.following",
-            under()
+            under("count(*)")
         ))?
         .query_row(params![member, channel, integer(floor)?], |r| r.get(0))?;
     counter(n)
 }
 
+/// The messages in `channel` under which replies are unread for `member`: the
+/// one with the newest of them first, at most `limit`.
+pub(crate) fn with_unread_replies(
+    db: &Connection,
+    member: Id,
+    channel: Id,
+    floor: u64,
+    limit: usize,
+) -> Result<Vec<Id>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let ids = db
+        .prepare_cached(&format!(
+            "SELECT parent FROM (SELECT r.parent,{} newest FROM read_places r
+                WHERE r.member=?1 AND r.channel=?2 AND r.following)
+             WHERE newest IS NOT NULL ORDER BY newest DESC LIMIT ?4",
+            under("max(m.seq)")
+        ))?
+        .query_map(params![member, channel, integer(floor)?, limit], |r| {
+            r.get(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
 impl Session<'_> {
     /// For each `(channel, after)`: what is unread for the caller in the main
-    /// list above that number, and among the replies they follow. A channel
-    /// the caller cannot see counts 0, so it reveals nothing and never fails
-    /// the rest. Bots are refused.
-    pub fn unread_counts(&self, asked: &[(Id, u64)]) -> Result<Vec<(u64, u64)>> {
+    /// list above that number. A channel the caller cannot see counts 0, so it
+    /// reveals nothing and never fails the rest. Bots are refused.
+    pub fn unread_counts(&self, asked: &[(Id, u64)]) -> Result<Vec<u64>> {
         if asked.is_empty() || asked.len() > ID_PAGE as usize {
             return Err(Limit.into());
         }
@@ -94,13 +117,10 @@ impl Session<'_> {
                 .iter()
                 .map(|&(channel, after)| {
                     if !visible.contains(&channel) || i64::try_from(after).is_err() {
-                        return Ok((0, 0));
+                        return Ok(0);
                     }
                     let floor = retention::floor(db, channel, now)?;
-                    Ok((
-                        main(db, member, channel, after.max(floor))?,
-                        all_replies(db, member, channel, floor)?,
-                    ))
+                    main(db, member, channel, after.max(floor))
                 })
                 .collect()
         })
@@ -109,7 +129,7 @@ impl Session<'_> {
 
 impl RemoteSession<'_> {
     /// See [`Session::unread_counts`].
-    pub fn unread_counts(&self, asked: &[(Id, u64)]) -> Result<Vec<(u64, u64)>> {
+    pub fn unread_counts(&self, asked: &[(Id, u64)]) -> Result<Vec<u64>> {
         self.0.unread_counts(asked)
     }
 }
@@ -210,8 +230,7 @@ mod tests {
         }
         fn unread(&self, n: u8, asked: &[(spaces_core::Id, u64)]) -> crate::Result<Vec<u64>> {
             let session = self.store.session(self.group, &key(n)).unwrap();
-            let counts = session.unread_counts(asked)?;
-            Ok(counts.into_iter().map(|(main, _)| main).collect())
+            session.unread_counts(asked)
         }
     }
 

@@ -1,11 +1,15 @@
-use super::{connect, fixed, object, present, Binding, Profile};
+use super::{
+    connect, fixed,
+    messages::{ids, Called},
+    object, present, Binding, Profile,
+};
 use crate::{Failure, Result, FULL, INVALID, STORAGE};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use spaces_client::{Client, Error, Outline, Row};
-use spaces_core::Id;
+use spaces_client::{messages::Post, Client, Error, Outline};
+use spaces_core::{wire::context::Everyone, Id};
 use std::collections::{HashMap, HashSet};
 
 /// The most sends one page is checked for.
@@ -23,26 +27,67 @@ struct SendText {
     #[serde(default, deserialize_with = "present")]
     created_at: Option<u64>,
     text: String,
+    /// The bots it names, any number of them.
     mentions: Vec<String>,
+    /// The message it replies to, and whether it stands in the main list too.
+    #[serde(default, deserialize_with = "present")]
+    parent_id: Option<String>,
+    #[serde(default)]
+    also_in_channel: bool,
+    /// The members it names, and whether it calls all of them.
+    #[serde(default)]
+    people: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    everyone: Option<Called>,
     /// Upload IDs begun here (`groups.files.begin`), in order (`files-v1`).
     /// With files the text may be blank: the fallback line is signed then.
     #[serde(default)]
     files: Vec<String>,
 }
 
-/// Any number of distinct bots. Past the annotation's 32 the draft needs a
-/// server that echoed `unbounded-v1`, which the send checks on its own
-/// connection (`update_required` otherwise, before anything is sent).
-fn parse_mentions(raw: &[String]) -> Result<Vec<Id>> {
-    let mut ids = Vec::with_capacity(raw.len());
-    for entry in raw {
-        ids.push(fixed::<16>(entry)?);
+/// Where a message stands and whom it names.
+#[derive(Clone, Default, PartialEq)]
+struct Place {
+    bots: Vec<Id>,
+    parent: Option<Id>,
+    also: bool,
+    people: Vec<Id>,
+    everyone: Option<Everyone>,
+}
+
+impl Place {
+    fn asked(req: &SendText) -> Result<Self> {
+        let parent = req.parent_id.as_deref().map(fixed).transpose()?;
+        if req.also_in_channel && parent.is_none() {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            bots: ids(&req.mentions)?,
+            parent,
+            also: req.also_in_channel,
+            people: ids(&req.people)?,
+            everyone: req.everyone.map(Into::into),
+        })
     }
-    ids.sort_unstable();
-    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(INVALID);
+
+    /// Of a message that was prepared before.
+    fn saved(outline: &Outline) -> Result<Self> {
+        let bots = outline.mentions.clone();
+        let context = outline.context().map_err(|_| STORAGE)?;
+        Ok(context.map_or(
+            Self {
+                bots: bots.clone(),
+                ..Default::default()
+            },
+            |c| Self {
+                bots,
+                parent: c.parent,
+                also: c.also,
+                people: c.people,
+                everyone: c.everyone,
+            },
+        ))
     }
-    Ok(ids)
 }
 
 fn is_token(token: &str) -> bool {
@@ -83,11 +128,11 @@ pub(super) fn check(profile: &Profile, asked: Option<&[String]>) -> Result<()> {
     Ok(())
 }
 
-/// Which rows of a page are sends of this device, by sequence, among the
-/// client message IDs the caller asks about. Reads only. The page must come
-/// from `client`, so its server allowed this read just now.
+/// Which messages of a page are sends of this device, among the client
+/// message IDs the caller asks about. Reads only. The page must come from
+/// `client`, so its server allowed this read just now.
 ///
-/// A row is named only when it is the one message saved under that ID. A
+/// One is named only when it is the one message saved under that ID. A
 /// record that is damaged, contradicts its receipt or shares its message with
 /// another one names nothing: the send then stays as uncertain as it was.
 pub(super) fn sent<'t>(
@@ -96,13 +141,12 @@ pub(super) fn sent<'t>(
     scope: &str,
     channel: Id,
     asked: Option<&'t [String]>,
-    rows: &[Row],
-) -> Result<HashMap<u64, &'t str>> {
-    let mut found = HashMap::new();
+    posts: &[Post],
+) -> Result<HashMap<Id, &'t str>> {
     let Some(tokens) = asked else {
-        return Ok(found);
+        return Ok(HashMap::new());
     };
-    let mut claims: HashMap<Id, usize> = HashMap::new();
+    let mut found: HashMap<Id, Option<&str>> = HashMap::new();
     let mut saved =
         db.prepare("SELECT record,seq FROM drafts WHERE scope=? AND client_id=? AND channel=?")?;
     for token in tokens {
@@ -117,18 +161,19 @@ pub(super) fn sent<'t>(
         let Ok(outline) = Outline::decode(&record) else {
             continue;
         };
-        for row in rows.iter().filter(|row| client.is_outlined(&outline, row)) {
-            *claims.entry(row.message.id).or_default() += 1;
-            if receipt.is_none_or(|seq| u64::try_from(seq) == Ok(row.seq)) {
-                found.insert(row.seq, token.as_str());
-            }
-        }
+        let Some(post) = posts.iter().find(|post| client.is_outlined(&outline, post)) else {
+            continue;
+        };
+        let agrees = receipt.is_none_or(|seq| u64::try_from(seq) == Ok(post.seq));
+        found
+            .entry(post.id())
+            .and_modify(|token| *token = None)
+            .or_insert(agrees.then_some(token.as_str()));
     }
-    let contested = |row: &Row| claims.get(&row.message.id).is_some_and(|n| *n > 1);
-    for row in rows.iter().filter(|row| contested(row)) {
-        found.remove(&row.seq);
-    }
-    Ok(found)
+    let named = found
+        .into_iter()
+        .filter_map(|(id, token)| Some((id, token?)));
+    Ok(named.collect())
 }
 
 /// The saved receipt of an acknowledged file send this request retries, or
@@ -144,6 +189,7 @@ async fn acknowledged_files(
     profile: &mut Profile,
     req: &SendText,
     channel: Id,
+    place: &Place,
 ) -> Result<Option<Value>> {
     if req.files.is_empty() {
         return Ok(None);
@@ -172,13 +218,12 @@ async fn acknowledged_files(
     client.channel_state(original).await?;
     drop(client);
     let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
-    let mentions = parse_mentions(&req.mentions)?;
     let other_time = req.created_at.is_some_and(|created| {
         fixed(token).is_ok_and(|t| outline.id == recoverable_id(&req.group_id, t))
             && outline.created != created
     });
     if original != channel
-        || outline.mentions != mentions
+        || Place::saved(&outline)? != *place
         || other_time
         || !super::files::same_acknowledged(
             &profile.db,
@@ -193,16 +238,25 @@ async fn acknowledged_files(
     }
     // Fresh uploads a restart began for this retry: their names go too.
     super::files::drop_names(&profile.db, &req.group_id, &req.files)?;
-    let mut receipt = json!({
-        "groupId":req.group_id, "channelId":req.channel_id, "clientMessageId":token,
-        "messageId":hex::encode(outline.id), "sequence":u64::try_from(seq).map_err(|_| STORAGE)?.to_string(),
-        "created":outline.created
-    });
+    let seq = u64::try_from(seq).map_err(|_| STORAGE)?;
+    let mut receipt = receipt(req, outline.id, seq, outline.created);
     // Not known for one saved before the column was.
     if let Some(committed) = committed {
         receipt["committed"] = json!(committed);
     }
     Ok(Some(receipt))
+}
+
+fn receipt(req: &SendText, id: Id, seq: u64, created: u64) -> Value {
+    let mut receipt = json!({
+        "groupId":req.group_id, "channelId":req.channel_id,
+        "clientMessageId":req.client_message_id,
+        "messageId":hex::encode(id), "sequence":seq.to_string(), "created":created
+    });
+    if let Some(parent) = &req.parent_id {
+        receipt["parentId"] = json!(parent);
+    }
+    receipt
 }
 
 /// What a send transmits: an ordinary message, or a long one (`parts-v1`).
@@ -237,7 +291,8 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     // A file send whose receipt is saved: answered from it once the server
     // confirms access, with nothing sent, since its uploads' names were
     // dropped with the receipt.
-    if let Some(receipt) = acknowledged_files(profile, &req, channel).await? {
+    let place = Place::asked(&req)?;
+    if let Some(receipt) = acknowledged_files(profile, &req, channel, &place).await? {
         return Ok(receipt);
     }
     let files =
@@ -245,7 +300,6 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let text = files
         .as_ref()
         .map_or_else(|| req.text.clone(), |f| f.text(&req.text));
-    let mentions = parse_mentions(&req.mentions)?;
     let recoverable = match req.created_at {
         None => None,
         Some(created) if !profile.floorless && (1..=SAFE_INTEGER).contains(&created) => {
@@ -256,13 +310,8 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     };
 
     let mut client = connect(&profile.groups, &req.group_id).await?;
-    if files.is_some() && !client.supports_files() {
-        return Err(Failure("update_required"));
-    }
-    // A server without long bodies gets nothing past one message: `limit`,
-    // refused here before anything is sent, as for any text too long.
-    if long && !client.supports_parts() {
-        return Err(FULL);
+    if !client.supports_changes() {
+        return Err(Failure("server_update_required"));
     }
     client.channel_state(channel).await?;
     // The profile holds the exclusive DB lock. Never span a network await
@@ -287,7 +336,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
             recoverable.is_some_and(|(id, created)| outline.id == id && outline.created != created);
         // A retry names the same files (name, type, size, hash, order), not
         // the same uploads: after a restart they are uploaded again.
-        if outline.mentions != mentions
+        if Place::saved(&outline)? != place
             || other_time
             || !super::files::same(&profile.db, &req.group_id, token, files.as_ref())?
         {
@@ -303,10 +352,22 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
             Some(at) => at,
             None => (spaces_client::random()?, spaces_client::now()?),
         };
+        let Place {
+            bots,
+            parent,
+            also,
+            people,
+            everyone,
+        } = place;
+        let within = |draft| client.in_context(draft, parent, also, people, everyone);
         let outgoing = if long {
-            Outgoing::Long(client.prepare_long(id, created, channel, &text, mentions)?)
+            let mut long = client.prepare_long(id, created, channel, &text, bots)?;
+            long.draft = within(long.draft)?;
+            Outgoing::Long(long)
         } else {
-            Outgoing::Plain(client.prepare_as(id, created, channel, &text, mentions)?)
+            Outgoing::Plain(within(
+                client.prepare_as(id, created, channel, &text, bots)?,
+            )?)
         };
         let draft = outgoing.draft();
         let tx = profile.db.transaction()?;
@@ -363,9 +424,8 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         super::files::acknowledged(&tx, &req.group_id, token, f)?;
     }
     tx.commit()?;
-    Ok(json!({
-        "groupId":req.group_id, "channelId":req.channel_id, "clientMessageId":token,
-        "messageId":hex::encode(ack.id), "sequence":ack.seq.to_string(),
-        "created":draft.draft().outline().created, "committed":ack.committed
-    }))
+    let created = draft.draft().outline().created;
+    let mut receipt = receipt(&req, ack.id, ack.seq, created);
+    receipt["committed"] = json!(ack.committed);
+    Ok(receipt)
 }

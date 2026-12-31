@@ -293,7 +293,7 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
 
     // Jo's read place, the file Mina hadn't sent yet, and the private reply.
     assert_eq!(jo.read_positions(&[g.general]).unwrap().1, [7]);
-    assert_eq!(jo.unread_counts(&[(g.general, 7)]).unwrap(), [(1, 0)]);
+    assert_eq!(jo.unread_counts(&[(g.general, 7)]).unwrap(), [1]);
     let half = b"not sent yet";
     let again = g
         .person(MINA)

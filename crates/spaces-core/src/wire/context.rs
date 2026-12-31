@@ -102,8 +102,8 @@ impl Context {
         signer::envelope(k, self.author, self.group, Purpose::Message, pack(fields))
     }
 
-    /// Verify a context against the message it claims to describe.
-    pub fn verify(raw: &[u8], message: &Message, digest: Hash) -> Result<Self> {
+    /// What a context says, of a message whose text isn't at hand.
+    pub fn read(raw: &[u8]) -> Result<Self> {
         let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
         let mut f = Fields::decode(&env.record)?;
         ensure(f.text(1)? == DOMAIN && f.uint(2)? == 1)?;
@@ -124,13 +124,19 @@ impl Context {
         };
         f.finish()?;
         context.check()?;
+        ensure(env.verify(&context.author).is_ok())?;
+        Ok(context)
+    }
+
+    /// Verify a context against the message it claims to describe.
+    pub fn verify(raw: &[u8], message: &Message, digest: Hash) -> Result<Self> {
+        let context = Self::read(raw)?;
         ensure(
             context.group == message.group
                 && context.channel == message.channel
                 && context.message == message.id
                 && context.digest == digest
-                && context.author == message.author
-                && env.verify(&context.author).is_ok(),
+                && context.author == message.author,
         )?;
         Ok(context)
     }

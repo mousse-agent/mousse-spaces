@@ -527,9 +527,8 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     // The policy holds only if the owner's term is still the same after it.
     let policy_verified = term.is_some() && genesis.and_then(|g| g.owner_term) == term;
     let mut methods = vec!["groups.features", "groups.audience"];
-    // Only when this Group's server echoed `reactions-v1`.
-    if super::reactions::offered(&client) {
-        methods.extend(super::reactions::METHODS);
+    if client.supports_changes() {
+        methods.extend(super::messages::METHODS);
     }
     let mut personal = false;
     if let Some(d) = d.as_ref().filter(|_| client.supports_roles()) {

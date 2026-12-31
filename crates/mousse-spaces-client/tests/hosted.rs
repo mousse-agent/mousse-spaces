@@ -905,14 +905,6 @@ async fn hosted_only_profile_and_issuer_refresh() {
         .collect();
     assert!(watcher_caps.contains(&"groups.watch"), "{watcher_caps:?}");
     assert!(watcher_caps.contains(&"groups.unwatch"), "{watcher_caps:?}");
-    assert!(
-        watcher_caps.contains(&"groups.watch.mentions"),
-        "{watcher_caps:?}"
-    );
-    assert!(
-        watcher_caps.contains(&"groups.watch.resume"),
-        "{watcher_caps:?}"
-    );
     let open = pass(&issuer, &device, "open", 120_000);
     // Watching before a pass is supplied emits pass.needed before pass_required.
     let watch_req = json!({"groupId":group,"channelIds":[channel]});
@@ -971,8 +963,8 @@ async fn hosted_only_profile_and_issuer_refresh() {
     assert_eq!(live["ev"], "groups.changed", "{live}");
     assert_eq!(live["groupId"], group);
     assert_eq!(live["channelId"], channel);
-    assert_eq!(live["reason"], "message");
-    assert_eq!(live["head"], "2");
+    assert_eq!(live["reason"], "messages");
+    assert_eq!(live["messages"][0]["sequence"], "2");
     let (_, unwatched) = p.call("groups.unwatch", &json!({"groupId":group}));
     assert_eq!(unwatched["result"]["unwatched"], true, "{unwatched}");
     let ended = p.frame();
@@ -1780,7 +1772,7 @@ fn hosted_guest(
     let (_, r) = g.call("groups.send", &send);
     assert_eq!(r["result"]["sequence"], "3", "{r}");
     let (_, r) = owner.call(
-        "groups.open",
+        "groups.history",
         &json!({"groupId":group,"channelId":joined["channelId"],"after":"2"}),
     );
     assert_eq!(r["result"]["messages"][0]["text"], "Hello Ada", "{r}");
@@ -4104,8 +4096,7 @@ async fn a_late_event_from_the_same_mousse_ids_other_device_adds_no_unread() {
     let handle = seen["groupId"].as_str().unwrap().to_owned();
     let info = json!({"groupId": handle}).to_string();
     let target = json!({"groupId": handle, "channelId": general}).to_string();
-    let opened = laptop.request(Operation::Open, &target).await.unwrap();
-    let head = opened["head"].as_str().unwrap_or("0").to_owned();
+    laptop.request(Operation::Open, &target).await.unwrap();
 
     // The laptop's count, read three ways.
     async fn unread(p: &mut Profile, target: &str, info: &str) -> [Value; 3] {
@@ -4118,15 +4109,12 @@ async fn a_late_event_from_the_same_mousse_ids_other_device_adds_no_unread() {
             listed["groups"][0]["channels"][0]["unread"].clone(),
         ]
     }
-    let watch = |after: &str| {
-        json!({"groupId": handle, "channelIds": [general], "resume": true, "readSync": true,
-            "cursors": {general.clone(): after}})
-        .to_string()
-    };
-    async fn message(w: &mut mousse_spaces_client::Watch, head: &Value) {
+    let watch = json!({"groupId": handle, "channelIds": [general]});
+    async fn message(w: &mut mousse_spaces_client::Watch, seq: &Value) {
         loop {
             let ev = w.next().await.unwrap();
-            if ev["reason"] == "message" && ev["head"] == *head {
+            let messages = ev["messages"].as_array();
+            if messages.is_some_and(|all| all.iter().any(|m| m["sequence"] == *seq)) {
                 return;
             }
         }
@@ -4136,7 +4124,9 @@ async fn a_late_event_from_the_same_mousse_ids_other_device_adds_no_unread() {
             "text": text, "mentions": []})
         .to_string()
     };
-    let (_, mut w) = laptop.watch(&watch(&head)).await.unwrap();
+    let (reply, mut w) = laptop.watch(&watch.to_string()).await.unwrap();
+    let mut again = watch;
+    again["places"] = json!({ general.clone(): reply["channels"][0]["place"] });
 
     // The desk writes; the node stops before the laptop reads the event.
     let late = desk
@@ -4169,7 +4159,7 @@ async fn a_late_event_from_the_same_mousse_ids_other_device_adds_no_unread() {
         .await
         .unwrap();
     assert_eq!(unread(&mut laptop, &target, &info).await, [0, 0, 0]);
-    let (_, mut w) = laptop.watch(&watch(&head)).await.unwrap();
+    let (_, mut w) = laptop.watch(&again.to_string()).await.unwrap();
     message(&mut w, &late).await;
     assert_eq!(unread(&mut laptop, &target, &info).await, [0, 0, 0]);
 
@@ -4299,8 +4289,8 @@ async fn a_discovered_groups_listed_handle_works_for_every_op() {
     };
     let sent = desk.request(Operation::Send, &say("d1")).await.unwrap();
     let event = live.next().await.unwrap();
-    assert_eq!(event["reason"], "message", "{event}");
-    assert_eq!(event["head"], sent["sequence"]);
+    assert_eq!(event["reason"], "messages", "{event}");
+    assert_eq!(event["messages"][0]["sequence"], sent["sequence"]);
     assert_eq!(event["groupId"], bound.as_str());
 
     // Other ops take the listed handle too, and groups.info then names the
@@ -4930,18 +4920,17 @@ async fn a_bad_history_read_reaches_nothing() {
         input.to_string()
     };
     for (input, code) in [
-        (read(json!({"before":"0"})), "invalid_request"),
         (read(json!({"before":"01"})), "invalid_request"),
         (read(json!({"before":"-1"})), "invalid_request"),
         (read(json!({"before":"x"})), "invalid_request"),
         (read(json!({"before":2})), "invalid_request"),
-        (read(json!({})), "invalid_request"),
         (read(json!({"before":"2","after":"1"})), "invalid_request"),
         (
             read(json!({"before":"2","channelId":"00"})),
             "invalid_request",
         ),
         // A discovered Group is not enrolled by history.
+        (read(json!({})), "access_denied"),
         (read(json!({"before":"2"})), "access_denied"),
     ] {
         let error = phone

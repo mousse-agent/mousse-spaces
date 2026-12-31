@@ -3,7 +3,7 @@
 //! The server knows a message by its ID and the digest of its signed record. That record is rebuilt exactly from an
 //! outline and the text a retry brings along, and signed again: the signature is not part of the digest. So the server
 //! answers a retry with the first receipt, and refuses other text under the same ID once the message committed.
-use crate::{decode_record, Draft, Error, Result, Row};
+use crate::{decode_record, messages::Post, Draft, Error, Result};
 use sha2::{Digest, Sha256};
 use spaces_core::{
     wire::{
@@ -62,6 +62,12 @@ impl Outline {
     /// The outline of a message an earlier version stored whole ([`Draft::record`]).
     pub fn of_record(record: &[u8]) -> Result<Self> {
         Ok(Draft::open(decode_record(record, crate::RECORD)?)?.outline())
+    }
+
+    /// What it replies to and the people it names, if anything.
+    pub fn context(&self) -> Result<Option<Context>> {
+        let raw = self.context.as_deref();
+        Ok(raw.map(Context::read).transpose()?)
     }
 
     /// The fields and their checksum. A damaged ID would otherwise be sent as a message of its own.
@@ -133,20 +139,17 @@ impl Outline {
             && self.bot == by.bot
     }
 
-    /// Whether this verified row is the message, in everything but its text.
-    pub(crate) fn is<K: SpaceSigner + ?Sized>(&self, by: &Author<'_, K>, row: &Row) -> bool {
-        let m = &row.message;
-        let mentions = row.mentions();
-        let bot = row.meta.as_ref().and_then(|meta| meta.bot);
+    /// Whether this verified message is the one prepared here. Its words may
+    /// have changed since.
+    pub(crate) fn is<K: SpaceSigner + ?Sized>(&self, by: &Author<'_, K>, post: &Post) -> bool {
+        let wrote = &post.wrote;
         self.is_by(by)
-            && self.id == m.id
-            && self.group == m.group
-            && self.channel == m.channel
-            && self.member == m.member
-            && self.author == m.author
-            && self.created == m.created
-            && self.mentions == mentions
-            && self.bot == bot
+            && self.id == wrote.message
+            && self.channel == post.channel
+            && self.member == wrote.member
+            && self.author == wrote.author
+            && self.created == wrote.created
+            && self.bot == wrote.bot
     }
 
     /// The same message again, from the text the caller still has.
@@ -192,10 +195,11 @@ impl Outline {
 mod tests {
     use super::*;
     use crate::SoftwareKey;
+    use spaces_core::wire::change::Target;
 
     /// A server takes no such message. If one sent it, it would be a bot's, whoever signed it.
     #[test]
-    fn a_row_in_a_bots_name_is_never_a_persons_message() {
+    fn a_message_in_a_bots_name_is_never_a_persons() {
         let device = SoftwareKey::from_secret_bytes(&[3; 32]).unwrap();
         let author = Author {
             server: device.public_key(),
@@ -204,42 +208,42 @@ mod tests {
             bot: None,
             key: &device,
         };
-        let row = |bot| {
-            let message = Message {
-                group: [1; 16],
-                channel: [4; 16],
-                id: [5; 16],
-                member: [2; 16],
-                author: device.public_key(),
-                created: 6,
-                text: "hello".into(),
-            };
-            let signed = message.signed(&device).unwrap();
-            Row {
-                meta: Some(spaces_core::wire::Meta::for_message(&signed, vec![], bot).unwrap()),
-                extension: None,
-                files: None,
-                body: None,
-                message,
-                seq: 1,
-                committed: 6,
-            }
-        };
-        let m = row(None).message;
         let outline = Outline {
             server: author.server,
-            group: m.group,
-            channel: m.channel,
-            id: m.id,
-            member: m.member,
-            author: m.author,
-            created: m.created,
+            group: author.group,
+            channel: [4; 16],
+            id: [5; 16],
+            member: author.member,
+            author: device.public_key(),
+            created: 6,
             mentions: vec![],
             bot: None,
             context: None,
         };
-        assert!(outline.is(&author, &row(None)));
-        assert!(!outline.is(&author, &row(Some([7; 16]))));
+        let post = |bot| Post {
+            channel: outline.channel,
+            wrote: Target {
+                message: outline.id,
+                digest: [0; 32],
+                member: outline.member,
+                author: outline.author,
+                bot,
+                created: outline.created,
+            },
+            seq: 1,
+            committed: 6,
+            clock: 1,
+            parent: None,
+            also: false,
+            said: Err((outline.member, 7)),
+            reactions: vec![],
+            replies: None,
+            answer: None,
+            question: None,
+            partial: Default::default(),
+        };
+        assert!(outline.is(&author, &post(None)));
+        assert!(!outline.is(&author, &post(Some([7; 16]))));
     }
 
     /// A reply sent again after a lost receipt stands where it was written, and

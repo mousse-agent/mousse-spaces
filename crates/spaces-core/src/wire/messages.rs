@@ -9,8 +9,8 @@
 //! Requests: [`LIST`], [`GET`], [`CHANGE`] and [`WATCH`]. The socket that
 //! watches gets `event` frames of kind [`EVENT`].
 use super::{
-    bytes, count, ensure, optional_bytes, optional_id, pack, text, Fields, Invalid, Result, Value,
-    ROWS,
+    bytes, count, ensure, optional_bytes, optional_count, optional_id, pack, text, Fields, Invalid,
+    Result, Value, ROWS,
 };
 use crate::Id;
 use Value::*;
@@ -109,13 +109,6 @@ pub struct Current {
     pub partial: Partial,
 }
 
-fn optional_count(f: &mut Fields, n: u64) -> Result<Option<u64>> {
-    match f.optional(n) {
-        None => Ok(None),
-        Some(Uint(v)) if v <= super::MAX => Ok(Some(v)),
-        Some(_) => Err(Invalid),
-    }
-}
 /// A flag that is 1 or left out.
 fn set(f: &mut Fields, n: u64) -> Result<bool> {
     match f.optional(n) {
@@ -445,7 +438,14 @@ pub struct Listing {
     /// they stand now, `None` once no longer kept. One already among the
     /// messages, or one there was no room for, is not here.
     pub parents: Vec<(Id, Option<Current>)>,
+    /// With the newest page of the main list: the messages of the channel
+    /// under which replies are unread for the reader, newest reply first, up
+    /// to [`MAX_UNREAD`]. They can be older than everything here.
+    pub unread: Vec<Id>,
 }
+
+/// Most messages named in [`Listing::unread`].
+pub const MAX_UNREAD: usize = 8;
 
 impl Listing {
     pub fn encode(&self) -> Vec<u8> {
@@ -467,6 +467,9 @@ impl Listing {
         put(&mut fields, 8, self.newer);
         fields.extend(self.read.map(|seq| (9, Uint(seq))));
         fields.extend(self.parent.map(|parent| (10, bytes(&parent))));
+        if !self.unread.is_empty() {
+            fields.push((12, Array(self.unread.iter().map(|id| bytes(id)).collect())));
+        }
         pack(fields)
     }
 
@@ -480,8 +483,17 @@ impl Listing {
             e.finish()?;
             Ok(entry)
         });
+        let mut unread = Vec::new();
+        if let Some(value) = f.optional(12) {
+            let Array(ids) = value else {
+                return Err(Invalid);
+            };
+            unread = ids.into_iter().map(id).collect::<Result<_>>()?;
+            ensure((1..=MAX_UNREAD).contains(&unread.len()))?;
+        }
         let listing = Self {
             parents: parents.collect::<Result<_>>()?,
+            unread,
             messages: from_rows(f.array(1)?)?,
             clock: count(&mut f, 2)?,
             head: count(&mut f, 3)?,

@@ -1,7 +1,13 @@
 //! A member's own bots. The bot key is made and kept here, in `client.sqlite`;
 //! the parent sees only bot IDs and names. Registering and removing go through
 //! the same opId journal as the other Group edits.
-use super::{commands, commands::token, connect, counter, object, Profile};
+use super::{
+    commands,
+    commands::token,
+    connect, counter,
+    messages::{version, version_of},
+    object, Profile,
+};
 use crate::{
     profile::{fixed, Binding, BotSession, Home, Hosted, MAX_BOT_SESSIONS, PASS_REQUIRED},
     Result, INVALID, STORAGE,
@@ -701,18 +707,6 @@ struct Check {
     first: Option<String>,
 }
 
-/// The version of a message's words: `0` for its first ones, else the ID of
-/// the change that made them.
-fn version(of: &str) -> Result<Option<[u8; 16]>> {
-    match of {
-        "0" => Ok(None),
-        id => fixed(id).map(Some),
-    }
-}
-fn version_of(version: Option<[u8; 16]>) -> String {
-    version.map_or_else(|| "0".into(), hex::encode)
-}
-
 /// The key of a bot this profile runs in that Group.
 fn run_key(profile: &Profile, scope: &str, bot: &[u8; 16]) -> Result<SoftwareKey> {
     let secret: Option<Zeroizing<[u8; 32]>> = profile
@@ -965,12 +959,8 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
                     row["text"] = json!(words);
                 }
             }
-            // The signed hashes of its files, for `groups.files.read`.
-            if let Some(record) = &said.files {
-                let id = m.post.id();
-                profile.file_checks.remember(&req.group_id, id, record);
-            }
         }
+        profile.file_checks.signed.remember(&req.group_id, &m.post);
         rows.push(row);
         if !fits(&page_of(&rows))? {
             if rows.len() > 1 {
