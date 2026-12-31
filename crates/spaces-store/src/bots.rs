@@ -191,10 +191,37 @@ impl BotSession<'_> {
         authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<crate::Ack> {
+        self.send_guarded(
+            signed,
+            meta,
+            extension,
+            reply_to,
+            answers,
+            authorization,
+            None,
+            now,
+        )
+    }
+
+    /// [`Self::send_extended`] that commits only while the Group is at the
+    /// `expected` revision (`guarded-send-v1`), else `stale_revision`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_guarded(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        extension: Option<&[u8]>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        expected: Option<u64>,
+        now: u64,
+    ) -> Result<crate::Ack> {
         let extra = crate::exchange::Extra {
             extension,
             files: None,
             body: None,
+            expected,
         };
         self.0.send_records(
             signed,
