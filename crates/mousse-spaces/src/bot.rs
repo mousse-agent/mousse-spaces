@@ -177,7 +177,7 @@ pub(crate) fn respond(
             )?
         }
         "send" => {
-            let (signed, meta, reply_to, authorization, extension) =
+            let (signed, meta, reply_to, authorization, extension, expected) =
                 bot_send_body(&r.body, unbounded)?;
             // A Group bot in a keeper-named Group: its right counts only as
             // confirmed at the gate's verified head (D5), asked at commit. A
@@ -186,13 +186,14 @@ pub(crate) fn respond(
             let mut answers = crate::gate::GateAnswers {
                 group: session.group(),
             };
-            let ack = session.send_extended(
+            let ack = session.send_guarded(
                 &signed,
                 &meta.ok_or(wire::Invalid)?,
                 extension.as_deref(),
                 reply_to,
                 Some(&mut answers),
                 authorization.as_deref(),
+                expected,
                 now,
             )?;
             ack_body(&ack)
@@ -234,13 +235,15 @@ fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
 /// A bot's `send`: the signed message, its annotation and, as field 3, the
 /// mention it answers.
 /// The signed message, its annotation, the mention it answers, the owner's
-/// authorization and the mentions extension.
+/// authorization, the mentions extension and, as field 8
+/// (`guarded-send-v1`), the Group revision it may commit at only.
 type BotSend = (
     Vec<u8>,
     Option<Vec<u8>>,
     Option<spaces_core::Id>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
+    Option<u64>,
 );
 
 /// The mentions extension in `send` field 5, only from a connection that
@@ -273,8 +276,13 @@ fn bot_send_body(body: &[u8], unbounded: bool) -> Result<BotSend> {
         Some(_) => return Err(wire::Invalid.into()),
     };
     let extension = extension(&mut f, unbounded)?;
+    let expected = match f.optional(8) {
+        None => None,
+        Some(Uint(n)) if n <= wire::MAX => Some(n),
+        Some(_) => return Err(wire::Invalid.into()),
+    };
     f.finish()?;
-    Ok((signed, meta, reply_to, authorization, extension))
+    Ok((signed, meta, reply_to, authorization, extension, expected))
 }
 
 /// A person's `send`: the signed message, its annotation, from an

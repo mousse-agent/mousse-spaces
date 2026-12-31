@@ -1200,6 +1200,8 @@ impl Engine {
                 }
                 // Always: only a bot that opts in per request gets bots' mentions.
                 echoed.push(Text(wire::FEATURE_BOT_ASKS.into()));
+                // Always: a bot's `send` may name the revision it commits at.
+                echoed.push(Text(wire::FEATURE_GUARDED_SEND.into()));
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
