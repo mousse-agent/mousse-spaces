@@ -26,7 +26,7 @@ use crate::{Failure, Result};
 use groups_log::DeviceId;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use spaces_client::GroupDirectory;
+use spaces_client::{Ahead, GroupDirectory};
 use spaces_core::wire::genesis::GenesisRecord;
 use spaces_core::wire::roles::{RightRead, RoleList};
 use spaces_core::Id;
@@ -328,6 +328,10 @@ pub fn local_view(r: &LocalRead, handle: &str) -> Result<View> {
     Ok(v)
 }
 
+/// How many rights are asked for together: their questions and answers fit the
+/// buffers of a connection, so neither side waits for the other to read.
+const TOGETHER: usize = 64;
+
 /// A local-mode read on `client`. The sealed records of this reader's own
 /// personal bots are left for the caller to read on the same connection
 /// (`personal_io::OwnerRead::sealed`): that needs the profile.
@@ -337,8 +341,12 @@ async fn read_local(client: &mut super::private::Session<'_>, group: Id) -> Resu
     let revision = client.revision().await?;
     let roles = client.roles().await?;
     let mut rights = Vec::with_capacity(directory.bots.len());
-    for b in &directory.bots {
-        rights.push((b.id, client.answer_right(b.id).await?));
+    for bots in directory.bots.chunks(TOGETHER) {
+        let ahead: Vec<Ahead> = bots.iter().map(|b| Ahead::Right(b.id)).collect();
+        client.read_ahead(&ahead).await;
+        for b in bots {
+            rights.push((b.id, client.answer_right(b.id).await?));
+        }
     }
     Ok(LocalRead {
         group,
@@ -358,6 +366,16 @@ pub struct GroupSource<'p> {
     pub now: u64,
     /// The mode `access` found, and the view read with it in local mode.
     pub found: Option<(String, Mode, Option<View>)>,
+    pub seen: Seen,
+}
+
+/// What `access` read besides, for a caller that goes on with it.
+#[derive(Default)]
+pub struct Seen {
+    /// The owner's term, read before everything else.
+    pub term: Option<u64>,
+    /// In local mode, the directory the policy was built from.
+    pub directory: Option<GroupDirectory>,
 }
 
 impl GroupSource<'_> {
@@ -383,15 +401,26 @@ impl PolicySource for GroupSource<'_> {
         // One connection for the genesis and, in local mode, every read after
         // it: each asks the server again, and a failure fails the read.
         let mut client = super::connect(&self.profile.groups, handle).await?;
+        // What local mode reads next comes along.
+        client
+            .read_ahead(&[Ahead::Group, Ahead::Directory, Ahead::Roles])
+            .await;
         let status = client.genesis_status().await?;
+        self.seen = Seen {
+            term: status.as_ref().and_then(|s| s.owner_term),
+            directory: None,
+        };
         let found = mode(
             status.as_ref().map(|s| &s.record),
             status
                 .as_ref()
                 .is_some_and(|s| !super::authority::owner_verified(s)),
             group,
-        )?;
-        match found {
+        );
+        if found != Ok(Mode::Local) {
+            client.skip_ahead().await?;
+        }
+        match found? {
             Mode::Keeper => {
                 drop(client);
                 let a = self.native().access(handle).await?;
@@ -410,12 +439,15 @@ impl PolicySource for GroupSource<'_> {
                     .collect();
                 if !mine.is_empty() {
                     let read = super::personal_io::OwnerRead::prepare(self.profile, handle)?;
-                    r.sealed = read.sealed(&mut client, handle, &mine).await?;
+                    r.sealed = read
+                        .sealed(&mut client, handle, &r.directory, &mine)
+                        .await?;
                 }
                 drop(client);
                 let a = local_access(&r, handle, &device)?;
                 let v = local_view(&r, handle)?;
                 self.found = Some((handle.to_owned(), Mode::Local, Some(v)));
+                self.seen.directory = Some(r.directory);
                 Ok(a)
             }
         }

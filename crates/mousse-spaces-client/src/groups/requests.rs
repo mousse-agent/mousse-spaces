@@ -1395,6 +1395,7 @@ async fn live_state(
         profile,
         now,
         found: None,
+        seen: Default::default(),
     };
     let a = source.access(group).await?;
     let v = source.view(group).await?;

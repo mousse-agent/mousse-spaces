@@ -264,7 +264,7 @@ fn next_proof(handle: &str) {
 }
 
 /// A refusal remembered since the last watch event.
-fn refused(handle: &str) -> bool {
+pub(super) fn refused(handle: &str) -> bool {
     AVAILABILITY.lock().is_ok_and(|map| {
         map.get(handle)
             .is_some_and(|a| a.refused_at == Some(a.generation))
@@ -321,6 +321,8 @@ async fn prove(client: &mut Session<'_>, handle: &str, d: &GroupDirectory) -> bo
 pub(super) async fn features(
     client: &mut Session<'_>,
     handle: &str,
+    d: Option<&GroupDirectory>,
+    genesis: Option<&spaces_client::GenesisStatus>,
 ) -> Result<(&'static [&'static str], Option<bool>)> {
     match client.private_offer() {
         None => return Ok((&[], None)),
@@ -333,16 +335,15 @@ pub(super) async fn features(
         }
         Some(true) => {}
     }
-    let Ok(d) = client.group_directory().await else {
+    let Some(d) = d else {
         return Ok((&[], None));
     };
-    let unchanged = owner_unchanged(client, &d).await;
-    if !unchanged {
+    if !same_owner(genesis, d) {
         // Fenced: the authority goes (watches told), and private is off.
         let _ = offered(handle, true, false);
         return Ok((&[], Some(false)));
     }
-    if !prove(client, handle, &d).await {
+    if !prove(client, handle, d).await {
         return Ok((&[], None));
     }
     Ok(proven_offer(handle))
@@ -364,12 +365,18 @@ fn proven_offer(handle: &str) -> (&'static [&'static str], Option<bool>) {
 /// verified genesis, or one whose status cannot be read, counts as changed:
 /// fail closed.
 pub(super) async fn owner_unchanged(client: &mut Session<'_>, d: &GroupDirectory) -> bool {
-    match client.genesis_status().await {
-        Ok(Some(s)) => {
-            if !super::authority::original_term(&s) {
+    let genesis = client.genesis_status().await;
+    same_owner(genesis.ok().flatten().as_ref(), d)
+}
+
+/// [`owner_unchanged`] by a genesis status that was read already.
+fn same_owner(genesis: Option<&spaces_client::GenesisStatus>, d: &GroupDirectory) -> bool {
+    match genesis {
+        Some(s) => {
+            if !super::authority::original_term(s) {
                 // A verified change, and the directory's owner is the one
                 // the transfers reach.
-                super::authority::owner_verified(&s)
+                super::authority::owner_verified(s)
                     && (d.role == "owner") == (s.owner == Some(d.my_member_id))
             } else {
                 (d.role == "owner") == (d.my_member_id == s.record.owner_stay)

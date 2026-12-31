@@ -255,6 +255,10 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
         stream: Id,
         mut f: impl FnMut(u64, Vec<u8>) -> Result<()>,
     ) -> Result<Hash> {
+        if self.authors.is_none() {
+            let own = spaces_client::Ahead::OwnStream(self.place, stream);
+            self.client.read_ahead(&[own]).await;
+        }
         let authors = self.authors().await?;
         let mut pages = spaces_client::OwnerPages::new(self.group(), self.owner(), stream);
         loop {

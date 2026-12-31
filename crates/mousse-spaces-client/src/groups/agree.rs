@@ -355,6 +355,7 @@ impl Native<'_> {
                 profile: &mut *self.profile,
                 now,
                 found: None,
+                seen: Default::default(),
             };
             super::policy::state(&mut source, group).await?
         };
