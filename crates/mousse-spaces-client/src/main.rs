@@ -641,8 +641,9 @@ struct Later {
     waited: u32,
     answered: Instant,
 }
-/// Longer than an app needs between two requests of the same screen.
-const QUIET: Duration = Duration::from_millis(100);
+/// Longer than an app needs between two requests of the same screen: the
+/// desktop took 107 ms while it drew its first channel.
+const QUIET: Duration = Duration::from_millis(300);
 const TURNS: u32 = 16;
 
 impl Default for Later {

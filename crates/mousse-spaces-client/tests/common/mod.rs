@@ -404,7 +404,7 @@ impl Relay {
     pub async fn quiet(&self) {
         let mut answers = usize::MAX;
         while std::mem::replace(&mut answers, self.answers()) != answers {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         }
     }
 
