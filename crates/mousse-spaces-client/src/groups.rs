@@ -434,27 +434,20 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
     // Discovered-only hosted Spaces come after every enrolled Group, on the
     // last page. Enrolled pages must point onward while any remain.
     let discovered = hosted::discovered_entries(profile)?;
-    // The Groups this session may see: hosted ones only from version 2.
-    let shown: Vec<usize> = (0..profile.groups.len())
-        .filter(|&i| profile.hosted_visible || profile.groups[i].hosted().is_none())
-        .collect();
     let at = match req.cursor {
         None => {
             profile.silent.clear();
             0
         }
         Some(cursor) => {
-            let last = shown
-                .iter()
-                .position(|&i| profile.groups[i].handle == cursor);
+            let last = profile.groups.iter().position(|g| g.handle == cursor);
             last.ok_or(INVALID)? + 1
         }
     };
-    let Some(&index) = shown.get(at) else {
+    let Some(entry) = profile.groups.get(at) else {
         // Read-only discovered-only hosted rows, listed without logging in or generating keys.
         return Ok(json!({ "groups": discovered }));
     };
-    let entry = &profile.groups[index];
     let address = match &entry.home {
         Home::Plus(hosted) => hosted.address(),
         Home::Private(server) => Some(server.address.clone()),
@@ -503,7 +496,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         }
     };
     let mut result = json!({"groups":Vec::from_iter(group)});
-    if at + 1 < shown.len() || !discovered.is_empty() {
+    if at + 1 < profile.groups.len() || !discovered.is_empty() {
         result["next"] = json!(entry.handle);
     }
     if reached {
@@ -571,9 +564,6 @@ async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
 /// the listed handle in `groupId` becomes the binding's. Nothing is enrolled
 /// here, and any other handle is left as it is. `None` when nothing changes.
 fn bind_named(profile: &Profile, input: &str) -> Option<String> {
-    if !profile.hosted_visible {
-        return None;
-    }
     let mut value = serde_json::from_str::<Value>(input).ok()?;
     let handle = value.get("groupId")?.as_str()?;
     let bound = bound_handle(profile, handle);
@@ -602,31 +592,6 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
     // candidate. Bot setup needs a private server.
     if profile.servers.is_empty() && matches!(op, Operation::BotsPrepare | Operation::BotsApprove) {
         return Err(Failure("unsupported"));
-    }
-    if !profile.hosted_visible {
-        // A version 1 session cannot satisfy passes: hosted Groups do not
-        // exist for it, under any operation.
-        if matches!(
-            op,
-            Operation::Create
-                | Operation::CreateStatus
-                | Operation::PassSupply
-                | Operation::IssuersSet
-        ) {
-            return Err(Failure("unsupported"));
-        }
-        let named = serde_json::from_str::<Value>(input)
-            .ok()
-            .and_then(|v| v.get("groupId").and_then(Value::as_str).map(str::to_owned));
-        if let Some(handle) = named {
-            if profile
-                .groups
-                .iter()
-                .any(|g| g.handle == handle && g.hosted().is_some())
-            {
-                return Err(DENIED);
-            }
-        }
     }
     let bound = bind_named(profile, input);
     let input = bound.as_deref().unwrap_or(input);
@@ -733,7 +698,6 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         }
         Operation::OwnerCurrent | Operation::OwnerVerified => {
             let handle = owner_ops::policy_group(input)?;
-            owner_ops::reachable(profile, &handle)?;
             // Refused by the node moments ago: closed, and no pass asked for.
             if owner_ops::refused_now(profile, &handle) {
                 return Err(crate::Failure("cannot_check"));
@@ -1261,9 +1225,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     let last_revision = req.revision.as_deref().map(counter).transpose()?;
     // Watching opens the Group: a discovered one is enrolled, as by
     // `groups.open`, once the request is known to be well formed.
-    if profile.hosted_visible {
-        req.group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
-    }
+    req.group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
     let hosted_renewal = {
         let entry = profile
             .groups

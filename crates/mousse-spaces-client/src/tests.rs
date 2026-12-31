@@ -62,28 +62,17 @@ fn envelopes_and_handshake_are_closed_objects() {
         assert!(object::<Request<'_>>(raw).is_err());
     }
     assert!(hello("[1]").is_err());
-    assert!(hello(r#"{"version":1,"version":1}"#).is_err());
-    assert!(hello(r#"{"version":1,"extra":0}"#).is_err());
+    assert!(hello(r#"{"version":2,"version":2}"#).is_err());
     assert!(hello(r#"{"version":2,"extra":0}"#).is_err());
     assert!(hello(r#"{"version":"1"}"#).is_err());
     assert!(hello("{}").is_err());
-    for version in [0, 3, 4, u32::MAX as u64] {
+    for version in [0, 1, 3, 4, u32::MAX as u64] {
         assert_eq!(
             hello(&json!({ "version": version }).to_string()),
             Err("unsupported")
         );
     }
-    // Version 1 keeps exactly its original five operations.
-    assert_eq!(
-        hello(r#"{"version":1}"#).unwrap().0,
-        json!({"version":1,"capabilities":[
-            "groups.list","groups.info","groups.channels.info","groups.open","groups.send"
-        ]})
-    );
-    assert_eq!(
-        hello(r#"{"version":2}"#).unwrap().0,
-        json!({"version":2,"capabilities":CAPABILITIES.as_slice()})
-    );
+    assert_eq!(hello(r#"{"version":2}"#), Ok(vec![]));
 }
 
 #[tokio::test(flavor = "current_thread")]

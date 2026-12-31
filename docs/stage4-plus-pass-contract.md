@@ -6,9 +6,8 @@ Plus-hosted Groups. Self-hosted Groups never raise `pass.needed`.
 
 ## `pass.needed`
 
-An event, sent only to a version 2 parent. It comes before the reply that
-raised it, and before the reply to `groups.watch` when the approval scan on
-that watch raised it. That reply is `pass_required`, except for a watch reply
+An event. It comes before the reply that raised it, and before the reply to
+`groups.watch` when the approval scan on that watch raised it. That reply is `pass_required`, except for a watch reply
 or a scan the runner started itself. Answer every `pass.needed` in the batch
 with `groups.pass.supply`, then retry the call once. Each event carries no
 private key or pass.

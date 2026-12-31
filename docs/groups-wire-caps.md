@@ -682,11 +682,11 @@ values. So the gate is per owner, in the owner stream, ahead of the server-store
   stream `devices.abilities`, sealed like every owner entry. `seal` must be the key that signed the entry's
   key record, so no device speaks for another. `abilities` is sorted, known names only:
   `approvals-uncapped` (approval cards) and `bot-text-uncapped` (personal bot name, about and skills).
-- **Who announces.** The desktop declares the abilities in `hello` (`abilities`, version 2) once its readers
+- **Who announces.** The desktop declares the abilities in `hello` (`abilities`) once its readers
   take larger values; the helper announces the known ones and names them in its reply. A desktop that
   declares nothing writes nothing. A device writes on a Group's first verified watch in each process, and
   only when its latest record says something else or was sealed to other devices than the ones enrolled now.
-- **Host API.** A stdio host declares with `groups.abilities {"abilities":[...]}` (version 2), which returns
+- **Host API.** A stdio host declares with `groups.abilities {"abilities":[...]}`, which returns
   `{"abilities":[...]}`, the known names it took. `hello`'s `abilities` field does the same and keeps working. Older
   clients refuse unknown fields, so a host sends a plain `hello` first and uses the op only when `groups.abilities`
   is in the reply's capabilities. `groups.uncapped` there means the watch's `uncapped` opt-in is understood. A library

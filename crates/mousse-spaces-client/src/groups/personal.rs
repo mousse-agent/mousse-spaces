@@ -1,5 +1,5 @@
 //! D7: native admission of an owner's personal bot. PENDING architecture
-//! review; draft, desktop protocol version 2 and self-hosted Groups only.
+//! review; draft, desktop and self-hosted Groups only.
 //!
 //! The desktop (`src/mms/groups/runtime/nativePersonal.ts`) calls:
 //! - `groups.personal.list {groupId}` → the signed roster the owner reviews

@@ -151,7 +151,7 @@ pub enum Operation {
     ApprovalsRevise,
     #[serde(rename = "groups.approvals.end")]
     ApprovalsEnd,
-    /// Desktop only (version 2): the bot's draft for a card, asked with
+    /// Desktop only: the bot's draft for a card, asked with
     /// `groups.approvals.draft.needed`.
     #[serde(rename = "groups.approvals.draft.context")]
     ApprovalsDraftContext,
@@ -159,7 +159,7 @@ pub enum Operation {
     ApprovalsDraftSupply,
     #[serde(rename = "groups.approvals.draft.fail")]
     ApprovalsDraftFail,
-    /// Desktop only (version 2): the trusted runtime's request source.
+    /// Desktop only: the trusted runtime's request source.
     #[serde(rename = "groups.owner.requests")]
     OwnerRequests,
     #[serde(rename = "groups.owner.commit")]
@@ -190,13 +190,13 @@ pub enum Operation {
     OwnerToolsObserve,
     #[serde(rename = "groups.owner.session")]
     OwnerSession,
-    /// Desktop only (version 2): who may read a bot's receipts.
+    /// Desktop only: who may read a bot's receipts.
     #[serde(rename = "groups.owner.access")]
     OwnerAccess,
-    /// Desktop only (version 2): the trusted runtime records one receipt.
+    /// Desktop only: the trusted runtime records one receipt.
     #[serde(rename = "groups.owner.receipt")]
     OwnerReceipt,
-    /// PENDING review (D7). Desktop only (version 2), self-hosted Groups.
+    /// PENDING review (D7). Desktop only, self-hosted Groups.
     #[serde(rename = "groups.personal.list")]
     PersonalList,
     #[serde(rename = "groups.personal.add")]
@@ -358,15 +358,6 @@ pub enum Operation {
     HostedClear,
 }
 
-/// The operations a version 1 `hello` advertises. Never extend this list.
-pub const CAPABILITIES_V1: [&str; 5] = [
-    "groups.list",
-    "groups.info",
-    "groups.channels.info",
-    "groups.open",
-    "groups.send",
-];
-
 /// Operations that go through one of the profile's private servers. A profile
 /// with only hosted Groups does not advertise them.
 pub const PRIVATE_ONLY: [&str; 8] = [
@@ -382,7 +373,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
     "groups.owner.receipt",
 ];
 
-/// Every operation, advertised by a version 2 `hello`.
+/// Every operation, advertised by `hello`.
 pub const CAPABILITIES: [&str; 133] = [
     "groups.list",
     "groups.info",
@@ -558,8 +549,8 @@ impl Profile {
     /// Announce again every draft job still waiting for this owner's desktop
     /// (`groups.approvals.draft.needed`, with [`Profile::take_events`]), in
     /// each Group this session reaches. The desktop runner calls it after
-    /// the first version 2 hello, so a restart needs no watch. Bounded: a
-    /// Group not read in time is announced by its next watch or list.
+    /// the hello, so a restart needs no watch. Bounded: a Group not read in
+    /// time is announced by its next watch or list.
     pub async fn announce_drafts(&mut self) {
         let handles: Vec<String> = self.groups.iter().map(|g| g.handle.clone()).collect();
         let all = async {
@@ -617,7 +608,7 @@ impl Profile {
 
 /// Whether a `groups.rights.read` input asks for the runner's view of a
 /// personal bot's sealed record (`includeRunner`), whatever its value: the
-/// desktop's alone, refused to version 1 sessions and the phone.
+/// desktop's alone, refused to the phone.
 pub fn runner_asked(input: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(input)
         .ok()

@@ -1,5 +1,5 @@
 //! The owner's verified policy view (permissions plan §5, §8). Draft, not
-//! activated: desktop only (a version 2 `hello`), never hosted
+//! activated: desktop only, never hosted
 //! `plus_request`, never the phone's `PERMISSION_METHODS`.
 //!
 //! `groups.owner.current {groupId}` answers desktop

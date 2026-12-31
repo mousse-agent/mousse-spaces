@@ -641,10 +641,6 @@ pub(super) fn discovered_handle(profile_id: Id, space: Id) -> String {
 /// paged `POST /v1/spaces/list`. Never logs in and never generates a device key.
 /// Prunes absent discovered-only rows only when `complete` is true.
 pub(super) fn sync(profile: &mut Profile, input: &str) -> Result<Value> {
-    // Check if the node can still be contacted? No — sync is purely local.
-    if !profile.hosted_visible {
-        return Err(Failure("unsupported"));
-    }
     let req: SyncRequest = object(input)?;
     let now = spaces_client::now()? as i64;
     let mut active_ids = std::collections::HashSet::new();
@@ -758,9 +754,6 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
 /// enrolled (including rows whose keystore alias failed to open). Never
 /// triggers login or key generation.
 pub(super) fn discovered_entries(profile: &Profile) -> Result<Vec<Value>> {
-    if !profile.hosted_visible {
-        return Ok(Vec::new());
-    }
     let mut stmt = profile.db.prepare(
         "SELECT space,epoch,owned,name FROM discovered_hosted WHERE secret IS NULL ORDER BY space",
     )?;
@@ -817,9 +810,6 @@ fn discovered_json(
 /// The discovered entry of a hosted Space whose node refused this device,
 /// when Plus listed it for this person. Opening it tries again.
 pub(super) fn refused_entry(profile: &Profile, space: Id) -> Result<Option<Value>> {
-    if !profile.hosted_visible {
-        return Ok(None);
-    }
     let row: Option<(i64, bool, Option<String>)> = profile
         .db
         .query_row(

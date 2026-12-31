@@ -16,7 +16,7 @@ pub(super) enum Action {
 }
 
 pub(super) fn available(profile: &Profile) -> Result<()> {
-    if !profile.hosted_visible || !profile.has_plus_issuers() {
+    if !profile.has_plus_issuers() {
         return Err(Failure("unsupported"));
     }
     Ok(())
