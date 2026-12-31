@@ -425,6 +425,11 @@ impl BotSession<'_> {
                 let (allowed, ask) = match origin {
                     None => (crate::rights::may_ask(db, bot, member)?, None),
                     Some((root, caller)) => {
+                        // Nor one the caller's limit excludes now, as after
+                        // its owner narrowed it since the row was written.
+                        if !crate::bot_limits::allows(db, caller, bot)? {
+                            continue;
+                        }
                         // A root no longer served is never delivered.
                         let Some((asker, root, root_meta)) = live_root(db, root, channel, floor)?
                         else {
@@ -720,11 +725,12 @@ pub(crate) fn record(
 
 /// Record a bot's reply `message` naming `targets` (from its annotation or
 /// its mentions extension) as invocations under `root`: each bot at most
-/// once per root, never a bot the root itself named (in either record), and
-/// never the replying bot `caller`. A skipped one stays in the signed record.
+/// once per root, never a bot the root itself named (in either record),
+/// never the replying bot `caller`, and never a bot outside `caller`'s limit
+/// ([`crate::bot_limits`]). A skipped one stays in the signed record.
 fn invoke(db: &Connection, message: Id, targets: &[Id], caller: Id, root: Id) -> Result<()> {
     for target in targets {
-        if *target == caller || invoked(db, root, *target)? {
+        if !starts(db, root, caller, *target)? {
             continue;
         }
         asks_table(db)?;
@@ -759,14 +765,14 @@ pub(crate) fn check_row<'a>(
     targets: impl IntoIterator<Item = &'a Id>,
     bytes: usize,
 ) -> Result<()> {
-    let mut starts = false;
+    let mut any = false;
     for target in targets {
-        if *target != caller && !invoked(db, root, *target)? {
-            starts = true;
+        if starts(db, root, caller, *target)? {
+            any = true;
             break;
         }
     }
-    if !starts {
+    if !any {
         return Ok(());
     }
     let root_bytes: i64 = db.query_row(
@@ -824,6 +830,15 @@ pub(crate) fn asks_table(db: &Connection) -> Result<()> {
          END;",
     )?;
     Ok(())
+}
+
+/// Whether a reply by `caller` under `root` starts `target` ([`invoke`]):
+/// not the caller itself, not already invoked under `root`, and allowed by
+/// the caller's limit.
+fn starts(db: &Connection, root: Id, caller: Id, target: Id) -> Result<bool> {
+    Ok(target != caller
+        && !invoked(db, root, target)?
+        && crate::bot_limits::allows(db, caller, target)?)
 }
 
 /// Whether `bot` was already invoked under `root`: named by the root itself

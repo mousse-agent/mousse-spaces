@@ -527,7 +527,8 @@ fn check_personal(
 /// A mention in another bot's reply descends from a person's message, its
 /// root, still served in `channel`. Then both the root's author and the
 /// calling bot's owner (the mention's member) must be allowed, both must
-/// read `channel`, and the calling bot must still be active in it. A
+/// read `channel`, the calling bot must still be active in it, and its
+/// limit ([`crate::bot_limits`]) must still list this bot. A
 /// personal bot's authorization names the root's author as its asker.
 ///
 /// Returns the root the reply's own mentions invoke under.
@@ -569,7 +570,11 @@ pub(crate) fn check_reply(
             let Some((asker, ..)) = crate::bots::live_root(db, root, channel, floor)? else {
                 return Err(Denied.into());
             };
-            if !chain_reads(db, channel, caller, asker, member)? {
+            // The caller's limit as it is now: one narrowed after the
+            // mention was written refuses an answer to it.
+            if !chain_reads(db, channel, caller, asker, member)?
+                || !crate::bot_limits::allows(db, caller, bot)?
+            {
                 return Err(Denied.into());
             }
             (root, vec![asker, member])
