@@ -1203,7 +1203,7 @@ impl Engine {
                 }
                 // Always: only a bot that opts in per request gets bots' mentions.
                 echoed.push(Text(wire::FEATURE_BOT_ASKS.into()));
-                // A bot's `send` may name the revision it commits at.
+                // A `send` may name the revision it commits at.
                 if self.guarded {
                     echoed.push(Text(wire::FEATURE_GUARDED_SEND.into()));
                 }
@@ -1973,61 +1973,29 @@ impl Engine {
                         pack(result)
                     }
                     "send" => {
-                        let (signed, meta, extension, files, body) =
+                        let (signed, meta, extension, files, body, expected) =
                             crate::bot::send_body(&r.body, features.unbounded, features.parts)?;
+                        // Only a connection that negotiated files sends them.
                         if files.is_some() && !features.files {
                             return Err(spaces_store::Error::Request.into());
                         }
-                        let ack = match (files, body) {
-                            (files, Some((record, upload))) => {
-                                if files
-                                    .as_ref()
-                                    .is_some_and(|(r, _)| r.len() > wire::files::RECORD)
-                                {
-                                    return Err(spaces_store::Error::from(
-                                        spaces_core::Error::Limit,
-                                    )
-                                    .into());
-                                }
-                                session.send_body(
-                                    &signed,
-                                    meta.as_deref(),
-                                    extension.as_deref(),
-                                    files.as_ref().map(|(r, u)| (r.as_slice(), u.as_slice())),
-                                    &record,
-                                    upload,
-                                    now,
-                                )?
-                            }
-                            (files, None) => match files {
-                                None => session.send_extended(
-                                    &signed,
-                                    meta.as_deref(),
-                                    extension.as_deref(),
-                                    now,
-                                )?,
-                                // Only a connection that negotiated files sends them.
-                                Some(_) if !features.files => {
-                                    return Err(spaces_store::Error::Request.into())
-                                }
-                                // The format bound, and the only `limit` for files.
-                                Some((record, _)) if record.len() > wire::files::RECORD => {
-                                    return Err(spaces_store::Error::from(
-                                        spaces_core::Error::Limit,
-                                    )
-                                    .into())
-                                }
-
-                                Some((record, uploads)) => session.send_files_with(
-                                    &signed,
-                                    meta.as_deref(),
-                                    extension.as_deref(),
-                                    &record,
-                                    &uploads,
-                                    now,
-                                )?,
-                            },
-                        };
+                        // The format bound, and the only `limit` for files.
+                        if files
+                            .as_ref()
+                            .is_some_and(|(r, _)| r.len() > wire::files::RECORD)
+                        {
+                            let limit = spaces_core::Error::Limit;
+                            return Err(spaces_store::Error::from(limit).into());
+                        }
+                        let ack = session.send_guarded(
+                            &signed,
+                            meta.as_deref(),
+                            extension.as_deref(),
+                            files.as_ref().map(|(r, u)| (r.as_slice(), u.as_slice())),
+                            body.as_ref().map(|(record, upload)| (record.as_slice(), *upload)),
+                            expected,
+                            now,
+                        )?;
                         pack(vec![
                             (1, bytes(&ack.id)),
                             (2, Uint(ack.seq)),

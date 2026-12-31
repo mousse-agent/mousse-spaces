@@ -256,6 +256,16 @@ fn extension(f: &mut Fields, unbounded: bool) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// `send` field 8 (`guarded-send-v1`): the Group revision the message may
+/// commit at only.
+fn expected(f: &mut Fields) -> Result<Option<u64>> {
+    match f.optional(8) {
+        None => Ok(None),
+        Some(Uint(n)) if n <= wire::MAX => Ok(Some(n)),
+        Some(_) => Err(wire::Invalid.into()),
+    }
+}
+
 fn bot_send_body(body: &[u8], unbounded: bool) -> Result<BotSend> {
     let mut f = Fields::decode(body)?;
     let signed = f.bytes(1)?;
@@ -276,11 +286,7 @@ fn bot_send_body(body: &[u8], unbounded: bool) -> Result<BotSend> {
         Some(_) => return Err(wire::Invalid.into()),
     };
     let extension = extension(&mut f, unbounded)?;
-    let expected = match f.optional(8) {
-        None => None,
-        Some(Uint(n)) if n <= wire::MAX => Some(n),
-        Some(_) => return Err(wire::Invalid.into()),
-    };
+    let expected = expected(&mut f)?;
     f.finish()?;
     Ok((signed, meta, reply_to, authorization, extension, expected))
 }
@@ -290,12 +296,14 @@ fn bot_send_body(body: &[u8], unbounded: bool) -> Result<BotSend> {
 /// signed file record (field 3) with its upload IDs in record order (field
 /// 4). Fields 3 and 4 come together or not at all. With `parts-v1`, a long
 /// body's signed record (field 6) and its upload ID (field 7), together.
+/// With `guarded-send-v1`, field 8: the Group revision it commits at only.
 type PersonSend = (
     Vec<u8>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<(Vec<u8>, Vec<spaces_core::Id>)>,
     Option<(Vec<u8>, spaces_core::Id)>,
+    Option<u64>,
 );
 
 pub(crate) fn send_body(body: &[u8], unbounded: bool, parts: bool) -> Result<PersonSend> {
@@ -330,8 +338,9 @@ pub(crate) fn send_body(body: &[u8], unbounded: bool, parts: bool) -> Result<Per
         }
         _ => return Err(wire::Invalid.into()),
     };
+    let expected = expected(&mut f)?;
     f.finish()?;
-    Ok((signed, meta, extension, files, long))
+    Ok((signed, meta, extension, files, long, expected))
 }
 
 /// The longest prefix of a page's rows whose signed bytes fit one reply
