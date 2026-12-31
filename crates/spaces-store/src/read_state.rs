@@ -1,36 +1,11 @@
-//! Member-scoped synced read positions. Created lazily so existing Groups
-//! need no migration, exempt from `read_only` / `max_bytes`, and clamped to
-//! `retention::head` so purged tail messages behave cleanly.
+//! Member-scoped synced read positions, exempt from `read_only` / `max_bytes`,
+//! and clamped to `retention::head` so purged tail messages behave cleanly.
 use crate::{retention, Connection, Id, Principal, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use spaces_core::Error::Denied;
 
-fn has_table(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='member_reads')",
-        [],
-        |r| r.get(0),
-    )?)
-}
-
-fn ensure_table(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS member_reads (
-            member_id BLOB NOT NULL REFERENCES members(id),
-            channel_id BLOB NOT NULL REFERENCES channels(id),
-            seq INTEGER NOT NULL CHECK(seq >= 0),
-            PRIMARY KEY(member_id, channel_id)
-        ) STRICT;",
-    )?;
-    Ok(())
-}
-
 /// Read the member's highest recorded read sequence for `channel`, if any.
-/// Never creates the table on read.
 pub(crate) fn read_seq(db: &Connection, member_id: Id, channel: Id) -> Result<Option<u64>> {
-    if !has_table(db)? {
-        return Ok(None);
-    }
     let val: Option<i64> = db
         .query_row(
             "SELECT seq FROM member_reads WHERE member_id=? AND channel_id=?",
@@ -43,9 +18,6 @@ pub(crate) fn read_seq(db: &Connection, member_id: Id, channel: Id) -> Result<Op
 
 /// Remove synced read positions for one departed member, or all members on delete.
 pub(crate) fn clear(db: &Connection, member_id: Option<Id>) -> Result<()> {
-    if !has_table(db)? {
-        return Ok(());
-    }
     match member_id {
         Some(id) => {
             db.execute("DELETE FROM member_reads WHERE member_id=?", [id])?;
@@ -67,7 +39,6 @@ impl Session<'_> {
                 return Err(Denied.into());
             };
             actor.channel(db, channel)?;
-            ensure_table(db)?;
             let head =
                 u64::try_from(retention::head(db, channel)?).map_err(|_| crate::Error::Invalid)?;
             let clamped = seq.min(head);

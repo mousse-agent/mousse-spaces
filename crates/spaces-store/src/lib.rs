@@ -24,8 +24,12 @@ pub use private::{
     Authority, EpochKey, PrivateEntry, PrivateKey, PrivateMark, PrivateOpen, PrivatePlace,
     PrivateRow, Refused, Replier, SealDevice,
 };
+mod current;
+pub use current::{Answer, Content, Current, Listing, Place, Replies, Stated};
 mod departure;
 pub use departure::Departed;
+mod changes;
+pub use changes::{NewWords, Outcome};
 mod channel_prefs;
 mod clock;
 mod exchange;
@@ -36,7 +40,7 @@ mod limits;
 mod managed;
 mod message_body;
 mod message_files;
-pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
+pub use exchange::{Ack, Entry, Extra, Lookup, Page, RemoteSession};
 pub use genesis::{Authority as GroupAuthority, StoredGenesis, Transfer as OwnerTransfer};
 pub use limits::{GroupLimits, GroupUsage};
 pub use managed::{
@@ -44,7 +48,7 @@ pub use managed::{
     Settlement, StageReceipt, StageRequest,
 };
 pub use message_body::BodyBytes;
-pub use message_files::{files_floor_available, FileBytes, Upload, UPLOAD_TTL};
+pub use message_files::{FileBytes, Upload, UPLOAD_TTL};
 pub use visibility::Changes as VisibilityChanges;
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
@@ -69,8 +73,8 @@ mod prune_tests;
 #[cfg(test)]
 mod side_by_side;
 mod unread;
+mod upgrade;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
-mod usage;
 mod version;
 mod view;
 mod visibility;
@@ -321,7 +325,8 @@ fn seed(
 fn install_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
     tx.execute_batch(include_str!("permissions.sql"))?;
-    exchange::ensure_retirement(tx)
+    exchange::ensure_retirement(tx)?;
+    upgrade::install(tx)
 }
 
 impl Service {
@@ -353,9 +358,9 @@ impl Service {
         if !self.ready(group)? {
             return Err(Denied.into());
         }
-        let db = files::database(&self.spaces, group, false, |_| Ok(()))?;
+        let mut db = files::database(&self.spaces, group, false, |_| Ok(()))?;
         files::enable_wal(&db)?;
-        usage::audit(&db)?;
+        upgrade::run(&mut db)?;
         Ok(db)
     }
 

@@ -4,6 +4,8 @@ pub mod answer;
 pub mod approvals;
 pub mod body;
 pub mod bot_keys;
+pub mod change;
+pub mod context;
 pub mod directory;
 pub mod files;
 pub mod genesis;

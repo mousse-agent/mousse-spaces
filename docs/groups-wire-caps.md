@@ -433,9 +433,9 @@ Server (`mousse-spaces`, `spaces-store`):
       deletes the annotation (`forget_message_meta` trigger, `spaces-store/src/bots.rs:463-466`). So an exact
       retry *without* an annotation matches, and a retry *with* one is `id_conflict` today, even when it is
       byte-identical to the original.
-    - **Decision: keep today's behaviour** (recommended, smallest; owner decision 10). W changes no legacy retry
-      rule. A client whose annotated draft gets `id_conflict` after retention reconciles from history as it does
-      today. Changing it would mean keeping annotations of purged messages, which retention exists to remove.
+    - **Changed since (format 5):** every message with an annotation has an identity now, written when an older
+      file is raised, so its exact retry is answered after retention too. Only what had expired by then keeps the
+      rule above.
   - A retry that **adds** an extension or body to a legacy record is `id_conflict`. Extended content can never be
     attached to a message that was first committed without it.
   - **Extended record**: matches only on the full identity, live or purged, including a bot's reply receipt.
@@ -587,11 +587,11 @@ and length at commit and when read. Kept as the design record.
   any other) takes the next value at ship time, in the order formats ship; no value is reserved ahead. Floors are
   ordinal: a build that understands floor N understands every format at or below N. It is stored as
   `user_version = base + 16 × floor`; `base` is today's value, keeping the rights mark.
-- It is raised in the same transaction as the first write that an older build would read differently, and never
-  lowered. For W that is the first extended message or over-cap item, not the first W write (section 5, Stage W).
-  Legacy columns are never repurposed, so ordinary writes below the floor stay readable by older builds.
+- Up to floor 4 it was raised with the first write that an older build would read differently. **From floor 5
+  (replies and changes) the first open by a newer build raises the file**, in one transaction with the tables of
+  that format (`spaces-store/src/upgrade.rs`). So a build finds one format in every file it has open.
 - Every code path that writes `user_version` (file creation, `rights::ensure`, limits initialisation, admission
-  setup) goes through one helper that keeps `max(floor)` and the rights mark.
+  setup) goes through one helper that keeps the floor and the rights mark.
 - A build refuses a file whose floor is above what it reads. Builds from before this plan refuse any value with a
   floor, because `files.rs` already refuses unknown versions.
 
@@ -1062,19 +1062,14 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
   while live, returns its original receipt; the same for a bot's reply receipt, live and purged. A retry that adds
   an extension to such a message is `id_conflict`. A W extended message purged and then retried exactly returns
   its receipt, and with a changed extension it is `id_conflict`.
-- **Purged annotated person messages (today's behaviour, kept)**, as a separate test: after retention purges an
-  annotated message, an exact retry without the annotation returns the original receipt; a byte-identical retry
-  with the annotation is `id_conflict`, on both the pre-W and the W build.
+- **Purged annotated person messages**: after retention purges an annotated message, its exact retry returns the
+  original receipt and one without the annotation is `id_conflict`.
 - **Publication receipts**: a 4,097- and a 40,960-reader publication. `approval.publish` and `approval.lookup`
   both return a reference that reads back in parts to a receipt verifying against the keeper's key. A
   non-owner's read of the reference is refused. An undeclared connection gets the inline form or
   `update_required`.
 - **Send after rekey**: a reader is added (epoch moves), a new record is stored, and the next send passes
   `private_check_sealed` through `private.keys` and commits. The same happens with 1,000 earlier epochs.
-- **Rollback after ordinary W writes**: a file with only ordinary W messages (no extended ones) has no raised floor.
-  It opens on the pre-W build, which serves those messages and resolves their exact retries; its retention still
-  runs (positional copy into `purged_messages`). After the first extended message the floor is W and the pre-W
-  build refuses the file.
 - **Publications**: 4,097 and 40,960 readers go up by parts and decode from the upload.
 - **Retry identity (from W)**: a resend after reconnect with the same records commits once. A resend that adds,
   drops or changes the extension (or, in L, the body) is `id_conflict`, including after retention purged the

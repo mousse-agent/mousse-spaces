@@ -101,7 +101,8 @@ fn extra_device_is_metadata_and_a_missing_policy_is_reported() {
     let db = offline(root.path(), g.group);
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
+            .unwrap()
+            % 16,
         3
     );
     db.execute(

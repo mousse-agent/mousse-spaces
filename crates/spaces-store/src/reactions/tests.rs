@@ -119,7 +119,6 @@ fn a_write_sets_the_state_and_only_a_change_raises_the_version() {
     );
     // Removing a reaction that is not there changes nothing either.
     assert_eq!(one(jo.react(a.general, m, None, t).unwrap()).version, 0);
-    assert!(!crate::bots::has_table(&a.store.database(a.group).unwrap(), "reactions").unwrap());
 
     let r = one(jo.react(a.general, m, Some("👍"), t).unwrap());
     assert_eq!(

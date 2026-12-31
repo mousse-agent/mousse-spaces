@@ -45,7 +45,7 @@ fn text(n: usize, seed: char) -> String {
 }
 
 struct Group {
-    root: tempfile::TempDir,
+    _root: tempfile::TempDir,
     store: Service,
     group: Id,
     general: Id,
@@ -71,7 +71,7 @@ fn setup() -> Group {
         .unwrap()
         .id;
     Group {
-        root,
+        _root: root,
         store,
         group: g.group,
         general: g.general,
@@ -142,18 +142,6 @@ impl Group {
             }
         }
     }
-    fn version(&self) -> i64 {
-        let path = self
-            .root
-            .path()
-            .join("spaces")
-            .join(hex::encode(self.group))
-            .join("space.sqlite");
-        rusqlite::Connection::open(path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap()
-    }
 }
 
 fn request<T: std::fmt::Debug>(r: spaces_store::Result<T>) -> bool {
@@ -162,18 +150,15 @@ fn request<T: std::fmt::Debug>(r: spaces_store::Result<T>) -> bool {
 
 /// A 300 KB body round-trips: history holds the lead-in and the record, and
 /// the body reads back whole, in pages, matching the record. Anyone in the
-/// channel may read it; the floor rises to Stage L's with the first body.
+/// channel may read it.
 #[test]
 fn a_long_body_round_trips_through_the_store() {
     let g = setup();
     let t = now();
-    let before = g.version();
     let body = text(300_000, 'a');
     let d = g.draft(1, &body, t);
     let up = g.upload(body.as_bytes(), t);
     let ack = g.send(&d, up, t).unwrap();
-    assert_eq!(g.version() / 16, 3, "the floor rises to L");
-    assert_eq!(before / 16, 0);
 
     let owner = g.store.session(g.group, &key(1)).unwrap();
     let row = owner.history(g.general, None, 12).unwrap().rows.remove(0);
@@ -304,7 +289,6 @@ fn a_body_that_does_not_match_commits_nothing() {
         g.jo().send_body(&lead, None, None, None, &forged, up, t)
     ));
     assert!(g.jo().history(g.general, None, 12).unwrap().rows.is_empty());
-    assert_eq!(g.version() / 16, 0, "nothing raised the floor");
     // The right upload still works afterwards.
     g.send(&d, up, t).unwrap();
 }

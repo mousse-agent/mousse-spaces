@@ -1,0 +1,134 @@
+//! One format for every Group file. A new file gets it when it is created, an
+//! older one when this build first opens it, in one transaction: either all
+//! of it is there afterwards or the file is as it was. No older build opens
+//! the file again ([`crate::version`]).
+use crate::{
+    bots::{has_column, has_table},
+    version, Connection, Id, Result,
+};
+use rusqlite::{params, TransactionBehavior::Immediate};
+use spaces_core::wire::{
+    identity::{identity, Records},
+    Hash,
+};
+
+/// What stands beside a message and goes with it, whether it expires or
+/// somebody removes it.
+const BESIDE: &str = "
+    DELETE FROM message_meta WHERE message=OLD.id;
+    DELETE FROM message_mentions WHERE message=OLD.id;
+    DELETE FROM message_contexts WHERE message=OLD.id;
+    DELETE FROM message_bodies WHERE message=OLD.id;
+    DELETE FROM message_files WHERE message=OLD.id;
+    DELETE FROM file_chunks WHERE upload IN (SELECT id FROM file_uploads WHERE message=OLD.id);
+    DELETE FROM file_uploads WHERE message=OLD.id;
+    DELETE FROM mentions WHERE message=OLD.id;
+    DELETE FROM reactions WHERE message_id=OLD.id;";
+
+/// Bring a Group file that was just opened to this build's format.
+pub(crate) fn run(db: &mut Connection) -> Result<()> {
+    if version::current(db)? {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(Immediate)?;
+    older(&tx)?;
+    install(&tx)?;
+    identities(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The message tables of a file that has none of the newer ones yet.
+pub(crate) fn install(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("messages.sql"))?;
+    // A bot that was already asked under a question is not asked again when
+    // the reply that asked it is removed, so `bot_asks` keeps its row.
+    db.execute_batch(&format!(
+        "CREATE TRIGGER forget_message AFTER DELETE ON messages BEGIN {BESIDE}
+            DELETE FROM bot_asks WHERE message=OLD.id;
+            DELETE FROM reaction_versions WHERE message_id=OLD.id;
+            DELETE FROM message_changes WHERE message=OLD.id;
+         END;
+         CREATE TRIGGER remove_message AFTER UPDATE OF removed ON messages WHEN NEW.removed
+         BEGIN {BESIDE} END;"
+    ))?;
+    version::raise(db)
+}
+
+/// What older builds added with first use, or kept for even older ones.
+fn older(db: &Connection) -> Result<()> {
+    for (table, column, kind) in [
+        (
+            "space",
+            "retention_days",
+            "INTEGER NOT NULL DEFAULT 0 CHECK(retention_days BETWEEN 0 AND 36500)",
+        ),
+        (
+            "file_uploads",
+            "device",
+            "BLOB CHECK(device IS NULL OR length(device)=16)",
+        ),
+        (
+            "messages",
+            "parent",
+            "BLOB CHECK(parent IS NULL OR length(parent)=16)",
+        ),
+        (
+            "messages",
+            "also",
+            "INTEGER NOT NULL DEFAULT 0 CHECK(also IN (0,1) AND (NOT also OR parent IS NOT NULL))",
+        ),
+        (
+            "messages",
+            "removed",
+            "INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1))",
+        ),
+        (
+            "messages",
+            "clock",
+            "INTEGER NOT NULL DEFAULT 0 CHECK(clock>=0)",
+        ),
+    ] {
+        if has_table(db, table)? && !has_column(db, table, column)? {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+        }
+    }
+    let triggers: Vec<String> = db
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type='trigger' AND (name GLOB 'usage_v1_*'
+             OR name IN ('forget_message_meta','forget_message_mentions','forget_message_files',
+                'forget_message_body','forget_reactions','forget_bot_asks'))",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for name in triggers {
+        db.execute_batch(&format!("DROP TRIGGER {name};"))?;
+    }
+    // A running total for servers that enforced a budget, and digests that
+    // `message_identity` holds too.
+    db.execute_batch(
+        "DROP TABLE IF EXISTS usage_total;
+         DROP TABLE IF EXISTS purged_file_records;",
+    )?;
+    Ok(())
+}
+
+/// Every message with an annotation has a stored identity from now on; older
+/// builds kept none for one that had nothing else.
+fn identities(db: &Connection) -> Result<()> {
+    let mut q = db.prepare(
+        "SELECT m.id,m.digest,a.signed FROM messages m JOIN message_meta a ON a.message=m.id
+         WHERE NOT EXISTS(SELECT 1 FROM message_identity i WHERE i.id=m.id)",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let (id, digest, meta): (Id, Hash, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let records =
+            Records::of(Some(&meta), None, None, None, None).map_err(|_| crate::Error::Invalid)?;
+        db.execute(
+            "INSERT INTO message_identity VALUES(?,?,1)",
+            params![id, identity(&digest, &records)],
+        )?;
+    }
+    Ok(())
+}

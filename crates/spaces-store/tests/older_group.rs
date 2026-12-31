@@ -1,0 +1,413 @@
+//! A Group from before replies and changes opens with everything it held.
+//! `fixtures/before_changes.sql` is such a file with one of everything,
+//! written by the build before them.
+use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
+use spaces_core::{
+    wire::{
+        body::{lead_in, Body},
+        files::{File, MessageFiles},
+        mentions::Mentions,
+        Challenge, Frame, Hash, Login, Message, Meta, Proof,
+    },
+    Error::Conflict,
+    Id,
+};
+use spaces_store::{
+    Ack, Authority, BotSession, Content, Error::Policy, Extra, Place, Refused, Service, Session,
+    SoftwareKey,
+};
+use std::path::PathBuf;
+
+const MINA: u8 = 1;
+const JO: u8 = 2;
+const BUILD: u8 = 10;
+const NOTES: u8 = 11;
+/// When the messages that didn't expire were written.
+const T: u64 = 1_798_600_000_000;
+
+fn key(n: u8) -> SoftwareKey {
+    SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+}
+fn sha(bytes: &[u8]) -> Hash {
+    Sha256::digest(bytes).into()
+}
+fn long() -> String {
+    "All of it. ".repeat(1600)
+}
+
+struct Cleared;
+impl Authority for Cleared {
+    fn reader(&mut self, _: Id) -> Result<(), Refused> {
+        Ok(())
+    }
+}
+
+struct Old {
+    root: tempfile::TempDir,
+    group: Id,
+}
+
+impl Old {
+    /// The file where a server keeps it, not opened yet.
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        drop(Service::open(root.path()).unwrap());
+        let file = root.path().join("space.sqlite");
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch(include_str!("fixtures/before_changes.sql"))
+            .unwrap();
+        let group = db
+            .query_row("SELECT id FROM space", [], |r| r.get(0))
+            .unwrap();
+        drop(db);
+        let old = Self { root, group };
+        std::fs::create_dir(old.file().parent().unwrap()).unwrap();
+        std::fs::rename(file, old.file()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |path: PathBuf, mode| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set(old.file(), 0o600);
+            set(old.file().parent().unwrap().into(), 0o700);
+        }
+        Connection::open(old.root.path().join("catalog.sqlite"))
+            .unwrap()
+            .execute(
+                "INSERT INTO groups VALUES(?,?,?,?,1)",
+                params![
+                    group,
+                    key(MINA).public_key().as_bytes().as_slice(),
+                    [1u8; 16],
+                    [0u8; 32]
+                ],
+            )
+            .unwrap();
+        old
+    }
+    fn file(&self) -> PathBuf {
+        self.root
+            .path()
+            .join("spaces")
+            .join(hex::encode(self.group))
+            .join("space.sqlite")
+    }
+    fn db(&self) -> Connection {
+        Connection::open(self.file()).unwrap()
+    }
+    /// The version, every table, and every row of it.
+    fn dump(&self) -> Vec<String> {
+        let db = self.db();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        let mut out = vec![version.to_string()];
+        let schema: Vec<(String, String, Option<String>)> = db
+            .prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (kind, name, sql) in schema {
+            out.push(format!("{kind} {name} {sql:?}"));
+            if kind == "table" {
+                let mut q = db.prepare(&format!("SELECT * FROM {name}")).unwrap();
+                let columns = q.column_count();
+                let mut rows = q.query([]).unwrap();
+                while let Some(r) = rows.next().unwrap() {
+                    out.push(format!(
+                        "{:?}",
+                        (0..columns).map(|i| r.get_ref(i)).collect::<Vec<_>>()
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The opened Group, with the names its fixture gave.
+struct Group {
+    store: Service,
+    group: Id,
+    general: Id,
+    design: Id,
+    mina: Id,
+    jo: Id,
+    build: Id,
+    notes: Id,
+}
+
+impl Group {
+    fn open(old: &Old) -> Self {
+        let db = old.db();
+        let id = |sql: &str| -> Id { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+        Self {
+            group: old.group,
+            general: id("SELECT id FROM channels WHERE is_general"),
+            design: id("SELECT id FROM channels WHERE NOT is_general"),
+            mina: id("SELECT id FROM members WHERE display='Mina'"),
+            jo: id("SELECT id FROM members WHERE display='Jo'"),
+            build: id("SELECT id FROM bots WHERE name='Build'"),
+            notes: id("SELECT id FROM bots WHERE name='Notes'"),
+            store: Service::open(old.root.path()).unwrap(),
+        }
+    }
+    fn person(&self, n: u8) -> Session<'_> {
+        self.store.session(self.group, &key(n)).unwrap()
+    }
+    fn bot(&self, n: u8) -> BotSession<'_> {
+        let challenge = Challenge {
+            client: [1; 32],
+            nonce: [2; 32],
+            expires: 60_000,
+        };
+        let device = key(n);
+        let frame = Frame {
+            kind: Login::Bot.request_kind().into(),
+            id: [3; 16],
+            group: Some(self.group),
+            body: Login::Bot.body(&challenge, Some(self.group), [3; 16], &device),
+        };
+        self.store
+            .bot(&Proof::verify(&frame, challenge, 1).unwrap())
+            .unwrap()
+    }
+    fn says(&self, n: u8, id: u8, created: u64, text: &str) -> Vec<u8> {
+        Message {
+            group: self.group,
+            channel: self.general,
+            id: [id; 16],
+            member: if matches!(n, JO | NOTES) {
+                self.jo
+            } else {
+                self.mina
+            },
+            author: key(n).public_key(),
+            created,
+            text: text.into(),
+        }
+        .signed(&key(n))
+        .unwrap()
+    }
+}
+
+fn meta(n: u8, raw: &[u8], mentions: Vec<Id>, bot: Option<Id>) -> Vec<u8> {
+    Meta::for_message(raw, mentions, bot)
+        .unwrap()
+        .signed_with(&key(n))
+        .unwrap()
+}
+fn conflict(r: spaces_store::Result<Ack>) -> bool {
+    matches!(r, Err(Policy(Conflict)))
+}
+
+#[test]
+fn a_group_from_before_the_update_opens_with_everything_in_it() {
+    let old = Old::new();
+    let g = Group::open(&old);
+    let jo = g.person(JO);
+
+    // Every message, with its number, its files and its reactions.
+    let page = jo.listing(g.general, None, Place::Newest, 50, T).unwrap();
+    assert_eq!((page.head, page.floor, page.from, page.to), (10, 4, 5, 10));
+    let texts: Vec<_> = page
+        .messages
+        .iter()
+        .map(|m| {
+            assert_eq!((m.clock, m.parent, m.also), (0, None, false));
+            assert!(m.replies.is_none() && m.answer.is_none() && m.context.is_none());
+            let Content::Sent { signed, .. } = &m.content else {
+                panic!("nothing was changed yet");
+            };
+            (m.seq, Message::verify(signed).unwrap().0.text)
+        })
+        .collect();
+    let expected = [
+        (5, "@Build which poster do we print?".to_owned()),
+        (6, "@Notes knows.".into()),
+        (7, "The blue one.".into()),
+        (8, "Here it is".into()),
+        (9, lead_in(&long()).unwrap()),
+        (10, "@Build @Notes thanks".into()),
+    ];
+    assert_eq!(texts, expected);
+    let both = {
+        let mut both = vec![g.mina, g.jo];
+        both.sort();
+        both
+    };
+    let reacted: Vec<_> = page.messages.iter().map(|m| m.reactions.clone()).collect();
+    assert_eq!(reacted[0], [("👀".to_owned(), vec![g.jo])]);
+    assert_eq!(reacted[2][0].0, "✅");
+    let mut who = reacted[2][0].1.clone();
+    who.sort();
+    assert_eq!(who, both);
+    assert_eq!(
+        MessageFiles::stored_files(page.messages[3].files.as_ref().unwrap()).unwrap()[0].name,
+        "poster.txt"
+    );
+    assert_eq!(
+        jo.file_read(g.general, [8; 16], 0, 0, T).unwrap().data,
+        b"a blue poster"
+    );
+    assert_eq!(
+        jo.body_read(g.general, [9; 16], 0, T).unwrap().data,
+        long().as_bytes()
+    );
+
+    // The bots find the questions they were asked, by people and by a bot.
+    let asked = |n| -> Vec<u64> {
+        let rows = g.bot(n).mentions_with(0, 12, true).unwrap();
+        rows.iter().map(|m| m.seq).collect()
+    };
+    assert_eq!((asked(BUILD), asked(NOTES)), (vec![5, 10], vec![6, 10]));
+
+    // Jo's read place, the file Mina hadn't sent yet, and the private reply.
+    assert_eq!(jo.read_positions(&[g.general]).unwrap().1, [7]);
+    assert_eq!(jo.unread_counts(&[(g.general, 7)]).unwrap(), [1]);
+    let half = b"not sent yet";
+    let again = g
+        .person(MINA)
+        .file_begin(
+            g.general,
+            "half.txt",
+            "text/plain",
+            half.len() as u64,
+            sha(half),
+            T,
+        )
+        .unwrap();
+    assert_eq!((again.offset, again.complete), (half.len() as u64, true));
+    let private = jo
+        .private_open_at([50; 16], 0, Some(&mut Cleared), T)
+        .unwrap();
+    assert_eq!(private.entries.len(), 1);
+    assert_eq!(
+        jo.listing(g.design, None, Place::Newest, 50, T)
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+
+    // It goes on where it was.
+    let raw = g.says(JO, 20, T, "Printed");
+    assert_eq!(jo.send(&raw, T).unwrap().seq, 11);
+    assert_eq!(
+        jo.messages(g.general, &[[20; 16]], T).unwrap().0,
+        1,
+        "the clock starts"
+    );
+}
+
+/// A device may still wait for the answer to something it sent before the
+/// update, also to something that has expired since.
+#[test]
+fn a_message_sent_before_the_update_is_answered_once_more_and_never_doubled() {
+    let old = Old::new();
+    let g = Group::open(&old);
+    let (mina, jo) = (g.person(MINA), g.person(JO));
+    let files = |raw: &[u8], name: &str, bytes: &[u8]| {
+        let file = File {
+            name: name.into(),
+            r#type: "text/plain".into(),
+            size: bytes.len() as u64,
+            sha256: sha(bytes),
+        };
+        let record = MessageFiles::for_message(raw, vec![file], false).unwrap();
+        record.signed_with(&key(JO)).unwrap()
+    };
+    let with = |s: &Session<'_>, raw: &[u8], meta: Option<&[u8]>, extra: Extra<'_>| {
+        s.send_records(raw, meta, extra, None, None, None, T)
+            .map(|ack| ack.seq)
+    };
+
+    // Expired: words, and a file.
+    let raw = g.says(MINA, 1, 1000, "Good morning");
+    assert_eq!(mina.send(&raw, T).unwrap().seq, 1);
+    let raw = g.says(JO, 4, 1003, "The log");
+    let record = files(&raw, "log.txt", b"all green");
+    let extra = Extra {
+        files: Some((&record, &[[1; 16]])),
+        ..Extra::default()
+    };
+    assert_eq!(with(&jo, &raw, None, extra).unwrap(), 4);
+    assert!(conflict(jo.send(&raw, T)));
+
+    // Still there: a mention, a file, a long body, two mentions.
+    let raw = g.says(MINA, 5, T, "@Build which poster do we print?");
+    let m = meta(MINA, &raw, vec![g.build], None);
+    assert_eq!(mina.send_with(&raw, Some(&m), T).unwrap().seq, 5);
+    assert!(conflict(mina.send(&raw, T)));
+    let raw = g.says(JO, 8, T + 3, "Here it is");
+    let record = files(&raw, "poster.txt", b"a blue poster");
+    let extra = Extra {
+        files: Some((&record, &[[1; 16]])),
+        ..Extra::default()
+    };
+    assert_eq!(with(&jo, &raw, None, extra).unwrap(), 8);
+    let raw = g.says(JO, 9, T + 4, &lead_in(&long()).unwrap());
+    let body = Body::for_message(&raw, &long())
+        .unwrap()
+        .signed_with(&key(JO))
+        .unwrap();
+    let extra = Extra {
+        body: Some((&body, [1; 16])),
+        ..Extra::default()
+    };
+    assert_eq!(with(&jo, &raw, None, extra).unwrap(), 9);
+    let raw = g.says(MINA, 10, T + 5, "@Build @Notes thanks");
+    let m = meta(MINA, &raw, vec![g.build], None);
+    let more = Mentions::for_message(&raw, &m, vec![g.notes]).unwrap();
+    let more = more.signed_with(&key(MINA)).unwrap();
+    let extra = Extra {
+        extension: Some(&more),
+        ..Extra::default()
+    };
+    assert_eq!(with(&mina, &raw, Some(&m), extra).unwrap(), 10);
+
+    // A bot's answers, one of them expired.
+    for (n, id, to, created, text, seq) in [
+        (BUILD, 3, 2, 1002, "Yes.", 3),
+        (NOTES, 7, 6, T + 2, "The blue one.", 7),
+    ] {
+        let raw = g.says(n, id, created, text);
+        let bot = if n == BUILD { g.build } else { g.notes };
+        let m = meta(n, &raw, vec![], Some(bot));
+        assert_eq!(g.bot(n).send(&raw, &m, Some([to; 16]), T).unwrap().seq, seq);
+    }
+    assert_eq!(
+        jo.listing(g.general, None, Place::Newest, 50, T)
+            .unwrap()
+            .head,
+        10
+    );
+}
+
+#[test]
+fn an_upgrade_that_fails_leaves_the_file_as_it_was() {
+    let old = Old::new();
+    // The last table the upgrade makes is in its way.
+    old.db()
+        .execute_batch("CREATE TABLE message_changes(x);")
+        .unwrap();
+    let before = old.dump();
+    let store = Service::open(old.root.path()).unwrap();
+    assert!(store.session(old.group, &key(MINA)).is_err());
+    drop(store);
+    assert!(old.dump() == before, "nothing of the upgrade stayed");
+
+    old.db()
+        .execute_batch("DROP TABLE message_changes;")
+        .unwrap();
+    let g = Group::open(&old);
+    let page = g
+        .person(JO)
+        .listing(g.general, None, Place::Newest, 50, T)
+        .unwrap();
+    assert_eq!(page.messages.len(), 6);
+}

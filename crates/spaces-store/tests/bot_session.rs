@@ -659,12 +659,10 @@ fn a_retry_must_carry_the_same_annotation() {
     assert_eq!(build.mentions(0, 12).unwrap().len(), 1);
 }
 
-/// Owner decision 10 (`docs/groups-wire-caps.md`, Stage W): purging drops a
-/// person's annotation, so after retention an exact retry without it resolves
-/// to the original receipt and a byte-identical annotated retry is
-/// `id_conflict`, as before message identities.
+/// Owner decision 10 (`docs/groups-wire-caps.md`, Stage W): a retry of an
+/// annotated message is judged the same after retention took it.
 #[test]
-fn purged_annotated_retries_keep_todays_rules() {
+fn an_annotated_retry_is_judged_the_same_once_the_message_expired() {
     let a = atlas();
     let jo = a.person(JO);
     let conflict = |r: spaces_store::Result<spaces_store::Ack>| matches!(r, Err(Policy(Conflict)));
@@ -688,8 +686,8 @@ fn purged_annotated_retries_keep_todays_rules() {
     jo.send(&next.signed(&key(JO)).unwrap(), later).unwrap();
     let page = jo.history_at(a.general, None, 12, later).unwrap();
     assert_eq!((page.rows.len(), page.floor), (1, 1));
-    assert_eq!(jo.send_with(&raw, None, later).unwrap(), ack);
-    assert!(conflict(jo.send_with(&raw, meta.as_deref(), later)));
+    assert_eq!(jo.send_with(&raw, meta.as_deref(), later).unwrap(), ack);
+    assert!(conflict(jo.send_with(&raw, None, later)));
     assert_eq!(jo.history_at(a.general, None, 12, later).unwrap().head, 2);
 }
 
@@ -1078,8 +1076,10 @@ fn a_group_with_rights_is_marked_so_an_older_build_cannot_open_it() {
         .join("space.sqlite");
     let version = || {
         let db = rusqlite::Connection::open(&path).unwrap();
+        // Above it stands which builds can read the file.
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap()
+            % 16
     };
     let before = version();
     assert!(matches!(before, 2 | 3));

@@ -14,6 +14,17 @@ SELECT (SELECT count(*) FROM members WHERE active),
      + (SELECT coalesce(sum(98 + length(CAST(display AS BLOB))),0) FROM pending)
      + 81 * ?1
      + (SELECT coalesce(sum(169 + length(signed)),0) FROM messages)
-     -- Bot annotations, mention rows, reply receipts, reactions and reaction
-     -- versions (tables added lazily).
-     + ?2
+     -- What stands beside messages: annotations, contexts, who is asked, bots'
+     -- receipts, reactions, changes with their words, and files.
+     + (SELECT coalesce(sum(32 + length(signed)),0) FROM message_meta)
+     + (SELECT coalesce(sum(16 + length(signed)),0) FROM message_contexts)
+     + (SELECT 40 * count(*) FROM mentions)
+     + (SELECT 72 * count(*) FROM bot_asks)
+     + (SELECT 80 * count(*) FROM bot_receipts)
+     + (SELECT coalesce(sum(40 + length(CAST(emoji AS BLOB))),0) FROM reactions)
+     + (SELECT 32 * count(*) FROM reaction_versions)
+     + (SELECT coalesce(sum(73 + coalesce(length(signed),0) + coalesce(length(words),0)),0)
+        FROM message_changes)
+     + (SELECT coalesce(sum(271 + length(CAST(name AS BLOB))),0) FROM file_uploads)
+     + (SELECT coalesce(sum(24 + length(bytes)),0) FROM file_chunks)
+     + (SELECT coalesce(sum(16 + length(signed)),0) FROM message_files)

@@ -1,0 +1,179 @@
+-- Messages and everything that can stand beside one. Run once per Group file,
+-- when it is created or upgraded (`upgrade.rs`), so no other code has to ask
+-- whether a table is there. The first tables may exist in an older file.
+
+-- A row is also the message's receipt: ID, number and digest stay as long as
+-- the message. The file-wide row number never leaves the database.
+CREATE TABLE IF NOT EXISTS messages (
+    file_seq INTEGER PRIMARY KEY,
+    id BLOB NOT NULL UNIQUE CHECK(length(id)=16),
+    channel BLOB NOT NULL REFERENCES channels(id),
+    seq INTEGER NOT NULL CHECK(seq>0),
+    member BLOB NOT NULL REFERENCES members(id),
+    author BLOB NOT NULL REFERENCES devices(pub),
+    -- One zero byte once the first words are gone: edited or removed.
+    signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 16896),
+    digest BLOB NOT NULL CHECK(length(digest)=32),
+    committed INTEGER NOT NULL CHECK(committed>=0),
+    -- The message this one replies to, which may have expired since, and
+    -- whether the reply stands in the main list too.
+    parent BLOB CHECK(parent IS NULL OR length(parent)=16),
+    also INTEGER NOT NULL DEFAULT 0 CHECK(also IN (0,1) AND (NOT also OR parent IS NOT NULL)),
+    removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
+    -- When anything about it last changed, by its channel's clock. 0: not
+    -- since the Group file was upgraded.
+    clock INTEGER NOT NULL DEFAULT 0 CHECK(clock>=0),
+    UNIQUE(channel,seq)
+) STRICT;
+CREATE INDEX message_replies ON messages(parent,seq) WHERE parent IS NOT NULL;
+CREATE INDEX message_clock ON messages(channel,clock);
+
+-- The last clock given out in a channel. It only grows.
+CREATE TABLE channel_clock (
+    channel BLOB PRIMARY KEY REFERENCES channels(id),
+    clock INTEGER NOT NULL CHECK(clock>0)
+) STRICT;
+
+-- What retention deleted: the last number, and each message's receipt.
+CREATE TABLE IF NOT EXISTS channel_floor (
+    channel BLOB PRIMARY KEY REFERENCES channels(id),
+    seq INTEGER NOT NULL CHECK(seq>0)
+) STRICT;
+CREATE TABLE IF NOT EXISTS purged_messages (
+    id BLOB PRIMARY KEY CHECK(length(id)=16),
+    channel BLOB NOT NULL REFERENCES channels(id),
+    seq INTEGER NOT NULL CHECK(seq>0),
+    author BLOB NOT NULL,
+    digest BLOB NOT NULL CHECK(length(digest)=32),
+    committed INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS member_reads (
+    member_id BLOB NOT NULL REFERENCES members(id),
+    channel_id BLOB NOT NULL REFERENCES channels(id),
+    seq INTEGER NOT NULL CHECK(seq >= 0),
+    PRIMARY KEY(member_id, channel_id)
+) STRICT;
+
+-- The identity of a message with more than its signed record (`identity.rs`).
+-- Stays when the message goes.
+CREATE TABLE IF NOT EXISTS message_identity (
+    id BLOB PRIMARY KEY CHECK(length(id)=16),
+    identity BLOB NOT NULL CHECK(length(identity)=32),
+    extended INTEGER NOT NULL CHECK(extended=1)
+) STRICT;
+
+-- The signed records beside a message: annotation, more mentions, context.
+CREATE TABLE IF NOT EXISTS message_meta (
+    message BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    bot BLOB REFERENCES bots(id),
+    signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 1024)
+) STRICT;
+CREATE TABLE IF NOT EXISTS message_mentions (
+    message BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    signed BLOB NOT NULL
+) STRICT;
+CREATE TABLE message_contexts (
+    message BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    signed BLOB NOT NULL
+) STRICT;
+
+-- Which bots a person's message starts. `bot_asks`: those another bot's reply
+-- starts, under the person's message (`root`) it descends from. Both take
+-- their cursor from `mentions`.
+CREATE TABLE IF NOT EXISTS mentions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message BLOB NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    bot BLOB NOT NULL REFERENCES bots(id),
+    UNIQUE(bot,message)
+) STRICT;
+CREATE TABLE IF NOT EXISTS bot_asks (
+    seq INTEGER PRIMARY KEY CHECK(seq>0),
+    message BLOB NOT NULL CHECK(length(message)=16),
+    bot BLOB NOT NULL CHECK(length(bot)=16),
+    root BLOB NOT NULL CHECK(length(root)=16),
+    caller BLOB NOT NULL CHECK(length(caller)=16),
+    UNIQUE(root,bot),
+    UNIQUE(message,bot)
+) STRICT;
+CREATE TABLE IF NOT EXISTS bot_receipts (
+    message BLOB PRIMARY KEY CHECK(length(message)=16),
+    bot BLOB NOT NULL REFERENCES bots(id),
+    digest BLOB NOT NULL CHECK(length(digest)=32),
+    seq INTEGER NOT NULL CHECK(seq>0),
+    committed INTEGER NOT NULL CHECK(committed>=0)
+) STRICT;
+
+-- Uploads, and what of them belongs to a message (`message_files.rs`,
+-- `message_body.rs`).
+CREATE TABLE IF NOT EXISTS file_uploads (
+    id BLOB PRIMARY KEY CHECK(length(id)=16),
+    member BLOB NOT NULL CHECK(length(member)=16),
+    device BLOB CHECK(device IS NULL OR length(device)=16),
+    channel BLOB NOT NULL CHECK(length(channel)=16),
+    sha256 BLOB NOT NULL CHECK(length(sha256)=32),
+    size INTEGER NOT NULL CHECK(size>=0),
+    name TEXT NOT NULL CHECK(length(CAST(name AS BLOB)) BETWEEN 1 AND 255),
+    type TEXT NOT NULL CHECK(length(CAST(type AS BLOB)) BETWEEN 3 AND 127),
+    received INTEGER NOT NULL CHECK(received BETWEEN 0 AND size),
+    touched INTEGER NOT NULL CHECK(touched>=0),
+    message BLOB CHECK(message IS NULL OR length(message)=16),
+    idx INTEGER CHECK((message IS NULL)=(idx IS NULL) AND (idx IS NULL OR idx>=0)),
+    UNIQUE(message,idx)
+) STRICT;
+CREATE INDEX IF NOT EXISTS file_uploads_resume
+    ON file_uploads(member,channel,sha256,size) WHERE message IS NULL;
+CREATE INDEX IF NOT EXISTS file_uploads_idle ON file_uploads(touched) WHERE message IS NULL;
+CREATE TABLE IF NOT EXISTS file_chunks (
+    upload BLOB NOT NULL CHECK(length(upload)=16),
+    start INTEGER NOT NULL CHECK(start>=0),
+    bytes BLOB NOT NULL CHECK(length(bytes) BETWEEN 1 AND 131072),
+    PRIMARY KEY(upload,start)
+) STRICT;
+CREATE TABLE IF NOT EXISTS message_files (
+    message BLOB PRIMARY KEY CHECK(length(message)=16),
+    signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 163840)
+) STRICT;
+CREATE TABLE IF NOT EXISTS message_bodies (
+    message BLOB PRIMARY KEY CHECK(length(message)=16),
+    signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 4096),
+    upload BLOB NOT NULL CHECK(length(upload)=16)
+) STRICT;
+
+-- Reactions (`reactions.rs`).
+CREATE TABLE IF NOT EXISTS reactions (
+    message_id BLOB NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    member_id BLOB NOT NULL REFERENCES members(id),
+    emoji TEXT NOT NULL CHECK(length(CAST(emoji AS BLOB)) BETWEEN 1 AND 32),
+    at INTEGER NOT NULL CHECK(at>=0),
+    PRIMARY KEY(message_id,member_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS reactions_by_member ON reactions(member_id);
+CREATE TABLE IF NOT EXISTS reaction_versions (
+    message_id BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK(version>0),
+    changed INTEGER NOT NULL CHECK(changed>0)
+) STRICT;
+CREATE INDEX IF NOT EXISTS reaction_changes ON reaction_versions(changed);
+CREATE TABLE IF NOT EXISTS reaction_clock (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    seq INTEGER NOT NULL CHECK(seq>=0)
+) STRICT;
+INSERT OR IGNORE INTO reaction_clock VALUES(1,0);
+
+-- Every change of a message (`changes.rs`): its receipt, which stays as long
+-- as the message, and for the newest of its class what it says.
+CREATE TABLE message_changes (
+    id BLOB PRIMARY KEY CHECK(length(id)=16),
+    message BLOB NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    class INTEGER NOT NULL CHECK(class BETWEEN 1 AND 3),
+    digest BLOB NOT NULL CHECK(length(digest)=32),
+    committed INTEGER NOT NULL CHECK(committed>=0),
+    -- The newest of its class only: the signed header, the words unless they
+    -- are an upload of the message, and the reply a chosen answer names.
+    signed BLOB,
+    words BLOB CHECK(words IS NULL OR signed IS NOT NULL),
+    reply BLOB CHECK(reply IS NULL OR (signed IS NOT NULL AND length(reply)=16))
+) STRICT;
+CREATE UNIQUE INDEX message_state ON message_changes(message,class) WHERE signed IS NOT NULL;
+CREATE INDEX message_changes_of ON message_changes(message);
+CREATE INDEX message_answers ON message_changes(reply) WHERE reply IS NOT NULL;

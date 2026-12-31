@@ -544,17 +544,14 @@ pub(crate) fn check_reply(
     };
     // A person's mention is in `mentions`; one in another bot's reply only
     // in `bot_asks`.
-    let person: Option<Id> = if crate::bots::has_table(db, "mentions")? {
-        db.query_row(
+    let person: Option<Id> = db
+        .query_row(
             "SELECT m.member FROM mentions x JOIN messages m ON m.id=x.message
              WHERE x.bot=? AND x.message=? AND m.channel=?",
             params![bot, message, channel],
             |r| r.get(0),
         )
-        .optional()?
-    } else {
-        None
-    };
+        .optional()?;
     let (root, askers) = match person {
         Some(member) => (message, vec![member]),
         None => {
