@@ -29,6 +29,10 @@ pub(crate) struct Extra<'a> {
     /// A long body (`parts-v1`): its signed body record and the upload that
     /// holds its bytes.
     pub body: Option<(&'a [u8], Id)>,
+    /// The Group revision the message commits at only (`guarded-send-v1`):
+    /// any other is `stale_revision`, and nothing is kept. A retry of a
+    /// message that already committed is answered whatever the revision is.
+    pub expected: Option<u64>,
 }
 
 fn integer(n: u64) -> Result<i64> {
@@ -1509,6 +1513,7 @@ impl Session<'_> {
             extension,
             files: None,
             body: None,
+            expected: None,
         };
         self.send_records(signed, meta, extra, None, None, None, now)
     }
@@ -1573,6 +1578,7 @@ impl Session<'_> {
             extension,
             files: None,
             body: Some((record, upload)),
+            expected: None,
         };
         self.send_full(signed, meta, extra, files, None, None, None, now)
     }
@@ -1591,6 +1597,7 @@ impl Session<'_> {
             extension,
             files: None,
             body: None,
+            expected: None,
         };
         let files = Some((record, uploads));
         self.send_full(signed, meta, extra, files, None, None, None, now)
@@ -1649,6 +1656,7 @@ impl Session<'_> {
             _ => return Err(Denied.into()),
         };
         let bot = annotation.as_ref().and_then(|a| a.bot);
+        let expected = extra.expected;
         self.transaction(Immediate, |db, actor| {
             let stored_author = crate::bots::stored_author(db, &actor, self.key, m.member, bot)?;
             // A retry needs current channel access. After losing it, `sent`
@@ -1709,6 +1717,14 @@ impl Session<'_> {
                     seq: counter(seq)?,
                     committed: counter(time)?,
                 });
+            }
+            // Who reads the channel now is what the sender checked, or nothing
+            // commits: every change of a channel's readers takes a new
+            // revision in the transaction that makes it.
+            if let Some(want) = expected {
+                if crate::view::revision(db)? != want {
+                    return Err(Stale.into());
+                }
             }
             // Recheck the posting policy inside the committing transaction,
             // after a retry of an already committed message has been answered.
