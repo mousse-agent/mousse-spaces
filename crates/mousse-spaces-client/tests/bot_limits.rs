@@ -313,3 +313,57 @@ async fn a_server_without_bot_limits_refuses_a_set_it_is_sent() {
         .unwrap();
     assert_eq!((version, limits.len()), (0, 0));
 }
+
+/// `count` more bots of Jo's, registered in the store at `data`: their IDs.
+fn more_bots(data: &std::path::Path, group: Id, count: u8) -> Vec<String> {
+    let store = Service::open(data).unwrap();
+    let jo = store.session(group, &key(JO)).unwrap();
+    (0..count)
+        .map(|n| {
+            let mut op = [0x60; 16];
+            op[1] = n;
+            let bot = Command::RegisterBot {
+                name: format!("Bot {n}"),
+                key: key(100 + n).public_key(),
+            };
+            let revision = jo.view().unwrap().revision;
+            hex::encode(jo.apply(op, revision, bot).unwrap().id)
+        })
+        .collect()
+}
+
+/// One bot's list has no count of its own: 66 bots come back whole and
+/// sorted, and a later set naming another bot leaves it as it was.
+#[tokio::test]
+async fn one_bots_list_of_66_comes_back_whole_and_a_later_set_leaves_it() {
+    let data = folder();
+    let s = seed(data.path());
+    let mut more = more_bots(data.path(), s.group, 66);
+    let running = common::serve(Service::open(data.path()).unwrap()).await;
+    let root = folder();
+    let (mut jo, handle) = open(root.path(), [8; 16], &running.0, s.group, JO).await;
+    let wide = json!({"groupId":handle,"opId":"wide","expectedVersion":"0",
+        "bots":[{"botId":s.build,"mayAsk":more}]});
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", wide).await.unwrap()["version"],
+        "1"
+    );
+    more.sort();
+    let build = json!({"botId":s.build,"mayAsk":more});
+    assert_eq!(
+        read(&mut jo, &handle).await,
+        json!({"groupId":handle,"version":"1","bots":[build]})
+    );
+    let notes = json!({"groupId":handle,"opId":"notes","expectedVersion":"1",
+        "bots":[{"botId":s.notes,"mayAsk":[s.build]}]});
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", notes).await.unwrap()["version"],
+        "2"
+    );
+    let mut bots = vec![build, json!({"botId":s.notes,"mayAsk":[s.build]})];
+    bots.sort_by_key(|b| b["botId"].as_str().unwrap().to_owned());
+    assert_eq!(
+        read(&mut jo, &handle).await,
+        json!({"groupId":handle,"version":"2","bots":bots})
+    );
+}
