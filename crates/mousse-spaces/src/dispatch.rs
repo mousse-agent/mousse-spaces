@@ -43,6 +43,9 @@ pub(crate) struct Engine {
     /// Echo `unbounded-v1` (Stage W). On for every server; only tests turn it
     /// off, to act as a server from before it.
     pub unbounded: bool,
+    /// Echo `guarded-send-v1`. On for every server; only tests turn it off,
+    /// to act as a server from before it.
+    pub guarded: bool,
 }
 pub(crate) enum Backend {
     /// Self-hosted: a provisioned or paired creator key; never accepts a
@@ -1200,8 +1203,10 @@ impl Engine {
                 }
                 // Always: only a bot that opts in per request gets bots' mentions.
                 echoed.push(Text(wire::FEATURE_BOT_ASKS.into()));
-                // Always: a bot's `send` may name the revision it commits at.
-                echoed.push(Text(wire::FEATURE_GUARDED_SEND.into()));
+                // A bot's `send` may name the revision it commits at.
+                if self.guarded {
+                    echoed.push(Text(wire::FEATURE_GUARDED_SEND.into()));
+                }
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),

@@ -75,6 +75,7 @@ fn fixture(bots: u16) -> Fixture {
         work: Default::default(),
         unbounded: false,
         parts: true,
+        guarded: true,
     };
     Fixture {
         _dir: dir,
@@ -338,6 +339,7 @@ fn role_fixture(n: u8) -> Fixture {
         work: Default::default(),
         unbounded: false,
         parts: true,
+        guarded: true,
     };
     Fixture {
         _dir: dir,
