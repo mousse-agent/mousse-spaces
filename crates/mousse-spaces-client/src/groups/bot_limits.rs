@@ -75,8 +75,11 @@ pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
 
 /// The limits asked for, as the server keeps them: sorted, repeats in a
 /// `mayAsk` folded and a bot naming itself dropped. A bot named twice is
-/// `invalid_request`, more than 64 limits `limit`. The server refuses an
-/// ID that was never a bot of the Group.
+/// `invalid_request`, more than 64 bots per set (limits, not IDs) `limit`.
+/// One bot's list has no count of its own, but the whole set must fit one
+/// signed command of 16 KiB (about 900 IDs in total), else `limit` before
+/// it is journaled. There is no cap per owner. The server refuses an ID
+/// that was never a bot of the Group.
 fn limits(bots: &[Limit]) -> Result<Vec<BotLimit>> {
     let mut limits = bots
         .iter()

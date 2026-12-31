@@ -57,9 +57,10 @@ pub struct Role {
     pub joined: Vec<u64>,
 }
 
-/// The most bots one `bot.limits.set` names. A limit's own list has no
-/// cap of its own: its IDs must be bots of the Group, so it never lists
-/// more than the Group has, and the command's frame bounds it.
+/// The most bots one `bot.limits.set` names: a count of limits, not IDs. A
+/// limit's own list has no count of its own: its IDs must be bots of the
+/// Group, and the whole set is one signed command a server reads only
+/// within one control frame (16 KiB, about 900 IDs in total).
 pub const MAX_LIMITS: usize = 64;
 
 /// Which bots `bot` may start by mentioning them in its replies. Kept by

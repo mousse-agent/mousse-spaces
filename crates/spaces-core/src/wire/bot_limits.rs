@@ -8,12 +8,16 @@
 //!
 //! - `bot.limits.set`, a signed command ([`super::Action::SetBotLimits`]):
 //!   `{1: expected limits version, 2: [limit, ...]}`. The store refuses
-//!   more than [`MAX_LIMITS`](crate::rights::MAX_LIMITS) limits as
-//!   `limit`, and a listed ID that was never a bot of the Group; the frame
-//!   bounds what is read. Personal: it takes no Group revision and the
-//!   reply is `{1: limits version}`.
+//!   more than [`MAX_LIMITS`](crate::rights::MAX_LIMITS) limits (64 bots
+//!   per set, not IDs) as `limit`, and a listed ID that was never a bot of
+//!   the Group. One bot's list has no count of its own: the whole set is
+//!   one signed command, which a server reads only within one control
+//!   frame (16 KiB, about 900 IDs in total across the set). There is no
+//!   cap per owner: a set replaces only the bots it names. Personal: it
+//!   takes no Group revision and the reply is `{1: limits version}`.
 //! - `bot.limits.read`: request `{}`, reply `{1: limits version, 2: [limit,
-//!   ...]}` with the limits of the caller's own bots. Devices only.
+//!   ...]}` with the limits of the caller's own bots. Devices only. A
+//!   reply past one frame (about 256 KiB) is `limit`.
 use super::{bytes, count, ensure, pack, Fields, Invalid, Result, Value::*};
 use crate::{rights::BotLimit, Id};
 

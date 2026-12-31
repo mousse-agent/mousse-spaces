@@ -414,14 +414,19 @@ and only then does a client send these:
   repeats and without the bot itself. It replaces the limits it names and
   leaves the owner's others. Only a device of the bot's owner may set it;
   a bot key, the Group owner and admins get `access_denied`. At most 64
-  limits per set (`limit`). A listed ID must be a bot the Group knows,
+  bots per set (`limit`), which counts limits, not IDs. One bot's list has
+  no count of its own: the whole set is one signed command, which must fit
+  16 KiB, about 900 IDs in total across the set, else `limit`. There is no
+  cap per owner, since a set replaces only the bots it names. A listed ID
+  must be a bot the Group knows,
   active or not, else `invalid_request`. The version is per owner, starts
   at 0 and goes up by one for each set that changes something; a wrong
   version is `stale_revision`. Like a mute, it never changes the Group
   revision and shares the device's operation ID space, with its own
   receipts and tombstones. Its reply is `{1: limits version}`.
 - `bot.limits.read` (empty request): `{1: version, 2: limits}` for the
-  caller's own bots only. Devices only.
+  caller's own bots only. Devices only. A reply past about 256 KiB (one
+  frame) is `limit`.
 
 A bot without a limit starts bots as before. A reply that names a bot
 outside its limit still posts, and that bot is not started. The limit as
