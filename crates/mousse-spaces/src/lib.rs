@@ -607,7 +607,7 @@ impl Server {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                 (place, accepted) = async {
                     let place = signing_in.clone().acquire_owned().await;
-                    (place, self.listener.accept().await)
+                    (place, accept(&self.listener).await)
                 } => {
                     let place = place.map_err(io::Error::other)?;
                     let (stream, peer) = match accepted {
@@ -648,6 +648,16 @@ impl Server {
         self.engine.work.finished().await;
         Ok(())
     }
+}
+
+/// The next connection, sending each small frame at once. Answers to requests
+/// that came together would otherwise each wait for the client to confirm the
+/// one before.
+async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    let (stream, peer) = listener.accept().await?;
+    // It only fails on a connection that already broke, which ends by itself.
+    let _ = stream.set_nodelay(true);
+    Ok((stream, peer))
 }
 
 /// Live-delivery state shared by every connection of a server.
@@ -1759,6 +1769,14 @@ mod tests {
             }
             assert!(wakes.map().is_empty(), "left behind in round {round}");
         }
+    }
+
+    #[tokio::test]
+    async fn small_answers_are_sent_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted, _client) = tokio::join!(accept(&listener), TcpStream::connect(addr));
+        assert!(accepted.unwrap().0.nodelay().unwrap());
     }
 
     #[tokio::test]
