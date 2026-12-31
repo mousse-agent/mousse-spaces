@@ -40,13 +40,6 @@ pub(crate) fn version(db: &Connection, message: Id, class: u64) -> Result<Option
         .optional()?)
 }
 
-/// The questions `reply` is the chosen answer of.
-fn questions(db: &Connection, reply: Id) -> Result<Vec<Id>> {
-    let mut q = db.prepare("SELECT message FROM message_changes WHERE reply=?")?;
-    let ids = q.query_map([reply], |r| r.get(0))?;
-    Ok(ids.collect::<rusqlite::Result<_>>()?)
-}
-
 /// What a change must name as its target, or `None` for a removed message.
 fn target(current: &Current) -> Result<Option<Target>> {
     let invalid = |_| Error::Invalid;
@@ -120,6 +113,7 @@ impl Session<'_> {
 
             let mut text = None;
             let mut chosen = None;
+            // What else shows this message.
             let mut touched = Vec::new();
             match &c.state {
                 State::Words(w) => {
@@ -160,14 +154,9 @@ impl Session<'_> {
                          RETURNING message",
                     )?;
                     let answers = answers.query_map([message], |r| r.get(0))?;
-                    let answers = answers.collect::<rusqlite::Result<Vec<Id>>>()?;
-                    for message in std::iter::once(message).chain(answers.iter().copied()) {
-                        touched.extend(questions(db, message)?);
-                    }
-                    touched.extend(answers);
+                    touched = answers.collect::<rusqlite::Result<_>>()?;
                 }
                 State::Removed => {
-                    touched = questions(db, message)?;
                     touched.extend(current.parent);
                     // The words, and by its trigger everything beside them.
                     db.execute(
@@ -224,9 +213,7 @@ impl Session<'_> {
                 ],
             )?;
             check_size(db, &actor, c.channel, message)?;
-            touched.push(message);
-            touched.sort_unstable();
-            touched.dedup();
+            stamp(db, message)?;
             for message in touched {
                 stamp(db, message)?;
             }

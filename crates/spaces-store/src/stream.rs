@@ -31,9 +31,20 @@ pub(crate) fn start(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Note that something about `message` changed, with the next clock of its
-/// channel. Nothing happens for a message that is no longer kept.
+/// Note that something about `message` changed: it gets the next clock of its
+/// channel, and after it each question that shows it as its answer. Nothing
+/// happens for a message that is no longer kept.
 pub(crate) fn stamp(db: &Connection, message: Id) -> Result<()> {
+    let mut q = db.prepare_cached("SELECT message FROM message_changes WHERE reply=?")?;
+    let questions = q.query_map([message], |r| r.get(0))?;
+    let questions = questions.collect::<rusqlite::Result<Vec<Id>>>()?;
+    for message in std::iter::once(message).chain(questions) {
+        tick(db, message)?;
+    }
+    Ok(())
+}
+
+fn tick(db: &Connection, message: Id) -> Result<()> {
     db.execute(
         "INSERT INTO channel_clock SELECT channel,1 FROM messages WHERE id=?
          ON CONFLICT(channel) DO UPDATE SET clock=clock+1",

@@ -51,6 +51,11 @@ impl Atlas {
     }
 }
 
+/// The chosen reply, as its question shows it.
+fn shown(question: &Current) -> &Current {
+    question.answer.as_ref().unwrap().reply.as_ref().unwrap()
+}
+
 /// The device was away for a removal, and an edit comes as it returns. It is
 /// closed between the two.
 #[test]
@@ -100,13 +105,23 @@ fn whatever_changes_on_a_message_comes_with_the_message_it_shows_on() {
     a.person(KIM)
         .react(a.general, [2; 16], "👀", true, 1000)
         .unwrap();
-    assert_eq!(next("a reaction")[0].reactions[0].0, "👀");
+    let m = next("a reaction to the chosen reply");
+    assert_eq!(ids(&m), [2, 1]);
+    assert_eq!(m[0].reactions[0].0, "👀");
+    assert_eq!(shown(&m[1]).reactions, m[0].reactions);
     saved(a.edit(JO, 2, "The blue one"));
-    let mut m = next("the chosen reply has other words");
-    m.sort_by_key(|m| m.seq);
-    assert_eq!(ids(&m), [1, 2]);
-    let shown = m[0].answer.as_ref().unwrap().reply.as_ref().unwrap();
-    assert_eq!(words(shown), "The blue one");
+    let m = next("the chosen reply has other words");
+    assert_eq!(ids(&m), [2, 1]);
+    assert_eq!(words(shown(&m[1])), "The blue one");
+    let mina = a.person(MINA);
+    let revision = mina.view().unwrap().revision;
+    let gone = mina.apply([91; 16], revision, RemoveMember(a.member(KIM)));
+    gone.unwrap();
+    let (mina, now) = (MINA, a.now.get());
+    let m = a.person(mina).news(a.general, place, ROOM, now);
+    let m = m.unwrap().unwrap().changes.unwrap().messages;
+    assert_eq!(ids(&m), [2, 1], "who reacted has left");
+    assert!(shown(&m[1]).reactions.is_empty());
 }
 
 /// The server goes back to a copy and then on past the same numbers, with
