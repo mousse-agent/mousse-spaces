@@ -327,3 +327,46 @@ async fn a_host_closes_the_kept_connections_also_one_in_use() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// Both times stand in every message and in the receipt of its send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_says_when_it_was_written_and_when_the_server_took_it() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(dir.path(), 0o700);
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (endpoint, stop, task) = serve(store).await;
+    let signer = Box::new(key(3));
+    let group = g.group;
+    let enrolled = vec![Enrollment { group, signer }];
+    let mut profile = Profile::open(dir.path(), [1; 16], endpoint, enrolled).unwrap();
+    let list = profile.request(Operation::List, "{}").await.unwrap();
+    let handle = &list["groups"][0]["groupId"];
+    let channel = &list["groups"][0]["channels"][0]["channelId"];
+
+    let began = spaces_client::now().unwrap();
+    let written = began - 5_000;
+    let send = json!({"groupId":handle,"channelId":channel,"text":"On my way","mentions":[],
+        "clientMessageId":hex::encode([7; 16]),"createdAt":written})
+    .to_string();
+    let sent = profile.request(Operation::Send, &send).await.unwrap();
+    assert_eq!(sent["created"], written);
+    let took = sent["committed"].as_u64().unwrap();
+    assert!((began..=spaces_client::now().unwrap()).contains(&took));
+    // The first receipt again, not a second time.
+    assert_eq!(profile.request(Operation::Send, &send).await.unwrap(), sent);
+
+    let open = json!({"groupId":handle,"channelId":channel}).to_string();
+    let older = json!({"groupId":handle,"channelId":channel,"before":"2"}).to_string();
+    for (op, input) in [(Operation::Open, open), (Operation::History, older)] {
+        let page = profile.request(op, &input).await.unwrap();
+        let message = &page["messages"][0];
+        assert_eq!(message["created"], written, "{page}");
+        assert_eq!(message["committed"], took, "{page}");
+    }
+    drop(profile);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

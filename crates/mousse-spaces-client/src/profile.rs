@@ -1242,6 +1242,9 @@ impl Profile {
                 "ALTER TABLE trusted_servers ADD COLUMN network TEXT NOT NULL DEFAULT 'public' CHECK(network IN ('public','private'));",
             )?;
         }
+        if !crate::groups::has_column(&db, "drafts", "committed")? {
+            db.execute_batch("ALTER TABLE drafts ADD COLUMN committed INTEGER")?;
+        }
         // Servers a person added from a link, before the Groups bound to them.
         load_trusted(&db, &mut servers)?;
         // A Group left or deleted here stays retired, whichever key it had. It
