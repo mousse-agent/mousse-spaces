@@ -156,7 +156,7 @@ impl Group {
             .map(|(_, n)| {
                 let session = self.store.bot(&proof(self.group, &key(*n))).unwrap();
                 let ask = Ask {
-                    after: 0,
+                    after: Default::default(),
                     limit: 12,
                     bots: true,
                 };

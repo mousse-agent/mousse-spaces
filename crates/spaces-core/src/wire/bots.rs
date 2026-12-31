@@ -15,11 +15,51 @@ pub const CHECK: &str = "question.check";
 /// Most questions in one reply to a [`FEED`].
 pub const MOST: u64 = 12;
 
-/// [`FEED`]: 1 the cursor to go on after, 2 most rows, 3 other bots' questions
-/// too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How far a bot has read its questions. It gives this back to go on there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    /// The number of the last question.
+    pub cursor: u64,
+    /// The random names of the server's runs that gave out the numbers up to
+    /// here, and far back only some. A server restored from a copy finds the
+    /// last one that it knows too. Empty in a place from before the update.
+    pub runs: Vec<Id>,
+}
+
+/// Most names in a [`Place`].
+pub const RUNS: usize = 80;
+
+impl From<u64> for Place {
+    fn from(cursor: u64) -> Self {
+        let runs = Vec::new();
+        Self { cursor, runs }
+    }
+}
+
+impl Place {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![
+            (1, Uint(self.cursor)),
+            (2, bytes(&self.runs.concat())),
+        ])
+    }
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(raw)?;
+        let cursor = count(&mut f, 1)?;
+        let runs = f.bytes(2)?;
+        f.finish()?;
+        let (runs, rest) = runs.as_chunks::<16>();
+        ensure(rest.is_empty() && runs.len() <= RUNS)?;
+        let runs = runs.to_vec();
+        Ok(Self { cursor, runs })
+    }
+}
+
+/// [`FEED`]: 1 the place to go on from, 2 most rows, 3 other bots' questions
+/// too. With no rows the answer is only where the list is now.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ask {
-    pub after: u64,
+    pub after: Place,
     pub limit: u64,
     pub bots: bool,
 }
@@ -27,7 +67,7 @@ pub struct Ask {
 impl Ask {
     pub fn encode(&self) -> Vec<u8> {
         pack(vec![
-            (1, Uint(self.after)),
+            (1, bytes(&self.after.encode())),
             (2, Uint(self.limit)),
             (3, Uint(self.bots.into())),
         ])
@@ -35,12 +75,12 @@ impl Ask {
     pub fn decode(body: &[u8]) -> Result<Self> {
         let mut f = Fields::decode(body)?;
         let ask = Self {
-            after: count(&mut f, 1)?,
+            after: Place::decode(&f.bytes(1)?)?,
             limit: count(&mut f, 2)?,
             bots: flag(&mut f, 3)?,
         };
         f.finish()?;
-        ensure((1..=MOST).contains(&ask.limit))?;
+        ensure(ask.limit <= MOST)?;
         Ok(ask)
     }
 }
@@ -60,12 +100,15 @@ pub struct Asked {
     pub answered: bool,
 }
 
-/// The questions after a cursor, oldest first, and the newest cursor of the
-/// Group. A bot that starts for the first time begins there.
+/// The questions after a place, oldest first, and where the Group's list is
+/// now. A bot that starts for the first time begins there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Feed {
-    pub head: u64,
+    pub head: Place,
     pub rows: Vec<Asked>,
+    /// The server was restored from a copy that is older than the place. The
+    /// questions go on where that copy ends, with numbers the bot has seen.
+    pub reset: bool,
 }
 
 impl Feed {
@@ -81,7 +124,11 @@ impl Feed {
             fields.extend(row.root.map(|root| (4, bytes(&root))));
             Map(fields)
         });
-        pack(vec![(1, Array(rows.collect())), (2, Uint(self.head))])
+        pack(vec![
+            (1, Array(rows.collect())),
+            (2, bytes(&self.head.encode())),
+            (3, Uint(self.reset.into())),
+        ])
     }
 
     /// The reply to `ask`.
@@ -101,10 +148,11 @@ impl Feed {
         });
         let feed = Self {
             rows: rows.collect::<Result<_>>()?,
-            head: count(&mut f, 2)?,
+            head: Place::decode(&f.bytes(2)?)?,
+            reset: flag(&mut f, 3)?,
         };
         f.finish()?;
-        let mut last = ask.after;
+        let mut last = if feed.reset { 0 } else { ask.after.cursor };
         ensure(
             feed.rows.len() as u64 <= ask.limit
                 && feed.rows.iter().all(|row| {
@@ -112,7 +160,7 @@ impl Feed {
                     last = row.cursor;
                     newer && (ask.bots || row.root.is_none())
                 })
-                && last <= feed.head.max(ask.after),
+                && (feed.rows.is_empty() || last <= feed.head.cursor),
         )?;
         Ok(feed)
     }

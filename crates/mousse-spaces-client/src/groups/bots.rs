@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use spaces_client::{messages::Text, BotClient, Mention, Outline, ReplyStatus};
 use spaces_core::{
-    wire::{self, Action},
+    wire::{self, bots::Place, Action},
     PublicKey,
 };
 use zeroize::Zeroizing;
@@ -876,6 +876,14 @@ impl<'a> BotConn<'a> {
     }
 }
 
+/// A place as a reply gave it out. A number is from an app that kept only that.
+fn place(raw: &str) -> Result<Place> {
+    counter(raw).map(Place::from).or_else(|_| {
+        let raw = hex::decode(raw).map_err(|_| INVALID)?;
+        Place::decode(&raw).map_err(|_| INVALID)
+    })
+}
+
 /// `groups.bots.mentions`: who asks this bot, oldest first, with the words of
 /// now. The first read records the newest mention as the bot's start and
 /// returns none: earlier mentions are context, never invocations. Later reads
@@ -883,7 +891,7 @@ impl<'a> BotConn<'a> {
 pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Feed = object(input)?;
     let bot: [u8; 16] = fixed(&req.bot_id)?;
-    let after = req.after.as_deref().map(counter).transpose()?;
+    let after = req.after.as_deref().map(place).transpose()?;
     let key = run_key(profile, &req.group_id, &bot)?;
     // Other members check what this bot signs only once its key is bound.
     super::bot_binds::catch_up(profile, &req.group_id).await;
@@ -895,11 +903,11 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         None
     };
     let (db, groups) = (&mut profile.db, &profile.groups);
-    let start: Option<i64> = db
+    let start: Option<(i64, Option<Vec<u8>>)> = db
         .query_row(
-            "SELECT start FROM bot_starts WHERE scope=? AND bot=?",
+            "SELECT start,place FROM bot_starts WHERE scope=? AND bot=?",
             params![req.group_id, bot],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     let mut conn = BotConn::open(groups, &req.group_id, &key).await?;
@@ -912,34 +920,52 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         };
         conn.finish().await;
         let inserted = db.execute(
-            "INSERT INTO bot_starts(scope,bot,start) VALUES(?,?,?)",
-            params![req.group_id, bot, i64::try_from(head).map_err(|_| STORAGE)?],
+            "INSERT INTO bot_starts(scope,bot,start,place) VALUES(?,?,?,?)",
+            params![
+                req.group_id,
+                bot,
+                i64::try_from(head.cursor).map_err(|_| STORAGE)?,
+                head.encode()
+            ],
         )?;
         if inserted != 1 {
             return Err(crate::FULL);
         }
         return Ok(
-            json!({"groupId":req.group_id,"botId":req.bot_id,"start":head.to_string(),
-            "head":head.to_string(),"mentions":[]}),
+            json!({"groupId":req.group_id,"botId":req.bot_id,"start":head.cursor.to_string(),
+            "head":head.cursor.to_string(),"place":hex::encode(head.encode()),"mentions":[]}),
         );
     };
-    let start = u64::try_from(start).map_err(|_| STORAGE)?;
-    let after = after.unwrap_or(start).max(start);
+    let start = match start {
+        (_, Some(raw)) => Place::decode(&raw).map_err(|_| STORAGE)?,
+        (start, None) => Place::from(u64::try_from(start).map_err(|_| STORAGE)?),
+    };
+    // A place with names was given out here, so not before the start.
+    let after = after.filter(|a| !a.runs.is_empty() || a.cursor > start.cursor);
+    let mut after = after.unwrap_or_else(|| start.clone());
+    // A copy that the server was restored from may end between the two.
+    after.runs.extend(&start.runs);
     let page = loop {
-        match conn.client().mentions(after, req.bots).await {
+        match conn.client().mentions(after.clone(), req.bots).await {
             Ok(answer) => break answer,
             Err(e) => conn = conn.again(groups, &req.group_id, &key, e).await?,
         }
     };
     let page_of = |rows: &[Value]| {
-        json!({"groupId":req.group_id,"botId":req.bot_id,"start":start.to_string(),
-            "head":page.head.to_string(),"mentions":rows})
+        let mut out = json!({"groupId":req.group_id,"botId":req.bot_id,
+            "start":start.cursor.to_string(),"head":page.head.cursor.to_string(),
+            "place":hex::encode(page.head.encode()),"mentions":rows});
+        if page.reset {
+            out["reset"] = json!(true);
+        }
+        out
     };
     // One reply frame holds at most FRAME bytes: the longest oldest-first
     // prefix that fits. The caller reads on after its last cursor.
     let mut rows = Vec::with_capacity(page.rows.len());
     for m in &page.rows {
         let mut row = asked(m, &personal);
+        row["place"] = json!(hex::encode(page.place(m).encode()));
         if let Ok(said) = &m.post.said {
             // The whole words, also of a long message, unless they are too
             // long for any reply frame.

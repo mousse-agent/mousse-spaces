@@ -121,9 +121,9 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .acknowledge()
         .await
         .unwrap();
-    let seen = bot.mentions(start, false).await.unwrap().rows;
+    let seen = bot.mentions(start.clone(), false).await.unwrap().rows;
     assert_eq!(seen.len(), 1);
-    assert!(seen[0].cursor > start);
+    assert!(seen[0].cursor > start.cursor);
     assert_eq!(seen[0].post.id(), ask.id());
 
     // A reply where nobody asked is denied, even with the right saved.
@@ -160,7 +160,7 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
     let after = bot.mentions(seen[0].cursor, false).await.unwrap();
     assert!(after.rows.is_empty());
     // The head counts Notes's invocation too.
-    assert_eq!(after.head, again[0].cursor);
+    assert_eq!(after.head.cursor, again[0].cursor);
 
     // A reply that names Notes, rebuilt from its outline after a lost
     // acknowledgement, keeps its mentions and invokes Notes once.
@@ -784,7 +784,7 @@ async fn a_bot_asked_in_replies_answers_there_and_not_once_it_is_removed() {
         .mentions(asked[0].cursor, false)
         .await
         .unwrap();
-    assert!(left.rows.is_empty() && left.head > asked[0].cursor);
+    assert!(left.rows.is_empty() && left.head.cursor > asked[0].cursor);
     g.server.shutdown().await;
 }
 

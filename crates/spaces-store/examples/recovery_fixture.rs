@@ -112,7 +112,7 @@ fn bot_proof(group: Id, key: &SoftwareKey) -> Result<Proof, Fail> {
 /// Whether the person who asked `bot` in message `id` may.
 fn may_ask(bot: &BotSession<'_>, id: Id) -> Option<bool> {
     let ask = Ask {
-        after: 0,
+        after: Default::default(),
         limit: 12,
         bots: false,
     };

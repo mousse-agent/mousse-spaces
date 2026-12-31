@@ -287,7 +287,7 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
     // The bots find the questions they were asked, by people and by a bot,
     // under the cursors they know.
     let ask = Ask {
-        after: 0,
+        after: Default::default(),
         limit: 12,
         bots: true,
     };
@@ -299,7 +299,7 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
     };
     assert_eq!(asked(BUILD), [(2, 5, None), (4, 10, None)]);
     assert_eq!(asked(NOTES), [(3, 6, Some(5)), (5, 10, None)]);
-    assert_eq!(feed(NOTES).head, u64::from(old_head));
+    assert_eq!(feed(NOTES).head.cursor, u64::from(old_head));
 
     // Jo's read place, the file Mina hadn't sent yet, and the private reply.
     assert_eq!(

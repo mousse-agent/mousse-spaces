@@ -516,37 +516,129 @@ async fn long_words_are_missing_only_live() {
     stopped(running).await;
 }
 
-/// A server that starts again from a copy: the device is told to read again,
-/// and what it removed since that copy is removed again.
+/// The bot that runs on Mina's device in [`a_restored_server_costs_nobody_a_message`].
+struct Runner {
+    bot: Value,
+    place: Option<Value>,
+}
+impl Runner {
+    /// Answer whoever asks after the place it kept. What they asked.
+    async fn turn(&mut self, on: &mut Person) -> Vec<Value> {
+        let mut ask = json!({"groupId": on.handle, "botId": self.bot});
+        if let Some(place) = &self.place {
+            ask["after"] = place.clone();
+        }
+        let ask = ask.to_string();
+        let page = on.profile.request(Operation::BotsMentions, &ask).await;
+        let page = page.unwrap();
+        self.place.get_or_insert(page["place"].clone());
+        let mut asked = Vec::new();
+        for row in page["mentions"].as_array().unwrap() {
+            let id = row["messageId"].as_str().unwrap();
+            let reply = json!({"groupId": on.handle, "botId": self.bot, "opId": id,
+                "channelId": row["channelId"], "replyTo": id, "version": row["version"],
+                "text": "Yes."})
+            .to_string();
+            let sent = on.profile.request(Operation::BotsReply, &reply);
+            assert!(sent.await.unwrap()["messageId"].is_string());
+            self.place = Some(row["place"].clone());
+            asked.push(row["text"].clone());
+        }
+        asked
+    }
+}
+
+/// A server starts again from a copy of its file that is some messages old,
+/// and the same devices and the same bot come back to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_removal_goes_again_to_a_server_restored_from_a_copy() {
+async fn a_restored_server_costs_nobody_a_message() {
     let room = Room::new();
     let running = room.serve(room.data.path(), None).await;
     let endpoint = running.0.clone();
     let at = endpoint.address.loopback();
     let mut mina = room.person(&endpoint, MINA).await;
+    let mut jo = room.person(&endpoint, JO).await;
+    let register = json!({"groupId": mina.handle, "opId": "bot", "expectedRevision": "2",
+        "name": "Notes"})
+    .to_string();
+    let made = mina.profile.request(Operation::BotsRegister, &register);
+    let bot = made.await.unwrap()["botId"].clone();
+    let on = json!({"groupId": mina.handle, "botId": bot}).to_string();
+    let read = mina.profile.request(Operation::RightsRead, &on).await;
+    let everyone = json!({"groupId": mina.handle, "opId": "right", "botId": bot,
+        "expectedVersion": read.unwrap()["version"], "abilities": [{"abilityId": "answer", "version": 1,
+            "to": [{"kind": "everyone"}]}]})
+    .to_string();
+    let saved = mina.profile.request(Operation::RightsSave, &everyone);
+    assert_eq!(saved.await.unwrap()["set"], true);
+    let named = json!({"mentions": [bot]});
+    let mut notes = Runner { bot, place: None };
+    mina.says("Before it was set up", named.clone()).await;
+    assert!(notes.turn(&mut mina).await.is_empty());
+    mina.says("One?", named.clone()).await;
+    assert_eq!(notes.turn(&mut mina).await, ["One?"]);
     let kept = mina.says("Kept", json!({})).await["messageId"].clone();
     let slip = mina.says("By mistake", json!({})).await["messageId"].clone();
+    let other = jo.says("By mistake too", json!({})).await["messageId"].clone();
+    let both = jo.says("Seen by Mina", json!({})).await["messageId"].clone();
+    let (now, watch) = mina.watch(None).await;
+    // Mina's app ends right after a removal, before it kept a later place.
+    let early = now["place"].clone();
+    drop(watch);
     stopped(running).await;
     let copy = tempfile::tempdir().unwrap();
     copy_into(room.data.path(), copy.path());
 
+    // What the copy doesn't have.
     let running = room.serve(room.data.path(), at).await;
     let remove = json!({"messageId": slip, "opId": op(1), "createdAt": 1000});
     mina.ask(Operation::MessagesRemove, remove).await.unwrap();
-    mina.says("Later", json!({})).await;
-    let (_, mut watch) = mina.watch(None).await;
-    mina.says("Last", json!({})).await;
-    let place = told(&mut watch).await["place"].clone();
+    for (id, n) in [(&other, 2), (&both, 3)] {
+        let remove = json!({"messageId": id, "opId": op(n), "createdAt": 1000});
+        jo.ask(Operation::MessagesRemove, remove).await.unwrap();
+    }
+    for text in ["Two?", "Three?"] {
+        mina.says(text, named.clone()).await;
+    }
+    assert_eq!(notes.turn(&mut mina).await, ["Two?", "Three?"]);
+    jo.ask(Operation::Open, json!({})).await.unwrap();
+    assert_eq!(jo.unread().await.0, 0);
+    let (now, watch) = jo.watch(None).await;
+    let late = now["place"].clone();
     drop(watch);
     stopped(running).await;
 
     let running = room.serve(copy.path(), at).await;
     assert_eq!(mina.message(&slip).await["text"], "By mistake");
-    let (reply, watch) = mina.watch(Some(&place)).await;
-    assert_eq!(reply["reset"], true);
+    let (reply, watch) = mina.watch(Some(&early)).await;
+    assert!(reply.get("reset").is_none(), "nothing tells Mina's app");
     assert!(mina.message(&slip).await.get("removed").is_some());
     assert_eq!(mina.message(&kept).await["text"], "Kept");
+    drop(watch);
+
+    let remove = json!({"messageId": both, "opId": op(4), "createdAt": 1000});
+    mina.ask(Operation::MessagesRemove, remove).await.unwrap();
+    let (reply, watch) = jo.watch(Some(&late)).await;
+    assert_eq!(reply["reset"], true);
+    assert!(jo.message(&other).await.get("removed").is_some());
+    // Numbered as the server counts now, or each later watch looked again.
+    for id in [&other, &both] {
+        let raw = hex::decode(id.as_str().unwrap()).unwrap();
+        let kept = "SELECT clock FROM removals WHERE message=? AND NOT again";
+        let kept: i64 = (jo.profile.db)
+            .query_row(kept, [raw], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jo.message(id).await["clock"], kept.to_string());
+    }
+    assert!(notes.turn(&mut mina).await.is_empty());
+    let unread = jo.unread().await.0.as_u64().unwrap();
+    mina.says("Four?", named.clone()).await;
+    mina.says("Five", json!({})).await;
+    assert_eq!(jo.unread().await.0, unread + 2);
+    assert_eq!(notes.turn(&mut mina).await, ["Four?"]);
+    mina.says("Six?", named).await;
+    assert_eq!(notes.turn(&mut mina).await, ["Six?"]);
+    assert!(notes.turn(&mut mina).await.is_empty());
     drop(watch);
     stopped(running).await;
 }

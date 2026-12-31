@@ -3,11 +3,12 @@ use super::*;
 use spaces_core::{
     rights::AnswerRight,
     wire::{
-        bots::{Ask, Asked, Reply},
+        bots::{Ask, Asked, Feed, Place, Reply},
         messages::Question,
         Challenge, Frame, Login, Proof,
     },
 };
+use std::path::PathBuf;
 
 const NOTES: u8 = 11;
 
@@ -79,15 +80,18 @@ impl Bots {
         let proof = Proof::verify(&frame, challenge, 1).unwrap();
         f(self.store.bot(&proof).unwrap())
     }
-    /// What asks bot `n`, other bots too: each question's first ID byte.
-    fn asked(&self, n: u8) -> Vec<Asked> {
+    /// What asks bot `n` after a place, other bots too.
+    fn feed(&self, n: u8, after: Place) -> Feed {
         let ask = Ask {
-            after: 0,
+            after,
             limit: 12,
             bots: true,
         };
         let feed = self.as_bot(n, |bot| bot.feed(&ask, ROOM, self.now.get()));
-        feed.unwrap().rows
+        feed.unwrap()
+    }
+    fn asked(&self, n: u8) -> Vec<Asked> {
+        self.feed(n, Place::default()).rows
     }
     /// Bot `n` says `id`, naming these bots, in the replies of `parent`.
     fn posts(
@@ -403,4 +407,56 @@ fn an_expired_question_is_answered_no_more() {
     assert!(is_removed(a.answers(BUILD, 2, &to(1, None))));
     a.says(JO, 3, "Later", With::default());
     assert!(is_removed(a.answers(BUILD, 2, &to(1, None))));
+}
+
+/// A server goes on from a copy of its file, and the bot comes back with the
+/// place it has. In between the server was started many times, with a question
+/// in each run, more than a place names.
+#[test]
+fn a_bot_goes_on_from_the_last_question_that_a_copy_has() {
+    const RUNS: u8 = 60;
+    let mut b = bots();
+    let copies = tempfile::tempdir().unwrap();
+    let copy = |id: u8| copies.path().join(id.to_string());
+    let restart = |b: Bots, meanwhile: &dyn Fn(PathBuf)| Bots {
+        a: b.a.restart(meanwhile),
+        ..b
+    };
+    for id in 1..=RUNS {
+        b = restart(b, &|file| {
+            std::fs::copy(file, copy(id)).unwrap();
+        });
+        b.question(id, vec![b.build]);
+    }
+    let place = b.feed(BUILD, Place::default()).head;
+    assert_eq!(place.cursor, RUNS.into());
+    assert!(place.runs.len() < RUNS.into());
+    b = restart(b, &|_| ());
+    let on = b.feed(BUILD, place.clone());
+    assert_eq!((on.rows.len(), on.reset), (0, false), "a start alone");
+
+    // The copy ends right before this question, and has these that the bot
+    // had: none, or since the last run that is named and both know.
+    for (id, had) in [(RUNS, 0), (RUNS - 1, 0), (45, 0), (40, 11), (28, 27)] {
+        b = restart(b, &|file| {
+            let new = file.with_extension("new");
+            std::fs::copy(copy(id), &new).unwrap();
+            std::fs::rename(new, file).unwrap();
+        });
+        assert!(b.feed(BUILD, place.clone()).reset);
+        b.question(100, vec![b.build]);
+        let (mut at, mut told) = (place.clone(), Vec::new());
+        loop {
+            let feed = b.feed(BUILD, at);
+            let Some(last) = feed.rows.last() else {
+                break;
+            };
+            at = Place {
+                cursor: last.cursor,
+                runs: feed.head.runs,
+            };
+            told.extend(feed.rows.iter().map(|r| r.question.id[0]));
+        }
+        assert_eq!((told.pop(), told.len()), (Some(100), had), "{id}");
+    }
 }

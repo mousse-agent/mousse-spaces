@@ -592,7 +592,7 @@ three requests of its own (`crates/spaces-core/src/wire/bots.rs`):
 
 | Request | What it does |
 | --- | --- |
-| `mentions` | The questions to this bot after a cursor, each as it stands now: people's, and with key 3 set also other bots', each with the ID of its root, the person's message the chain began with. A question that was removed, or no longer names the bot, is left out. |
+| `mentions` | The questions to this bot after a place, each as it stands now: people's, and with key 3 set also other bots', each with the ID of its root, the person's message the chain began with. A question that was removed, or no longer names the bot, is left out. |
 | `send` | Its reply. Key 3 is the question and key 6 the version of the words it read, of the root's words if a bot asked. Key 7 is the first message of the same answer, for the later ones. |
 | `question.check` | Right before the bot does something outside the Group: whether its reply would be taken now. Same keys as the reply, and only for the newest words. |
 
@@ -608,6 +608,11 @@ The server notes the version a check passed with. The answer to it is taken
 even when the words change afterwards, because the act is done. The bot's
 message then says that its question changed.
 
+A bot's place in its questions names runs of the server too: the last ones,
+and fewer the further back they are. A server restored from a copy goes on
+after the last question that the place and the copy both have, and says so
+(`reset`), since the numbers after it are given out once more.
+
 An edit starts no bot. A bot that an edit takes out of a question stays out.
 Who was asked under a root stays known when the reply that asked is removed,
 so no bot runs twice.
@@ -617,7 +622,9 @@ so no bot runs twice.
 A build raises an older Group file to its own format when it first opens it,
 in one transaction. If that fails, the file is as it was. No older build opens
 the file afterwards (`user_version` + 16 for each format), so keep a copy of
-the data folder if you may want to go back to an older version.
+the data folder if you may want to go back to an older version. The first
+hosted server didn't look at that number, so a hosted Group's file also gets
+another `application_id` (`0x4d535448`) with the format of replies and changes.
 
 ### Invitation retirement across versions
 

@@ -10,7 +10,7 @@ use crate::{
     changes,
     current::{self, counter},
     exchange::Extra,
-    retention, rights,
+    retention, rights, stream,
     view::revision,
     Connection, Error, Id, Principal, Result, Service, Session,
 };
@@ -239,17 +239,14 @@ impl BotSession<'_> {
 
     /// Questions to this bot after `ask.after`, oldest first, in channels it
     /// reads now, each as it stands now and at most `room` bytes of them. One
-    /// that was removed or no longer names it is left out.
+    /// that was removed or no longer names it is left out. A server restored
+    /// from a copy goes on after the last question that both have.
     pub fn feed(&self, ask: &Ask, room: usize, now: u64) -> Result<Feed> {
         self.0.transaction(Deferred, |db, actor| {
             let Principal::Bot(bot) = actor else {
                 return Err(Denied.into());
             };
-            let head = db.query_row(
-                "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='mentions'),0)",
-                [],
-                |r| r.get(0),
-            )?;
+            let after = stream::shared(db, &ask.after)?;
             let channels = actor
                 .channels(db)?
                 .into_iter()
@@ -263,10 +260,13 @@ impl BotSession<'_> {
                  WHERE x.bot=?1 AND x.seq>?2 AND NOT x.dropped AND (?3 OR x.caller IS NULL)
                     AND NOT m.removed AND NOT r.removed ORDER BY x.seq",
             )?;
-            let mut rows = q.query(params![bot, current::integer(ask.after)?, ask.bots])?;
+            let mut rows = q.query(params![bot, current::integer(after)?, ask.bots])?;
             let mut out: Vec<Asked> = Vec::new();
             let mut left = room;
-            while let Some(r) = rows.next()? {
+            while (out.len() as u64) < ask.limit {
+                let Some(r) = rows.next()? else {
+                    break;
+                };
                 let channel: Id = r.get(5)?;
                 let first = counter(r.get(8)?)?;
                 let Some(&floor) = channels.get(&channel).filter(|floor| first > **floor) else {
@@ -290,13 +290,11 @@ impl BotSession<'_> {
                     allowed: rights::may_ask_from(db, bot, channel, caller, asker, member)?,
                     answered: r.get(4)?,
                 });
-                if out.len() as u64 == ask.limit {
-                    break;
-                }
             }
             Ok(Feed {
-                head: counter(head)?,
+                head: stream::questions(db)?,
                 rows: out,
+                reset: after < ask.after.cursor,
             })
         })
     }
@@ -531,11 +529,14 @@ pub(crate) fn ask(
     caller: Option<Id>,
 ) -> Result<()> {
     for bot in bots {
-        db.execute(
+        let new = db.execute(
             "INSERT INTO mentions(message,bot,root,caller) VALUES(?,?,?,?)
              ON CONFLICT DO NOTHING",
             params![message, bot, root, caller],
         )?;
+        if new == 1 {
+            stream::asked(db)?;
+        }
     }
     Ok(())
 }

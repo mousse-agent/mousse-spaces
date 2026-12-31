@@ -2508,7 +2508,7 @@ async fn a_bots_desktop_answers_the_words_that_stand() {
     let seen = row(&mut p);
     let (_, mut post) = writer.posts(channel, &[ask.id()]).await.unwrap();
     let post = post.remove(0);
-    let want = json!({"cursor":seen["cursor"],"channelId":hex::encode(channel),
+    let want = json!({"cursor":seen["cursor"],"place":seen["place"],"channelId":hex::encode(channel),
         "messageId":hex::encode(ask.id()),"memberId":hex::encode(me),"sequence":"2",
         "text":"Print it","version":"0","parentId":hex::encode(topic.id()),
         "people":[hex::encode(me)],"allowed":true,
@@ -10299,6 +10299,59 @@ async fn a_watch_answers_first_and_then_does_what_it_owes() {
     let told = events_until(&mut p, |e| e["reason"] == "uncapped").pop();
     assert_eq!(told.unwrap()["uncapped"], both);
 
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Only an older copy of the server has a removed message back, and a watch
+/// from no place can't tell. It looks at all of them in one request, after
+/// its answer, and sends no removal that is still in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_from_no_place_sends_no_removal_that_is_still_in() {
+    let root = tempfile::tempdir().unwrap();
+    let g = atlas_with_jo(root.path());
+    let store = Service::open(root.path()).unwrap();
+    let (e, stop, task, relay) = serve_relayed(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let general = hex::encode(g.general);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let slips: Vec<Value> = (0..5)
+        .map(|n| {
+            let send = json!({"groupId":handle,"channelId":general,"text":"By mistake",
+                "clientMessageId":format!("m-{n}"),"mentions":[]});
+            p.call("groups.send", &send)["result"]["messageId"].clone()
+        })
+        .collect();
+    // The answers before that of a new watch, and what comes after it.
+    let watch = json!({"groupId":handle,"channelIds":[general]});
+    let asked = async |p: &mut Pipe| {
+        relay.quiet().await;
+        let before = relay.answers();
+        let watched = reply_past_events(p, "groups.watch", &watch);
+        assert!(watched["result"].is_object(), "{watched}");
+        let answered = relay.answers();
+        relay.quiet().await;
+        (answered - before, relay.answers() - answered)
+    };
+    // Whatever a first watch does once is done before counting.
+    asked(&mut p).await;
+    let (first, after) = asked(&mut p).await;
+    for (n, id) in slips.iter().enumerate() {
+        let remove = json!({"groupId":handle,"channelId":general,"messageId":id,
+            "opId":hex::encode([n as u8 + 1; 16]),"createdAt":1000});
+        let removed = reply_past_events(&mut p, "groups.messages.remove", &remove);
+        assert_eq!(removed["result"]["state"], "saved", "{removed}");
+    }
+    for _ in 0..2 {
+        assert_eq!(asked(&mut p).await, (first, after + 1));
+    }
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

@@ -12,7 +12,10 @@ use crate::{
     read_state, retention, unread, Connection, Error, Id, Principal, Result, Session,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior::Deferred};
-use spaces_core::wire::messages::{Changes, Place, Read, Watched};
+use spaces_core::wire::{
+    bots,
+    messages::{Changes, Place, Read, Watched},
+};
 
 /// Name this opening of a Group's file, for as long as it is open.
 pub(crate) fn name_run(db: &Connection) -> Result<()> {
@@ -21,12 +24,16 @@ pub(crate) fn name_run(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Start the clock of every channel of an older file, so a device can tell it
-/// from a copy that is upgraded again.
+/// Start the clock of every channel of an older file, and a run for the bots'
+/// questions, so a device can tell it from a copy that is upgraded again.
 pub(crate) fn start(db: &Connection) -> Result<()> {
     db.execute_batch(
         "INSERT INTO channel_clock SELECT id,1 FROM channels;
          INSERT INTO channel_runs SELECT c.id,r.name,1 FROM channels c,temp.run r;",
+    )?;
+    db.execute(
+        "INSERT INTO mention_runs(run,seq) SELECT name,?+1 FROM temp.run",
+        [integer(asked_head(db)?)?],
     )?;
     Ok(())
 }
@@ -100,6 +107,57 @@ fn known(db: &Connection, channel: Id, place: Place) -> Result<bool> {
         .query_row(params![channel, run], |r| r.get(0))
         .optional()?;
     Ok(last.is_some_and(|last| integer(place.clock).is_ok_and(|clock| clock <= last)))
+}
+
+/// Note who gave out the number of the question to a bot that was just stored.
+pub(crate) fn asked(db: &Connection) -> Result<()> {
+    db.execute(
+        "INSERT INTO mention_runs(run,seq) SELECT name,last_insert_rowid() FROM temp.run
+         WHERE true ON CONFLICT(run) DO NOTHING",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Where the list of questions to bots is now. It names the last runs, and of
+/// those before them fewer the further back they are.
+pub(crate) fn questions(db: &Connection) -> Result<bots::Place> {
+    let mut run = db.prepare_cached("SELECT run FROM mention_runs WHERE n=?")?;
+    let newest: Option<i64> = db.query_row("SELECT max(n) FROM mention_runs", [], |r| r.get(0))?;
+    let mut place = bots::Place::from(asked_head(db)?);
+    let mut back = 0;
+    while let Some(n) = newest.map(|n| n - back).filter(|n| *n > 0) {
+        place.runs.push(run.query_row([n], |r| r.get(0))?);
+        back = if back < 16 { back + 1 } else { back * 2 };
+    }
+    Ok(place)
+}
+
+fn asked_head(db: &Connection) -> Result<u64> {
+    let head = "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='mentions'),0)";
+    counter(db.query_row(head, [], |r| r.get(0))?)
+}
+
+/// The last question of `place` that this server has too: where the newest run
+/// that both know ended here. Before all runs the numbers are the same. A
+/// place without names is taken as it is.
+pub(crate) fn shared(db: &Connection, place: &bots::Place) -> Result<u64> {
+    let head = asked_head(db)?;
+    if place.runs.is_empty() {
+        return Ok(place.cursor.min(head));
+    }
+    let head = integer(head)?;
+    let first = "SELECT coalesce(min(seq)-1,?) FROM mention_runs";
+    let mut last: i64 = db.query_row(first, [head], |r| r.get(0))?;
+    let mut end = db.prepare_cached(
+        "SELECT coalesce((SELECT n.seq-1 FROM mention_runs n WHERE n.n=r.n+1),?)
+         FROM mention_runs r WHERE r.run=?",
+    )?;
+    for run in &place.runs {
+        let end = end.query_row(params![head, run], |r| r.get(0)).optional()?;
+        last = last.max(end.unwrap_or(0));
+    }
+    Ok(place.cursor.min(counter(last)?))
 }
 
 /// The newest move of the reader's places in `channel`.
