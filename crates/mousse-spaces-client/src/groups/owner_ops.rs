@@ -414,12 +414,12 @@ fn personal_keys(
 pub(super) async fn general(
     client: &mut spaces_client::Client<'_, crate::profile::Binding>,
 ) -> Result<Id> {
-    let d = client.group_directory().await?;
-    d.channels
-        .iter()
-        .find(|c| c.is_general)
-        .map(|c| c.id)
-        .ok_or(CANNOT_CHECK)
+    general_in(&client.group_directory().await?)
+}
+
+pub(super) fn general_in(d: &spaces_client::GroupDirectory) -> Result<Id> {
+    let general = d.channels.iter().find(|c| c.is_general);
+    general.map(|c| c.id).ok_or(CANNOT_CHECK)
 }
 
 /// Whether this operation's commit changes a request (journal entries and
@@ -528,6 +528,7 @@ pub(super) async fn record_receipt(profile: &mut Profile, input: &str) -> Result
             profile: &mut *profile,
             now,
             found: None,
+            seen: Default::default(),
         };
         let a = source.access(&handle).await?;
         let v = source.view(&handle).await?;
@@ -831,29 +832,46 @@ pub(crate) async fn group_policy(
     handle: &str,
     now: u64,
 ) -> Result<super::policy::PolicyState> {
+    let (state, term, _) = policy_in_term(profile, handle, now).await?;
+    if super::agree::term(&profile.groups, handle).await? != term {
+        return Err(CANNOT_CHECK);
+    }
+    Ok(state)
+}
+
+/// [`group_policy`] with the owner's term it was read in, and the directory
+/// in local mode. It holds only if that is still the term when read again
+/// after this.
+pub(crate) async fn policy_in_term(
+    profile: &mut Profile,
+    handle: &str,
+    now: u64,
+) -> Result<(
+    super::policy::PolicyState,
+    u64,
+    Option<spaces_client::GroupDirectory>,
+)> {
     use super::policy::PolicySource;
     // The owner's term, read on both sides of the policy read, as agree does:
     // the agreements a card list carries are judged in it.
-    let before = super::agree::term(&profile.groups, handle).await?;
-    let (mut state, reader) = {
+    let (mut state, reader, seen) = {
         let mut source = super::policy_local::GroupSource {
             profile: &mut *profile,
             now,
             found: None,
+            seen: Default::default(),
         };
         let access = source.access(handle).await?;
         let view = source.view(handle).await?;
         let state = super::policy::build(handle, &access, &view, now)?;
-        (state, access.reader.stay)
+        (state, access.reader.stay, source.seen)
     };
-    if super::agree::term(&profile.groups, handle).await? != before {
-        return Err(CANNOT_CHECK);
-    }
-    super::agree::in_term(&mut state, before);
+    let term = seen.term.ok_or(CANNOT_CHECK)?;
+    super::agree::in_term(&mut state, term);
     // After a transfer, a grant holds only once its owner agreed to the new
     // owner's term: their committed answers count here as in agree.
     super::agree::settle_terms(profile, handle, &mut state, &reader).await?;
-    Ok(state)
+    Ok((state, term, seen.directory))
 }
 
 /// `groups.approvals.*`: profile-routed, with no `groupId`. Each Group the

@@ -964,6 +964,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 profile,
                 now,
                 found: None,
+                seen: Default::default(),
             };
             {
                 let source = &mut source;
@@ -1020,6 +1021,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 profile,
                 now,
                 found: None,
+                seen: Default::default(),
             };
             if op == Operation::OwnerCurrent {
                 {

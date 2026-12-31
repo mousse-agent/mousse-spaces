@@ -7,7 +7,7 @@
 use super::{connect, Channel};
 use crate::{object, profile::fixed, profile::Profile, Result, INVALID};
 use serde_json::{json, Value};
-use spaces_client::{ChannelInfo, Client, Error, GroupDirectory};
+use spaces_client::{Ahead, ChannelInfo, Client, Error, GroupDirectory};
 use spaces_core::Id;
 use std::collections::BTreeMap;
 
@@ -28,6 +28,9 @@ async fn read(
     client: &mut Client<'_, crate::profile::Binding>,
     channel: Id,
 ) -> spaces_client::Result<(GroupDirectory, ChannelInfo)> {
+    client
+        .read_ahead(&[Ahead::Directory, Ahead::Channel(channel)])
+        .await;
     let directory = client.group_directory().await?;
     let info = client.channel_info(channel).await?;
     Ok((directory, info))
