@@ -296,6 +296,7 @@ fn reads(kind: &str) -> bool {
         "approval.lookup"
             | "body.read"
             | "bot.keys"
+            | "bot.limits.read"
             | "bot.pending"
             | "channel.info"
             | "channel.list"

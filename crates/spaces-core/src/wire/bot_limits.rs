@@ -87,7 +87,11 @@ impl BotLimits {
 
     /// A reply may hold any number of limits: one per bot of the caller.
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let mut f = Fields::decode(raw)?;
+        Self::from_fields(Fields::decode(raw)?)
+    }
+
+    /// [`Self::decode`] of a reply already read into fields.
+    pub fn from_fields(mut f: Fields) -> Result<Self> {
         let version = count(&mut f, 1)?;
         let limits = read(&mut f, 2, usize::MAX)?;
         f.finish()?;

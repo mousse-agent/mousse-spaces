@@ -1212,7 +1212,27 @@ pub struct CommandInFlight<'s> {
 }
 
 impl CommandInFlight<'_> {
+    /// The reply to a `bot.limits.set`: the owner's limits version after
+    /// it, the expected one when nothing changed or one more.
+    pub async fn limits_version(self) -> Result<u64> {
+        let Action::SetBotLimits { expected, .. } = self.command.action else {
+            return Err(Error::Invalid);
+        };
+        let mut f = self.transport.read(self.request, "ok").await?;
+        let version = count(&mut f, 1)?;
+        f.finish()?;
+        if version != expected && expected.checked_add(1) != Some(version) {
+            return Err(Error::Invalid);
+        }
+        Ok(version)
+    }
+
     pub async fn acknowledge(self) -> Result<Option<Id>> {
+        // A bot limits set is personal: it answers the owner's limits version.
+        if matches!(self.command.action, Action::SetBotLimits { .. }) {
+            self.limits_version().await?;
+            return Ok(None);
+        }
         let mut f = self.transport.read(self.request, "ok").await?;
         // A mute is personal and leaves the Group revision unchanged.
         if let Action::Mute { channel, muted } = self.command.action {
@@ -1387,6 +1407,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         expected: u64,
         mut action: Action,
     ) -> Result<PreparedCommand> {
+        // Never send a limits set to a server that did not echo
+        // `bot-limits-v1`: it could not keep it.
+        if matches!(action, Action::SetBotLimits { .. }) && !self.transport.server_bot_limits {
+            return Err(Error::UpdateRequired);
+        }
         // Before this client heard a version, a newer one than the last is not
         // known to be wrong. The server checks it in any case.
         if expected < self.revision || (self.current && expected != self.revision) {
@@ -1469,6 +1494,25 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         saved: &PreparedCommand,
     ) -> Result<CommandInFlight<'_>> {
         self.send_command("command", saved).await
+    }
+
+    /// Send a prepared `bot.limits.set` (`bot-limits-v1`) and read the
+    /// owner's limits version after it. A resend of the same record answers
+    /// from the server's receipt.
+    pub async fn set_bot_limits(&mut self, saved: &PreparedCommand) -> Result<u64> {
+        self.send_command("command", saved)
+            .await?
+            .limits_version()
+            .await
+    }
+
+    /// The limits version a committed `bot.limits.set` answered, even after
+    /// its signature expired. Never executes a missing command.
+    pub async fn bot_limits_status(&mut self, saved: &PreparedCommand) -> Result<u64> {
+        self.send_command("status", saved)
+            .await?
+            .limits_version()
+            .await
     }
 
     /// Read an authorized receipt even after expiry. Never executes a missing command.
@@ -1609,6 +1653,21 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 });
             }
         }
+    }
+
+    /// Whether the server keeps bot limits (`bot-limits-v1`).
+    pub fn supports_bot_limits(&self) -> bool {
+        self.transport.server_bot_limits
+    }
+
+    /// The limits of this member's own bots and their limits version
+    /// (`bot.limits.read`). Only where the server echoed `bot-limits-v1`.
+    pub async fn bot_limits(&mut self) -> Result<wire::bot_limits::BotLimits> {
+        if !self.transport.server_bot_limits {
+            return Err(Error::UpdateRequired);
+        }
+        let f = self.ask(wire::bot_limits::READ, pack(vec![])).await?;
+        Ok(wire::bot_limits::BotLimits::from_fields(f)?)
     }
 
     /// A bot's answer right, as this member may see it.
