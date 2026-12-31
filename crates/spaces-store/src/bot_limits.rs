@@ -180,6 +180,9 @@ pub(crate) const SIGNER_TABLES: [&str; 2] = ["bot_limit_receipts", "bot_limit_re
 impl Session<'_> {
     /// The limits of the caller's own bots, by bot, and their limits
     /// version. Only a device of theirs reads them; a bot key is denied.
+    /// Only bots the owner can still set a limit on are listed: a bot
+    /// disabled with its runner device keeps its row, which still applies
+    /// should it run again, but is not shown.
     pub fn bot_limits(&self) -> Result<(u64, Vec<BotLimit>)> {
         self.transaction(TransactionBehavior::Deferred, |db, actor| {
             let Principal::Person { id, .. } = actor else {
@@ -193,9 +196,13 @@ impl Session<'_> {
                 )?;
                 let mut rows = q.query([id])?;
                 while let Some(r) = rows.next()? {
+                    let bot: Id = r.get(0)?;
+                    if !owned(db, bot, id)? {
+                        continue;
+                    }
                     let raw: Vec<u8> = r.get(1)?;
                     limits.push(BotLimit {
-                        bot: r.get(0)?,
+                        bot,
                         may_ask: split(&raw)?,
                     });
                 }

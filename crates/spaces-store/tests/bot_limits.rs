@@ -662,3 +662,75 @@ fn a_limit_goes_with_its_bot_or_its_owner_and_survives_a_restart() {
         .unwrap();
     assert_eq!((version, limits), (1, vec![limit(calc, &[a.build])]));
 }
+
+const PHONE: u8 = 30;
+const HELPER: u8 = 31;
+
+/// Jo's second device, key `n`, approved from Jo's first.
+fn add_device(a: &Atlas, n: u8) -> Id {
+    let challenge = Challenge {
+        client: [1; 32],
+        nonce: [2; 32],
+        expires: 60_000,
+    };
+    let login = Login::AddDevice { member: a.jo };
+    let frame = Frame {
+        kind: login.request_kind().into(),
+        id: [9; 16],
+        group: Some(a.group),
+        body: login.body(&challenge, Some(a.group), [9; 16], &key(n)),
+    };
+    let proof = Proof::verify(&frame, challenge, 10).unwrap();
+    let req = a.store.request_device(&proof, 10).unwrap();
+    a.by(
+        JO,
+        40 + n,
+        ApproveDevice {
+            id: req.id,
+            applicant: key(n).public_key(),
+            now: 10,
+        },
+    )
+    .unwrap()
+    .id
+}
+
+/// A bot disabled with its runner device keeps its limit row, which still
+/// applies should it run again, but is no longer listed, and its owner can
+/// no longer set it.
+#[test]
+fn a_bot_disabled_with_its_runner_device_is_not_listed_and_takes_no_set() {
+    let a = atlas();
+    let phone = add_device(&a, PHONE);
+    let helper = a
+        .by(
+            PHONE,
+            60,
+            RegisterBot {
+                name: "Helper".into(),
+                key: key(HELPER).public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    a.set_limits(
+        JO,
+        a.jo,
+        61,
+        0,
+        &[(helper, vec![a.notes]), (a.build, vec![])],
+    )
+    .unwrap();
+    assert_eq!(a.limits(JO).1.len(), 2);
+    // Revoking the phone disables Helper, which it ran.
+    a.by(JO, 62, RevokeDevice(phone)).unwrap();
+    assert_eq!(a.limits(JO).1, vec![limit(a.build, &[])]);
+    let kept: i64 = a
+        .file()
+        .query_row("SELECT count(*) FROM bot_limits WHERE bot=?", [helper], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(kept, 1);
+    assert!(denied(a.set_limits(JO, a.jo, 63, 1, &[(helper, vec![])])));
+}
