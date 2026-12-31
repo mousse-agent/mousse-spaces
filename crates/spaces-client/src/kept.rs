@@ -361,12 +361,16 @@ impl<'a, K: SpaceSigner + ?Sized> Client<'a, K> {
     /// sent twice. A refusal is an answer.
     pub(crate) async fn ask(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
         if self.transport.unheard() && reads(kind) {
-            match self.transport.exchange_unheard(kind, body.clone()).await {
-                Err(Error::Transport) if self.transport.unheard() => self.sign_in_again().await?,
+            match self.transport.ask_unheard(kind, body.clone()).await {
+                Err(Error::Transport) if self.transport.unheard() => {
+                    let ahead = self.transport.take_ahead();
+                    self.sign_in_again().await?;
+                    self.transport.ask_ahead(ahead).await;
+                }
                 answer => return answer,
             }
         }
-        self.ready().await?.exchange(kind, body, "ok").await
+        self.ready().await?.ask(kind, body).await
     }
 
     /// Hear the server on a kept connection, or sign in on a new one.

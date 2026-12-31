@@ -21,10 +21,12 @@ mod pairing;
 pub mod private;
 mod reactions;
 mod renew;
+pub use ahead::Ahead;
 pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use kept::{Connections, Kept, SignIn, SigningIn};
 pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
+mod ahead;
 mod kept;
 pub mod messages;
 mod transport;
@@ -1309,6 +1311,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Take the version an answer is of. The first one a client hears sets it.
     fn check_revision(&mut self, revision: u64) -> Result<()> {
         if revision < self.revision || (self.current && revision != self.revision) {
+            self.transport.drop_ahead();
             return Err(Error::Stale);
         }
         (self.revision, self.current) = (revision, true);

@@ -235,6 +235,12 @@ only once the server was heard.
 Places made with `Kept::among(&connections)` close together with
 `connections.keep(false)`, and keep nothing until `connections.keep(true)`.
 
+Reads that do not depend on each other's answers take one round trip when
+`client.read_ahead(&[Ahead::Directory, Ahead::Roles])` sends them together
+before they are called in the same order. Each is still a request of its own
+with its own access check. After a refusal, or an answer of another version of
+the Group, nothing sent with it is used.
+
 ### Recovering an administrative command
 
 For a recoverable member operation, call `Client::prepare_command(op, action)`
@@ -452,8 +458,8 @@ When sizing the file descriptor limit (`ulimit -n`, `LimitNOFILE=`), count
 one per socket and allow for each open database and its `-wal` and `-shm`
 files. A device usually has two sockets for each of its Groups: one that
 watches and one kept between requests. An idle one takes about 30 KB of memory. If the system runs out of descriptors, new sockets wait and connected
-devices stay. A socket has no limit on how many requests it sends; it has one
-outstanding request at a time, a 60-second idle timeout and a 5-second write timeout.
+devices stay. A socket has no limit on how many requests it sends; they
+are answered one after another. It has a 60-second idle timeout and a 5-second write timeout.
 A server takes any number of Groups. A Group has no limit on people, bots,
 devices, messages or live invites. A Group can be written in for as long as
 the disk has room, with or without a host policy: the policy is reported,

@@ -60,11 +60,23 @@ impl Heard {
     }
 }
 
+/// A question sent before its answer is asked for ([`Transport::ask_ahead`]).
+struct Sent {
+    /// Empty once nothing may use the answer any more.
+    kind: &'static str,
+    body: Vec<u8>,
+    id: Id,
+    answer: Option<Fields>,
+}
+
 type Socket = WebSocketStream<TlsStream<TcpStream>>;
 pub(crate) struct Transport {
     socket: Socket,
     /// Answers still to come.
     owed: u32,
+    /// Sent ahead and not used yet, in the order sent. The server answers in
+    /// that order.
+    ahead: Vec<Sent>,
     /// An answer was an error, or none came: nothing more is asked here.
     ended: bool,
     /// Taken from [`crate::Kept`], and nothing heard on it since: whether it
@@ -601,6 +613,7 @@ impl Transport {
         Self {
             socket,
             owed: 0,
+            ahead: Vec::new(),
             ended: false,
             unheard: false,
             heard: Heard::now(),
@@ -767,7 +780,16 @@ impl Transport {
         Ok((t, response))
     }
 
+    /// Send a request whose answer is read next.
     pub async fn write(&mut self, kind: &str, id: Id, body: Vec<u8>) -> Result<()> {
+        // What was sent ahead is answered first.
+        self.hear_ahead().await?;
+        let request = self.request(kind, id, body)?;
+        self.owed += 1;
+        self.push(request).await
+    }
+
+    fn request(&self, kind: &str, id: Id, body: Vec<u8>) -> Result<Message> {
         let raw = Frame {
             kind: kind.into(),
             id,
@@ -778,8 +800,7 @@ impl Transport {
         if raw.len() > FRAME || (matches!(kind, "command" | "status") && raw.len() > CONTROL) {
             return Err(Error::Invalid);
         }
-        self.owed += 1;
-        self.push(Message::Binary(raw.into())).await
+        Ok(Message::Binary(raw.into()))
     }
 
     async fn push(&mut self, message: Message) -> Result<()> {
@@ -883,6 +904,7 @@ impl Transport {
     /// Taken for a new request. False when the server has closed it by now:
     /// this computer slept, so its ping never went out.
     pub(crate) fn taken(&mut self) -> bool {
+        self.ahead.clear();
         self.unheard = true;
         self.heard.ago() < IDLE
     }
@@ -894,13 +916,91 @@ impl Transport {
 
     /// Ask on a connection that may be lost: the ping before the request is
     /// answered at once, however long the answer itself takes.
-    pub(crate) async fn exchange_unheard(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
-        let ping = self.socket.feed(Message::Ping(Default::default()));
-        if ping.await.is_err() {
-            self.ended = true;
-            return Err(Error::Transport);
+    pub(crate) async fn ask_unheard(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
+        // Questions sent ahead have one before them already.
+        if self.ahead.is_empty() {
+            self.ping_first().await?;
         }
-        self.exchange(kind, body, "ok").await
+        self.ask(kind, body).await
+    }
+
+    async fn ping_first(&mut self) -> Result<()> {
+        let ping = self.socket.feed(Message::Ping(Default::default()));
+        ping.await.map_err(|_| {
+            self.ended = true;
+            Error::Transport
+        })
+    }
+
+    /// Send reads together, each a request of its own. [`Self::ask`] finds
+    /// the answers. One that is sent and not used yet is not sent again. A
+    /// failure shows when the answer is asked for.
+    pub(crate) async fn ask_ahead(&mut self, mut questions: Vec<(&'static str, Vec<u8>)>) {
+        for sent in &self.ahead {
+            let same = |(kind, body): &(_, _)| *kind == sent.kind && *body == sent.body;
+            if let Some(at) = questions.iter().position(same) {
+                questions.remove(at);
+            }
+        }
+        let sending = timeout(TIMEOUT, async {
+            if self.unheard && self.ahead.is_empty() {
+                self.ping_first().await?;
+            }
+            for (kind, body) in questions {
+                let id = random()?;
+                let request = self.request(kind, id, body.clone())?;
+                let answer = None;
+                self.ahead.push(Sent {
+                    kind,
+                    body,
+                    id,
+                    answer,
+                });
+                self.owed += 1;
+                let fed = self.socket.feed(request).await;
+                fed.map_err(|_| Error::Transport)?;
+            }
+            self.socket.flush().await.map_err(|_| Error::Transport)
+        });
+        self.ended |= !matches!(sending.await, Ok(Ok(())));
+    }
+
+    /// The answer to one read, sent now or ahead.
+    pub(crate) async fn ask(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
+        let same = |a: &Sent| a.kind == kind && a.body == body;
+        let Some(at) = self.ahead.iter().position(same) else {
+            return self.exchange(kind, body, "ok").await;
+        };
+        self.hear_first(at + 1).await?;
+        self.ahead.remove(at).answer.ok_or(Error::Invalid)
+    }
+
+    /// Read every answer to what was sent ahead.
+    pub(crate) async fn hear_ahead(&mut self) -> Result<()> {
+        self.hear_first(self.ahead.len()).await
+    }
+
+    async fn hear_first(&mut self, n: usize) -> Result<()> {
+        for at in 0..n {
+            let Sent { kind, id, .. } = self.ahead[at];
+            if self.ahead[at].answer.is_none() {
+                let limit = Frame::reply_limit(kind);
+                self.ahead[at].answer = Some(self.read_bounded(id, "ok", limit).await?);
+            }
+        }
+        Ok(())
+    }
+
+    /// No answer to what was sent ahead is used any more: one of them was of
+    /// another version. They still come, and are read past.
+    pub(crate) fn drop_ahead(&mut self) {
+        self.ahead.retain(|a| a.answer.is_none());
+        self.ahead.iter_mut().for_each(|a| a.kind = "");
+    }
+
+    /// The questions sent ahead, to send on another connection.
+    pub(crate) fn take_ahead(&mut self) -> Vec<(&'static str, Vec<u8>)> {
+        self.ahead.drain(..).map(|a| (a.kind, a.body)).collect()
     }
 
     /// Hear the server before something that must not be sent twice, unless

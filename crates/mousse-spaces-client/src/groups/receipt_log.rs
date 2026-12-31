@@ -409,12 +409,10 @@ pub(crate) enum Verified {
 
 /// The Group's verified authority now: a stored genesis for this Group,
 /// its owner unchanged, naming Local or Keepers. Anything else is `None`.
-pub(crate) async fn authority(
-    client: &mut spaces_client::Client<'_, crate::profile::Binding>,
-) -> Option<Verified> {
+pub(crate) fn authority(genesis: Option<&spaces_client::GenesisStatus>) -> Option<Verified> {
     use spaces_core::wire::genesis::Authority;
-    match client.genesis_status().await {
-        Ok(Some(g)) if super::authority::owner_verified(&g) => match g.record.authority() {
+    match genesis {
+        Some(g) if super::authority::owner_verified(g) => match g.record.authority() {
             Authority::Local => Some(Verified::Local),
             Authority::Keepers(_) => Some(Verified::Keepers),
             Authority::Unspecified => None,
@@ -485,6 +483,7 @@ impl Ports for Native<'_> {
             profile: &mut *self.profile,
             now,
             found: None,
+            seen: Default::default(),
         };
         Ok(super::policy::state(&mut source, &self.handle).await?.0)
     }

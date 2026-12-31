@@ -8,6 +8,7 @@ use super::{commands, connect, fixed, object, private::Session, Profile};
 use crate::{Failure, Result, INVALID};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use spaces_client::{Ahead, GroupDirectory};
 use spaces_core::{
     rights::AnswerRight,
     wire::{roles::RightRead, Action},
@@ -77,8 +78,11 @@ struct FeaturesRequest {
 
 /// Whether this member is the owner or an admin, read on `client`.
 async fn editor(client: &mut spaces_client::Client<'_, crate::profile::Binding>) -> Result<bool> {
-    let d = client.group_directory().await?;
-    Ok(matches!(d.role.as_str(), "owner" | "admin"))
+    Ok(edits(&client.group_directory().await?))
+}
+
+fn edits(d: &GroupDirectory) -> bool {
+    matches!(d.role.as_str(), "owner" | "admin")
 }
 
 async fn roles_of(profile: &mut Profile, group: &str) -> Result<Value> {
@@ -488,20 +492,49 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     // Approvals need the Group's policy state to verify now; read it before
     // this Group's session holds the profile.
     let now = spaces_client::now()?;
-    let policy_verified = super::owner_ops::group_policy(profile, &req.group_id, now)
-        .await
-        .is_ok();
+    let policy = super::owner_ops::policy_in_term(profile, &req.group_id, now).await;
     let runs = super::owner_ops::runs_personal(&profile.db, &req.group_id);
     let mut client = connect(&profile.groups, &req.group_id).await?;
+    let (term, known) = policy.map_or((None, None), |(_, term, d)| (Some(term), d));
+    // Everything below is decided on these two, read once: the genesis now,
+    // and the policy's directory if the Group is still at its version.
+    let mut ahead = vec![Ahead::Group];
+    if let Some(d) = &known {
+        ahead.push(Ahead::Group);
+        // The last thing asked below, where it is.
+        let general = d.channels.first();
+        let general = general.filter(|_| !super::private::refused(&req.group_id));
+        ahead.extend(general.map(|c| Ahead::Private(c.id)));
+    } else {
+        ahead.push(Ahead::Directory);
+    }
+    client.read_ahead(&ahead).await;
+    let genesis = client.genesis_status().await.ok().flatten();
+    let genesis = genesis.as_ref();
+    let revision = match &known {
+        Some(_) => client.group_info().await.ok().map(|i| i.revision),
+        None => None,
+    };
+    let d = match known {
+        Some(d) if revision == Some(d.settings.revision) => Ok(d),
+        _ => client.group_directory().await,
+    };
+    let d = if client.supports_roles() {
+        Some(d?)
+    } else {
+        d.ok()
+    };
+    // The policy holds only if the owner's term is still the same after it.
+    let policy_verified = term.is_some() && genesis.and_then(|g| g.owner_term) == term;
     let mut methods = vec!["groups.features", "groups.audience"];
     // Only when this Group's server echoed `reactions-v1`.
     if super::reactions::offered(&client) {
         methods.extend(super::reactions::METHODS);
     }
     let mut personal = false;
-    if client.supports_roles() {
+    if let Some(d) = d.as_ref().filter(|_| client.supports_roles()) {
         methods.extend(["groups.roles.list", "groups.rights.read"]);
-        let editor = editor(&mut client).await?;
+        let editor = edits(d);
         if editor {
             methods.extend([
                 "groups.roles.save",
@@ -511,7 +544,7 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         }
         // Personal bots, where this Group's signed genesis supports them.
         // A personal bot's owner saves its rights, editor or not.
-        personal = super::personal_io::offered(&mut client, editor).await;
+        personal = super::personal_io::offered(&client, genesis, editor);
         if personal {
             if !editor {
                 methods.push("groups.rights.save");
@@ -521,7 +554,8 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     }
     // Only when this Group's server echoed `private-v0`. `private` is for the
     // handover warning only; it is left out when not known.
-    let (private, offer) = super::private::features(&mut client, &req.group_id).await?;
+    let (private, offer) =
+        super::private::features(&mut client, &req.group_id, d.as_ref(), genesis).await?;
     let private_offered = !private.is_empty();
     methods.extend(private);
     // Owner-stream methods: a version 2 desktop session (hosted Groups
@@ -540,7 +574,7 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     methods.extend(owner);
     // Requests and approvals: only where this Group's effects can be
     // verified now (a Local or Keepers genesis, the owner stream offered).
-    let authority = super::authority::Authority::of_session(&mut client).await;
+    let authority = super::authority::Authority::of(genesis, client.group(), &client.server_key());
     let requests = super::owner_ops::request_features(
         private_offered,
         client.supports_owner_stream(),
@@ -563,7 +597,7 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     // unchanged. Agreements also need personal bots (and, under keepers, an
     // editor, as `personal_io::offered` decides).
     let stream = private_offered && client.supports_owner_stream();
-    let verified = super::receipt_log::authority(&mut client).await;
+    let verified = super::receipt_log::authority(genesis);
     if stream && verified.is_some() {
         if personal {
             methods.push("groups.rights.agree");
