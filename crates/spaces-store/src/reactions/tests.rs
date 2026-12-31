@@ -226,7 +226,7 @@ fn keeping_the_channel_keeps_the_reactions_and_the_clock() {
 }
 
 #[test]
-fn a_removed_member_takes_all_their_reactions_and_everybody_hears_of_it() {
+fn a_removed_member_takes_all_their_reactions_in_one_change() {
     let a = atlas();
     let t = now();
     let m = a.post(a.general, 10, t);
@@ -236,7 +236,7 @@ fn a_removed_member_takes_all_their_reactions_and_everybody_hears_of_it() {
     a.apply(RemoveMember(a.jo));
     assert_eq!(a.rows(a.jo), 0);
     let left = read(&a.person(1), a.general, m, t);
-    assert!(left.clock > seen.clock);
+    assert_eq!(left.clock, seen.clock + 1, "both go in one change");
     assert_eq!(left.reactions, vec![("👍".into(), vec![a.owner])]);
 }
 
@@ -566,7 +566,7 @@ fn removals_and_re_reactions_reorder_emojis_by_first_reaction() {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         let who = (seed >> 16) as usize % people.len();
         let emoji = emojis[(seed >> 8) as usize % emojis.len()];
-        step(&mut model, who, emoji, (seed >> 24) % 3 > 0);
+        step(&mut model, who, emoji, (seed >> 24) & 3 != 0);
     }
 }
 
