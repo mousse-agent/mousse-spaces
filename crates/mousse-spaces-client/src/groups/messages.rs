@@ -18,7 +18,7 @@ use spaces_core::{
         body::CONTINUATION,
         change::{Reference, State, Words},
         context::Everyone,
-        messages::{At, List, Place, MAX_IDS},
+        messages::{At, List, Place, Watched, MAX_IDS},
         reactions::valid_emoji,
     },
     Id,
@@ -720,9 +720,9 @@ async fn change(
     };
     if removes {
         profile.db.execute(
-            "INSERT OR IGNORE INTO removals(scope,channel,message,record,again)
-             VALUES(?,?,?,?,0)",
-            params![group, channel, id, signed],
+            "INSERT OR REPLACE INTO removals(scope,channel,message,record,clock,again)
+             VALUES(?,?,?,?,?,0)",
+            params![group, channel, id, signed, clock(post.clock)?],
         )?;
     }
     profile.file_checks.signed.remember(group, &post);
@@ -765,15 +765,38 @@ pub(super) async fn react(profile: &mut Profile, input: &str) -> Result<Value> {
     Ok(json!({"groupId": req.group_id, "channelId": req.channel_id, "message": message}))
 }
 
-/// The server of `channels` was restored from a copy: what this device
-/// removed there may be back.
-pub(super) fn restored(profile: &Profile, group: &str, channels: &[Id]) -> Result<()> {
-    for channel in channels {
-        profile.db.execute(
-            "UPDATE removals SET again=1 WHERE scope=? AND channel=?",
-            params![group, channel],
+fn clock(clock: u64) -> Result<i64> {
+    i64::try_from(clock).map_err(|_| INVALID)
+}
+
+/// A watch of a channel goes on from `place`. If the server was restored from
+/// a copy, what this device removed after that place may be back: all of it,
+/// if the app has no place or the server never got to it. In that case the
+/// numbers began again lower, so of what was read only the server's word counts.
+pub(super) fn went_on(
+    profile: &mut Profile,
+    group: &str,
+    place: Option<Place>,
+    on: &Watched,
+) -> Result<()> {
+    let known = place.filter(|_| !on.reset).map(|place| place.clock);
+    let tx = profile.db.transaction()?;
+    tx.execute(
+        "UPDATE removals SET again=1 WHERE scope=? AND channel=? AND clock>?",
+        params![
+            group,
+            on.channel,
+            known.map(clock).transpose()?.unwrap_or(-1)
+        ],
+    )?;
+    if on.reset {
+        tx.execute(
+            "UPDATE positions SET head=? WHERE scope=? AND channel=?",
+            params![clock(on.read.unwrap_or(0))?, group, on.channel],
         )?;
+        super::transfer_scan::drop_channel(&tx, group, &on.channel)?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -792,16 +815,24 @@ pub(super) async fn remove_again(profile: &mut Profile, group: &str) -> Result<(
             return Ok(());
         };
         let mut client = connect(&profile.groups, group).await?;
-        let settled = match client.change(&record, "").await {
+        let removed = match client.change(&record, "").await {
+            Ok(Outcome::Saved(post) | Outcome::Changed(post)) => Some(clock(post.clock)?),
+            // By somebody else.
+            Ok(Outcome::Gone { removed: true, .. }) => None,
             // Not kept there any more, or no longer this person's to remove.
-            Ok(Outcome::Gone { removed: false, .. })
-            | Err(Error::Denied | Error::Conflict | Error::Request) => {
-                "DELETE FROM removals WHERE scope=? AND message=?"
+            Ok(Outcome::Gone { .. }) | Err(Error::Denied | Error::Conflict | Error::Request) => {
+                profile.db.execute(
+                    "DELETE FROM removals WHERE scope=? AND message=?",
+                    params![group, message],
+                )?;
+                continue;
             }
-            Ok(_) => "UPDATE removals SET again=0 WHERE scope=? AND message=?",
             Err(e) => return Err(e.into()),
         };
-        profile.db.execute(settled, params![group, message])?;
+        profile.db.execute(
+            "UPDATE removals SET again=0,clock=coalesce(?,clock) WHERE scope=? AND message=?",
+            params![removed, group, message],
+        )?;
     }
 }
 

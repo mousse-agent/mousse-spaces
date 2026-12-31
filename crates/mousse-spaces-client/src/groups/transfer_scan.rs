@@ -102,7 +102,9 @@ fn progress(db: &Connection, scope: &str, channel: &Id, reader: &Id) -> Result<P
     })
 }
 
-fn drop_channel(db: &Connection, scope: &str, channel: &Id) -> Result<()> {
+/// Forget how far `channel` was read, so that the next lookup reads all of it.
+pub(super) fn drop_channel(db: &Connection, scope: &str, channel: &Id) -> Result<()> {
+    tables(db)?;
     db.execute(
         "DELETE FROM transfer_seen WHERE scope=? AND channel=?",
         params![scope, channel],

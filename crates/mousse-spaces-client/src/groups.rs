@@ -1393,12 +1393,9 @@ pub(crate) async fn start_watch(
             item
         })
         .collect();
-    let restored: Vec<Id> = watched
-        .iter()
-        .filter(|c| c.reset)
-        .map(|c| c.channel)
-        .collect();
-    messages::restored(profile, &req.group_id, &restored)?;
+    for ((_, place), on) in from.iter().zip(&watched) {
+        messages::went_on(profile, &req.group_id, *place, on)?;
+    }
     let mut reply = json!({"groupId":req.group_id,"channels":listed,
         "revision":subscription.revision().to_string()});
     if has_private {
