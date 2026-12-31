@@ -168,8 +168,8 @@ async fn group(transfer: bool) -> Handed {
     if transfer {
         let op = [42; 16];
         let successor_key = key(5);
-        let successor = e.open(&successor_key, g.group).await.unwrap();
-        let acceptance = successor.accept_ownership(op).unwrap();
+        let mut successor = e.open(&successor_key, g.group).await.unwrap();
+        let acceptance = successor.accept_ownership(op).await.unwrap();
         drop(successor);
         let owner_key = key(3);
         let mut owner = e.open(&owner_key, g.group).await.unwrap();

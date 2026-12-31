@@ -334,7 +334,7 @@ pub fn local_view(r: &LocalRead, handle: &str) -> Result<View> {
 async fn read_local(client: &mut super::private::Session<'_>, group: Id) -> Result<LocalRead> {
     ensure(client.supports_roles())?;
     let directory = client.group_directory().await?;
-    let revision = client.revision();
+    let revision = client.revision().await?;
     let roles = client.roles().await?;
     let mut rights = Vec::with_capacity(directory.bots.len());
     for b in &directory.bots {

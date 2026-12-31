@@ -70,11 +70,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// where the server echoed `private-pages`, else in one reply as before.
     async fn device_keys_once(&mut self, request: wp::Devices) -> Result<wp::DeviceKeys> {
         if !self.transport.server_private_pages {
-            let f = self
-                .ready()
-                .await?
-                .exchange("private.devices", request.encode(), "ok")
-                .await?;
+            let f = self.ask("private.devices", request.encode()).await?;
             return Ok(wp::DeviceKeys::decode(f)?);
         }
         let mut devices: Vec<wp::DeviceKey> = Vec::new();
@@ -85,11 +81,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 after,
                 limit: wp::DEVICE_PAGE,
             };
-            let f = self
-                .ready()
-                .await?
-                .exchange("private.devices", page.encode(), "ok")
-                .await?;
+            let f = self.ask("private.devices", page.encode()).await?;
             let (listed, more) = wp::DeviceKeys::decode_page(f, after, wp::DEVICE_PAGE)?;
             devices.extend(listed.devices);
             if !more {

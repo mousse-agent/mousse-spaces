@@ -18,11 +18,7 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
         if asked.is_empty() || asked.len() > ID_PAGE as usize {
             return Err(Error::Limit);
         }
-        let fields = self
-            .ready()
-            .await?
-            .exchange(unread::KIND, unread::request(asked), "ok")
-            .await?;
+        let fields = self.ask(unread::KIND, unread::request(asked)).await?;
         unread::counts(fields, asked.len()).map_err(Into::into)
     }
 }

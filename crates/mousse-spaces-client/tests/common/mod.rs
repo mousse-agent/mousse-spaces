@@ -321,6 +321,10 @@ pub struct Relay {
     plan: std::sync::Arc<std::sync::Mutex<Plan>>,
     /// Connections accepted from clients so far.
     accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Those of them still open.
+    open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Answers passed on so far, on all of them.
+    answered: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -332,6 +336,9 @@ struct Plan {
     held: Option<u64>,
     /// The answer at which to close a connection instead, counted the same way.
     cut: Option<usize>,
+    /// Count from the answer after this plan was made, also on connections
+    /// that are open already.
+    next: Option<u64>,
 }
 
 #[allow(dead_code)]
@@ -344,18 +351,28 @@ impl Relay {
     fn start(listener: tokio::net::TcpListener, server: std::net::SocketAddr) -> Self {
         let plan = std::sync::Arc::<std::sync::Mutex<Plan>>::default();
         let accepted = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
-        let (shared, count) = (plan.clone(), accepted.clone());
+        let answered = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+        let open = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+        let (shared, count, total) = (plan.clone(), accepted.clone(), answered.clone());
+        let still = open.clone();
         let task = tokio::spawn(async move {
-            let mut open = tokio::task::JoinSet::new();
+            let mut passing = tokio::task::JoinSet::new();
             while let Ok((client, _)) = listener.accept().await {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let server = tokio::net::TcpStream::connect(server).await.unwrap();
-                open.spawn(pass(client, server, shared.clone()));
+                let (shared, total, still) = (shared.clone(), total.clone(), still.clone());
+                still.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                passing.spawn(async move {
+                    pass(client, server, shared, total).await;
+                    still.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
             }
         });
         Self {
             plan,
             accepted,
+            open,
+            answered,
             task,
         }
     }
@@ -363,6 +380,31 @@ impl Relay {
     /// How many connections clients have opened through this relay.
     pub fn connections(&self) -> usize {
         self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until only `n` connections are open.
+    pub async fn left_open(&self, n: usize) {
+        use std::time::Duration;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.open.load(std::sync::atomic::Ordering::SeqCst) != n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("connections stayed open");
+    }
+
+    /// How many answers clients got through this relay.
+    pub fn answers(&self) -> usize {
+        self.answered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Count the answers of the plan made last from now on, not from the
+    /// start of a connection: for one that is kept.
+    pub fn count_from_now(&self) {
+        static PLANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let plan = PLANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.plan.lock().unwrap().next = Some(plan);
     }
 
     /// Hold this answer back, on the next connection that gets that far.
@@ -410,9 +452,12 @@ async fn pass(
     mut client: tokio::net::TcpStream,
     mut server: tokio::net::TcpStream,
     plan: std::sync::Arc<std::sync::Mutex<Plan>>,
+    answered: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut asked, mut answers) = (false, 0);
+    // What a WebSocket pong takes: it is no answer.
+    const PONG: usize = 24;
+    let (mut asked, mut answers, mut counted) = (false, 0, None);
     let (mut up, mut down) = (vec![0; 16_384], vec![0; 16_384]);
     loop {
         let sent = tokio::select! {
@@ -425,9 +470,15 @@ async fn pass(
             },
             read = server.read(&mut down) => match read {
                 Ok(n) if n > 0 => {
-                    answers += usize::from(std::mem::take(&mut asked));
                     let wait = {
                         let mut plan = plan.lock().unwrap();
+                        if plan.next.is_some() && plan.next != counted {
+                            (counted, answers) = (plan.next, 0);
+                        }
+                        if n > PONG && std::mem::take(&mut asked) {
+                            answers += 1;
+                            answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                         if plan.cut.take_if(|answer| *answer == answers).is_some() {
                             return;
                         }

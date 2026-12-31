@@ -42,7 +42,7 @@ async fn management_commands_travel_signed_and_lost_replies_resolve_by_status() 
     }
 
     let mut owner = e.open(&mina, g.group).await.unwrap();
-    assert_eq!(owner.revision(), 2);
+    assert_eq!(owner.revision().await.unwrap(), 2);
     assert_eq!(
         owner.command([6; 16], Action::Rename("Orbit".into())).await,
         Ok(None)
@@ -66,7 +66,15 @@ async fn management_commands_travel_signed_and_lost_replies_resolve_by_status() 
         // The reply is never read.
         let _unread = owner.transmit_command(&draft).await.unwrap();
         timeout(Duration::from_secs(10), async {
-            while e.open(&mina, g.group).await.unwrap().revision() != 5 {
+            while e
+                .open(&mina, g.group)
+                .await
+                .unwrap()
+                .revision()
+                .await
+                .unwrap()
+                != 5
+            {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -76,7 +84,7 @@ async fn management_commands_travel_signed_and_lost_replies_resolve_by_status() 
     drop(owner);
     let mut owner = e.open(&mina, g.group).await.unwrap();
     assert_eq!(owner.command_status(&draft).await, Ok(None));
-    assert_eq!(owner.revision(), 5);
+    assert_eq!(owner.revision().await.unwrap(), 5);
 
     let mut stale = e.open(&mina, g.group).await.unwrap();
     owner

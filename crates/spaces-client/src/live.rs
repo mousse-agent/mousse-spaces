@@ -214,7 +214,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         // What the member may read was listed at this revision.
         let listed = self.revision;
-        let mut transport = self.transport;
+        let mut transport = self.transport.into_inner();
         let request = random()?;
         let list = resolved
             .iter()

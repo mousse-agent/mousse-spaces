@@ -26,6 +26,8 @@ mod directory;
 mod files;
 #[path = "standalone_roundtrip/interrupted.rs"]
 mod interrupted;
+#[path = "standalone_roundtrip/kept.rs"]
+mod kept;
 #[path = "standalone_roundtrip/large_rosters.rs"]
 mod large_rosters;
 #[path = "standalone_roundtrip/large_saves.rs"]
@@ -554,7 +556,7 @@ async fn lost_command_reply_preserves_signed_revision_across_reconnect() {
     let running = Keys::generate().start(root.path()).await;
     let e = &running.endpoint;
     let mut first = e.open(&owner, group).await.unwrap();
-    assert_eq!(first.revision(), 1);
+    assert_eq!(first.revision().await.unwrap(), 1);
     let draft = first
         .prepare_command([3; 16], Action::Private("Notes".into()))
         .unwrap();
@@ -563,7 +565,14 @@ async fn lost_command_reply_preserves_signed_revision_across_reconnect() {
         let _unread = first.transmit_command(&draft).await.unwrap();
         timeout(Duration::from_secs(10), async {
             loop {
-                if e.open(&owner, group).await.unwrap().revision() == 2 {
+                if e.open(&owner, group)
+                    .await
+                    .unwrap()
+                    .revision()
+                    .await
+                    .unwrap()
+                    == 2
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -590,13 +599,13 @@ async fn lost_command_reply_preserves_signed_revision_across_reconnect() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(second.revision(), 2);
+    assert_eq!(second.revision().await.unwrap(), 2);
     second
         .command([4; 16], Action::Private("Later".into()))
         .await
         .unwrap();
     let mut later = e.open(&owner, group).await.unwrap();
-    assert_eq!(later.revision(), 3);
+    assert_eq!(later.revision().await.unwrap(), 3);
     assert_eq!(
         later
             .transmit_command(&saved)
@@ -606,14 +615,14 @@ async fn lost_command_reply_preserves_signed_revision_across_reconnect() {
             .await,
         Ok(Some(id))
     );
-    assert_eq!(later.revision(), 3);
+    assert_eq!(later.revision().await.unwrap(), 3);
     later
         .command([5; 16], Action::Private("Third".into()))
         .await
         .unwrap();
-    assert_eq!(later.revision(), 4);
+    assert_eq!(later.revision().await.unwrap(), 4);
     assert_eq!(later.command_status(&saved).await, Ok(Some(id)));
-    assert_eq!(later.revision(), 4);
+    assert_eq!(later.revision().await.unwrap(), 4);
     assert_eq!(
         later
             .command([3; 16], Action::Private("Changed".into()))
@@ -666,13 +675,13 @@ async fn channel_name_errors_require_creation_permission() {
         );
     }
     let mut client = e.open(&owner, group).await.unwrap();
-    assert_eq!(client.revision(), 3);
+    assert_eq!(client.revision().await.unwrap(), 3);
     assert!(client
         .command(op, Action::Private("  Notes  ".into()))
         .await
         .unwrap()
         .is_some());
-    assert_eq!(client.revision(), 4);
+    assert_eq!(client.revision().await.unwrap(), 4);
     assert_eq!(
         client
             .command([5; 16], Action::Private("notes".into()))
@@ -748,7 +757,7 @@ async fn group_permissions_bind_signed_retries_and_retire_only_member_invites() 
             .await,
         Ok(None)
     );
-    assert_eq!(admin.revision(), 4);
+    assert_eq!(admin.revision().await.unwrap(), 4);
     assert_eq!(
         stale.command([6; 16], policy(true, false)).await,
         Err(Error::Stale)
@@ -815,7 +824,7 @@ async fn group_permissions_bind_signed_retries_and_retire_only_member_invites() 
             .await,
         Ok(None)
     );
-    assert_eq!(admin.revision(), 7);
+    assert_eq!(admin.revision().await.unwrap(), 7);
     assert_eq!(
         admin.command([5; 16], policy(false, false)).await,
         Err(Error::Conflict)
@@ -834,7 +843,7 @@ async fn group_permissions_bind_signed_retries_and_retire_only_member_invites() 
     admin.command([9; 16], policy(true, true)).await.unwrap();
     let mut member = e.open(&guest, group).await.unwrap();
     assert_eq!(member.command_status(&issue).await, Ok(Some(mine)));
-    assert_eq!(member.revision(), 8);
+    assert_eq!(member.revision().await.unwrap(), 8);
     assert!(matches!(
         e.join(&applicant, group, mine, "Lee").await,
         Err(Error::Denied)

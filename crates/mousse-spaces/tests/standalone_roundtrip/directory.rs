@@ -66,7 +66,7 @@ async fn directory_pages_follow_live_grants_and_revision() {
         .unwrap()
         .unwrap();
     assert_eq!(reader.bots(bots.next, PAGE_LIMIT).await, Err(Error::Stale));
-    assert_eq!(reader.revision(), first.revision);
+    assert_eq!(reader.revision().await.unwrap(), first.revision);
     let hidden = owner
         .command([51; 16], Action::Private("Audit".into()))
         .await
@@ -85,7 +85,7 @@ async fn directory_pages_follow_live_grants_and_revision() {
     assert_eq!(view.group_id, g.group);
     assert_eq!(view.my_member_id, guest);
     assert_eq!(view.role, "member");
-    assert_eq!(view.settings.revision, owner.revision());
+    assert_eq!(view.settings.revision, owner.revision().await.unwrap());
     assert_eq!(view.members.len(), 2);
     assert!(view
         .members
@@ -228,7 +228,7 @@ async fn removing_the_channel_cursor_allows_refresh_on_the_same_connection() {
         reader.channel_list(first.next, PAGE_LIMIT).await,
         Err(Error::Stale)
     );
-    assert_eq!(reader.revision(), first.revision);
+    assert_eq!(reader.revision().await.unwrap(), first.revision);
     let refreshed = reader.group_directory().await.unwrap();
     assert_eq!(refreshed.channels.len(), PAGE_LIMIT as usize);
     assert_eq!(refreshed.channels.last(), tail.items.first());

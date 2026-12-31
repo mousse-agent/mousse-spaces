@@ -1152,6 +1152,63 @@ async fn renewal_keeps_an_idle_session_past_the_first_expiry() {
     r.shutdown().await;
 }
 
+/// A connection kept between requests, for a device that cannot sign in again.
+struct Kept {
+    place: spaces_client::Kept,
+    key: SoftwareKey,
+}
+impl spaces_client::SignIn<SoftwareKey> for Kept {
+    fn sign_in(&self) -> spaces_client::SigningIn<'_, SoftwareKey> {
+        Box::pin(async { Err(Error::Denied) })
+    }
+}
+impl Kept {
+    async fn open(e: &Endpoint, lifetime_ms: u64) -> Self {
+        let kept = Self {
+            place: Default::default(),
+            key: key(0x33),
+        };
+        let pass = short_pass(0x33, lifetime_ms);
+        let opened = e.open_managed_signer(&kept.key, SPACE, pass).await;
+        drop(opened.unwrap().keep(&kept.place, e, &kept));
+        kept
+    }
+    async fn take(&self, e: &Endpoint) -> Option<spaces_client::Client<'_>> {
+        self.place.take(e, &self.key, SPACE, self).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_connection_goes_on_with_a_newer_pass_and_ends_without() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (renewed, left, wrong) = tokio::join!(
+        Kept::open(&r.e, 2_000),
+        Kept::open(&r.e, 2_000),
+        Kept::open(&r.e, 60_000)
+    );
+    renewed.place.renew(short_pass(0x33, 60_000));
+    wrong.place.renew(short_pass(0x44, 120_000));
+    tokio::time::sleep(Duration::from_millis(2_400)).await;
+    // Past the end of its first pass.
+    let mut client = renewed.take(&r.e).await.expect("a kept connection");
+    client.group_info().await.unwrap();
+    assert!(client.pass_ends().unwrap() > now().unwrap() + 30_000);
+    drop(client);
+    assert!(left.take(&r.e).await.is_none());
+    // A pass the server refused ended this one.
+    assert!(wrong.take(&r.e).await.is_none());
+
+    // Access that ends while it is kept ends it too.
+    let until = now().unwrap() + 60_000;
+    assert_eq!(admin_deny(&r.admin, [0xe0; 32], until).await, "denied");
+    if let Some(mut client) = renewed.take(&r.e).await {
+        assert_eq!(client.group_info().await, Err(Error::Denied));
+    }
+    assert!(renewed.take(&r.e).await.is_none());
+    r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_renewed_session_still_closes_on_a_later_denial() {
     let dir = tempfile::tempdir().unwrap();
@@ -1709,23 +1766,22 @@ async fn managed_delete_reply_is_recovered_by_status() {
     let dir = tempfile::tempdir().unwrap();
     let r = initialized(&dir.path().join("managed")).await;
     let (issuer, owner) = (key(0x11), key(0x33));
-    let client =
+    let mut client =
         r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
             .await
             .unwrap();
-    let deleted_at = client.revision() + 1;
+    let deleted_at = client.revision().await.unwrap() + 1;
     let delete = client
         .prepare_command([0x0d; 16], spaces_core::wire::Action::DeleteGroup)
         .unwrap();
-    let mut client = client;
     let pending = client.transmit_command(&delete).await.unwrap();
     let mut departed = None;
     for _ in 0..500 {
-        let c =
+        let mut c =
             r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
                 .await
                 .unwrap();
-        if c.revision() == deleted_at {
+        if c.revision().await.unwrap() == deleted_at {
             departed = Some(c);
             break;
         }
@@ -2426,7 +2482,7 @@ async fn a_deletion_closes_sessions_from_before_it_and_spares_those_after() {
     let mut before = open().await.unwrap();
     let general = before.group_directory().await.unwrap().channels[0].id;
     let mut writer = open().await.unwrap();
-    let deleted_at = writer.revision() + 1;
+    let deleted_at = writer.revision().await.unwrap() + 1;
     let delete = writer
         .prepare_command([0x0e; 16], spaces_core::wire::Action::DeleteGroup)
         .unwrap();
@@ -2441,7 +2497,7 @@ async fn a_deletion_closes_sessions_from_before_it_and_spares_those_after() {
     );
     // Reconnect at once, while the sockets from before are being closed.
     let mut after = open().await.unwrap();
-    assert_eq!(after.revision(), deleted_at);
+    assert_eq!(after.revision().await.unwrap(), deleted_at);
     assert_eq!(after.command_status(&delete).await, Ok(None));
     // The session from before is closed by the deletion.
     let closed = timeout(Duration::from_secs(5), async {
@@ -2476,7 +2532,7 @@ async fn a_sign_in_racing_a_delete_sees_it_or_is_closed_by_it() {
             r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
                 .await
                 .unwrap();
-        let deleted_at = writer.revision() + 1;
+        let deleted_at = writer.revision().await.unwrap() + 1;
         let delete = writer
             .prepare_command([0x20 + round; 16], spaces_core::wire::Action::DeleteGroup)
             .unwrap();
@@ -2486,7 +2542,7 @@ async fn a_sign_in_racing_a_delete_sees_it_or_is_closed_by_it() {
         );
         let _unread = sent.unwrap();
         let mut c = racer.unwrap();
-        if c.revision() == deleted_at {
+        if c.revision().await.unwrap() == deleted_at {
             // Signed in after the commit: departed, and never closed by it.
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(c.command_status(&delete).await, Ok(None), "round {round}");

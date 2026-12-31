@@ -542,6 +542,8 @@ impl BotClient<'_> {
         if !self.transport.server_files {
             return Err(Error::UpdateRequired);
         }
-        crate::files::read(&mut self.transport, channel, message, index, offset).await
+        let body = crate::files::read_request(channel, message, index, offset);
+        let f = self.transport.exchange("file.read", body, "ok").await?;
+        crate::files::read_answer(f, offset)
     }
 }

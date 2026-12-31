@@ -83,12 +83,17 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// A refused pass closes the session.
     pub async fn reauth(&mut self, pass: Vec<u8>) -> Result<u64> {
         let next = self.renewal.as_ref().map(|_| due(&pass)).transpose()?;
+        let shown = schedule(&pass).ok();
         let mut f = self
             .transport
             .exchange("reauth", pack(vec![(1, Bytes(pass))]), "ok")
             .await?;
         let end = count(&mut f, 1)?;
         f.finish().map_err(|_| Error::Invalid)?;
+        self.pass_schedule = shown;
+        if let Some(schedule) = shown {
+            self.transport.renewed(schedule);
+        }
         if let (Some(r), Some(next)) = (self.renewal.as_mut(), next) {
             r.due = next;
             r.active = now()?;
@@ -131,18 +136,16 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             }
             Wake::KeepAlive(at) => {
                 tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()?))).await;
-                self.ready()
-                    .await?
-                    .exchange("group.info", pack(vec![]), "ok")
-                    .await
-                    .map(|_| ())
+                self.ask("group.info", pack(vec![])).await.map(|_| ())
             }
         }
     }
 
-    /// The transport after any renewal that is due.
+    /// The transport for something the server must get only once: after any
+    /// renewal that is due, and known to reach the server.
     pub(crate) async fn ready(&mut self) -> Result<&mut Transport> {
         self.renew_if_due().await?;
+        self.prove().await?;
         if let Some(r) = self.renewal.as_mut() {
             r.active = now()?;
         }

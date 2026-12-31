@@ -72,9 +72,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     pub async fn log_since(&mut self, position: u64) -> Result<LogPage> {
         let group = self.group;
         let f = self
-            .ready()
-            .await?
-            .exchange("log.since", pack(vec![(1, Uint(position))]), "ok")
+            .ask("log.since", pack(vec![(1, Uint(position))]))
             .await?;
         page(&answer_bytes(f)?, group, position)
     }
@@ -82,11 +80,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// `log.head`: the keeper's head proof under a fresh nonce, with the nonce.
     pub async fn log_head(&mut self) -> Result<(HeadProof, [u8; 32])> {
         let nonce: [u8; 32] = random()?;
-        let f = self
-            .ready()
-            .await?
-            .exchange("log.head", pack(vec![(1, bytes(&nonce))]), "ok")
-            .await?;
+        let f = self.ask("log.head", pack(vec![(1, bytes(&nonce))])).await?;
         Ok((head(&answer_bytes(f)?, self.group, &nonce)?, nonce))
     }
 }

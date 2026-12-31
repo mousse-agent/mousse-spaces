@@ -420,7 +420,11 @@ async fn link(profile: &mut Profile, scope: &str) -> Result<Value> {
         return Err(STORAGE);
     };
     let group = binding.group;
-    let member = connect(&profile.groups, scope).await?.member();
+    let mut client = connect(&profile.groups, scope).await?;
+    // No link from a device that lost its access.
+    client.revision().await?;
+    let member = client.member();
+    drop(client);
     let now = spaces_client::now()?;
     let expires = now.saturating_add(LINK_MS);
     let link = locator::Locator::AddDevice {

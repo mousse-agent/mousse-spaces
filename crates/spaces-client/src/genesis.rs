@@ -78,10 +78,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Send prepared genesis bytes. `Ok` also when the server already holds
     /// these same bytes.
     pub async fn send_genesis(&mut self, signed: &[u8]) -> Result<()> {
-        self.ready()
-            .await?
-            .exchange("group.genesis", genesis::request(signed), "ok")
-            .await?;
+        self.ask("group.genesis", genesis::request(signed)).await?;
         Ok(())
     }
 
@@ -89,11 +86,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// 6. `None` when the server holds none: the Group has no verified
     /// authority, and the caller denies private work, as on `owner_changed`.
     pub async fn genesis_status(&mut self) -> Result<Option<GenesisStatus>> {
-        let mut f = self
-            .ready()
-            .await?
-            .exchange("group.info", pack(vec![]), "ok")
-            .await?;
+        let mut f = self.ask("group.info", pack(vec![])).await?;
         let raw = match f.optional(6) {
             None => return Ok(None),
             Some(Value::Bytes(raw)) => raw,
@@ -147,11 +140,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// `group.info` field 7 (pending review): 0 for the creating owner.
     /// `None` when the server doesn't send it.
     pub async fn owner_term(&mut self) -> Result<Option<u64>> {
-        let mut f = self
-            .ready()
-            .await?
-            .exchange("group.info", pack(vec![]), "ok")
-            .await?;
+        let mut f = self.ask("group.info", pack(vec![])).await?;
         match f.optional(7) {
             None => Ok(None),
             Some(Value::Uint(n)) => Ok(Some(n)),
