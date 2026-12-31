@@ -286,6 +286,39 @@ async fn long_words_of_an_edit_are_read_whole() {
     server.shutdown().await;
 }
 
+/// Nothing else happens in the Group that could bring the rest along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_was_away_hears_of_every_place_that_moved() {
+    const THREADS: u64 = 101;
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let (server, group, general, _) = group(root.path(), &mina, &jo).await;
+    let e = &server.endpoint;
+    let mut m = e.open(&mina, group).await.unwrap();
+    let mut j = e.open(&jo, group).await.unwrap();
+    let mut threads = Vec::new();
+    for n in 0..THREADS {
+        let question = say(&mut j, general, &format!("Poster {n}?"), None).await;
+        let reply = say(&mut m, general, "Yes", Some(question.id())).await;
+        threads.push((question.id(), reply.seq));
+    }
+    let phone = e.open(&jo, group).await.unwrap();
+    let (phone, watched) = phone.watch(&[(general, None)], None).await.unwrap();
+    drop(phone);
+    for (question, reply) in &threads {
+        j.read_to(general, Some(*question), *reply).await.unwrap();
+    }
+    let phone = e.open(&jo, group).await.unwrap();
+    let from = Some(watched[0].place);
+    let (mut phone, _) = phone.watch(&[(general, from)], None).await.unwrap();
+    for (question, reply) in threads {
+        let (parent, seq, unread, _) = moved(&mut phone).await;
+        assert_eq!((parent, seq, unread), (Some(question), reply, Some(0)));
+    }
+    assert!(silent(&mut phone).await);
+    server.shutdown().await;
+}
+
 /// More people than one frame holds react to a question and to the answer
 /// chosen for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -298,7 +331,7 @@ async fn what_did_not_fit_with_a_message_is_read_after_it() {
     let question = say(&mut m, general, "Which one?", None).await;
     let reply = say(&mut m, general, "The first", Some(question.id())).await;
     for post in [&question, &reply] {
-        m.react(general, post.id(), Some("👀")).await.unwrap();
+        m.react(general, post.id(), "👀", true).await.unwrap();
     }
     {
         let file = root.path().join("spaces").join(hex::encode(group));

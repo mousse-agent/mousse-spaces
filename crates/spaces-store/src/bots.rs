@@ -141,8 +141,7 @@ impl BotSession<'_> {
         self.0.send_reply(signed, meta, extra, reply, rights, now)
     }
 
-    /// Whether this bot may act now on the words it read: everything its
-    /// reply is asked, and nothing older than the newest words. What passed is
+    /// Whether this bot may act now on the words it read. What passed is
     /// noted, so the reply to these words is taken even if they change now.
     pub fn check(
         &self,
@@ -152,15 +151,9 @@ impl BotSession<'_> {
         now: u64,
     ) -> Result<()> {
         self.0.transaction(Immediate, |db, actor| {
-            let Principal::Bot(bot) = actor else {
-                return Err(Denied.into());
-            };
             actor.channel(db, channel)?;
-            let question = Question::find(db, bot, channel, reply.question, now)?;
-            if question.dropped || reply.version != question.version {
-                return Err(Error::QuestionChanged);
-            }
-            rights::check_reply(db, self.0.group, &question, reply, rights, now)?;
+            let on = (self.0.group, channel, Step::Act);
+            let question = Question::open(db, &actor, on, reply, rights, now)?;
             db.execute(
                 "UPDATE mentions SET passed=? WHERE seq=?",
                 params![passed(&reply.version), question.row],
@@ -314,6 +307,15 @@ fn passed(version: &Option<Id>) -> &[u8] {
     version.as_ref().map_or(&[], |id| id.as_slice())
 }
 
+/// What a bot is about to do with a question.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Something outside the Group.
+    Act,
+    /// Its reply, or one more message of it.
+    Reply,
+}
+
 /// A question to a bot, as it stands when the bot replies or acts.
 pub(crate) struct Question {
     /// Its row in `mentions`.
@@ -328,7 +330,7 @@ pub(crate) struct Question {
     pub(crate) asker: Id,
     pub(crate) member: Id,
     /// The message whose replies the question stands in.
-    parent: Option<Id>,
+    pub(crate) parent: Option<Id>,
     /// The version of the root's words now.
     version: Option<Id>,
     dropped: bool,
@@ -384,30 +386,36 @@ impl Question {
         }
     }
 
-    /// The question a new message of `bot` in `channel` answers, if it still
-    /// may: the first message of an answer with the words as they are, or as
-    /// they were at the last check, and the later ones after it.
-    pub(crate) fn to_answer(
+    /// The question `reply` names, if the bot may take this step now. An act
+    /// and the reply after it are asked the same here, so no act goes before a
+    /// reply that would be refused for something known by then. They differ
+    /// only in the words: an act needs the newest, a reply also takes those of
+    /// the last check, and the later messages of an answer any.
+    pub(crate) fn open(
         db: &Connection,
-        bot: Id,
-        channel: Id,
-        parent: Option<Id>,
+        actor: &Principal,
+        (group, channel, step): (Id, Id, Step),
         reply: &Reply,
+        rights: Option<&mut dyn crate::Answers>,
         now: u64,
     ) -> Result<Self> {
-        let question = Self::find(db, bot, channel, reply.question, now)?;
-        if parent != question.parent || (reply.first.is_some() && reply.first != question.answer) {
-            return Err(Error::Request);
+        let Principal::Bot(bot) = actor else {
+            return Err(Denied.into());
+        };
+        crate::channel_prefs::check_post(db, actor, channel)?;
+        let question = Self::find(db, *bot, channel, reply.question, now)?;
+        if reply.first != question.answer {
+            return Err(match reply.first {
+                None => Error::QuestionAnswered,
+                Some(_) => Error::Request,
+            });
         }
-        if reply.first.is_none() {
-            if question.answer.is_some() {
-                return Err(Error::QuestionAnswered);
-            }
-            let newest = !question.dropped && reply.version == question.version;
-            if !newest && question.passed.as_deref() != Some(passed(&reply.version)) {
-                return Err(Error::QuestionChanged);
-            }
+        let newest = !question.dropped && reply.version == question.version;
+        let checked = question.passed.as_deref() == Some(passed(&reply.version));
+        if !newest && (step == Step::Act || !(checked || reply.first.is_some())) {
+            return Err(Error::QuestionChanged);
         }
+        rights::check_reply(db, group, &question, reply, rights, now)?;
         Ok(question)
     }
 

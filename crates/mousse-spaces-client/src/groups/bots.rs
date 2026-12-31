@@ -696,6 +696,9 @@ struct Check {
     channel_id: String,
     reply_to: String,
     version: String,
+    /// The answer's first message, once that is sent.
+    #[serde(default)]
+    first: Option<String>,
 }
 
 /// The version of a message's words: `0` for its first ones, else the ID of
@@ -1391,6 +1394,7 @@ pub(super) async fn check(profile: &mut Profile, input: &str) -> Result<Value> {
     let mut on = wire::bots::Reply {
         question: fixed(&req.reply_to)?,
         version: version(&req.version)?,
+        first: req.first.as_deref().map(fixed).transpose()?,
         ..Default::default()
     };
     let key = run_key(profile, &req.group_id, &bot)?;

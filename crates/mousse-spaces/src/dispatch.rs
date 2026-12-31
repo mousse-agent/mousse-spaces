@@ -699,18 +699,8 @@ impl std::fmt::Display for UpdateRequired {
 }
 impl std::error::Error for UpdateRequired {}
 
-/// The message is gone: expired, deleted or never in that channel.
-#[derive(Debug)]
-pub(crate) struct Gone;
-impl std::fmt::Display for Gone {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("gone")
-    }
-}
-impl std::error::Error for Gone {}
-
-/// Encoded bytes of one `reactions` or `react` reply body, leaving room for
-/// the frame around it.
+/// Encoded bytes of one `reactions` reply body, leaving room for the frame
+/// around it.
 const REACTION_PAGE: usize = wire::FRAME - 2048;
 
 /// As many whole messages as fit `budget` bytes, in the order asked, then
@@ -777,14 +767,6 @@ pub(crate) fn reaction_page(
         entries,
         next: None,
     })
-}
-
-fn reaction_entry(r: spaces_store::Reactions) -> wire::reactions::Entry {
-    wire::reactions::Entry {
-        message: r.message,
-        version: r.version,
-        reactions: r.reactions,
-    }
 }
 
 /// The frames served only to a session that declared `private-v0`.
@@ -993,8 +975,6 @@ impl Engine {
                     ("update_required", 0)
                 } else if err.is::<ResetRequired>() {
                     ("reset_required", 0)
-                } else if err.is::<Gone>() {
-                    ("gone", 0)
                 } else if err.is::<crate::private::InvalidRecord>() {
                     ("invalid_record", 0)
                 } else {
@@ -1003,9 +983,7 @@ impl Engine {
                 // A stale continuation can restart at page one on this socket.
                 // So can a private send after the readers changed.
                 let recoverable = (request.kind == "channel.list" && code == "stale_revision")
-                    || (request.kind == "private.send" && code == "readers_changed")
-                    // A reaction to a message that just expired.
-                    || (request.kind == "react" && code == "gone");
+                    || (request.kind == "private.send" && code == "readers_changed");
                 if !(established && recoverable) {
                     *state = State::Closed;
                 }
@@ -1981,24 +1959,6 @@ impl Engine {
                     "reactions" => {
                         let read = wire::reactions::Read::decode(&r.body)?;
                         reaction_page(&session, &read, REACTION_PAGE, now)?.encode()
-                    }
-                    "react" => {
-                        let react = wire::reactions::React::decode(&r.body)?;
-                        let found = session.react(
-                            react.channel,
-                            react.message,
-                            react.emoji.as_deref(),
-                            now,
-                        )?;
-                        let entry = reaction_entry(found.ok_or(Gone)?);
-                        let body = entry.encode();
-                        // Too many people for one frame: the client reads
-                        // them by `reactions`, which pages.
-                        if body.len() > REACTION_PAGE {
-                            entry.encode_react(true)
-                        } else {
-                            body
-                        }
                     }
                     "body.read" if features.parts => {
                         crate::body::read(&r.body, |c, m, o| Ok(session.body_read(c, m, o, now)?))?

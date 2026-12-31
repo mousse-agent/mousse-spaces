@@ -11,23 +11,13 @@
 //! A message's version row stays while the message exists, also after its
 //! last reaction goes: it reads back as that version with no reactions.
 //! Version 0 only means nobody ever reacted. It goes with the message.
-use crate::{retention, Connection, Id, Principal, Result, Session};
+use crate::{current, retention, Connection, Id, Principal, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use spaces_core::Error::Denied;
+use spaces_core::{wire::messages::Outcome, Error::Denied};
 
 /// Owner decision D2: whether members may react in a channel where only
 /// admins post. Reacting is not posting.
 const MEMBERS_REACT_IN_ADMINS_ONLY: bool = true;
-
-/// One message's reactions: emojis in order of first reaction, each with
-/// its people in order of reaction.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reactions {
-    pub message: Id,
-    /// Only grows; zero when the message never had a reaction.
-    pub version: u64,
-    pub reactions: Vec<(String, Vec<Id>)>,
-}
 
 /// Who may react in `channel`: people who can read it (D2), never bots.
 fn may_react(db: &Connection, actor: &Principal, channel: Id) -> Result<Id> {
@@ -41,20 +31,16 @@ fn may_react(db: &Connection, actor: &Principal, channel: Id) -> Result<Id> {
     Ok(*id)
 }
 
-/// Whether `message` is in `channel` and neither removed, purged nor hidden
-/// by retention.
-fn readable(db: &Connection, channel: Id, message: Id, now: u64) -> Result<bool> {
-    let seq: Option<i64> = db
+/// Whether somebody removed `message`. `None` when it is not in `channel` or
+/// no longer kept.
+fn removed(db: &Connection, channel: Id, message: Id, floor: u64) -> Result<Option<bool>> {
+    Ok(db
         .query_row(
-            "SELECT seq FROM messages WHERE id=? AND channel=? AND NOT removed",
-            params![message, channel],
+            "SELECT removed FROM messages WHERE id=? AND channel=? AND seq>?",
+            params![message, channel, current::integer(floor)?],
             |r| r.get(0),
         )
-        .optional()?;
-    let Some(seq) = seq.and_then(|s| u64::try_from(s).ok()) else {
-        return Ok(false);
-    };
-    Ok(seq > retention::floor(db, channel, now)?)
+        .optional()?)
 }
 
 /// One message's reaction rows in order: emojis by their first live row,
@@ -115,15 +101,6 @@ pub(crate) fn of(db: &Connection, message: Id) -> Result<Vec<(String, Vec<Id>)>>
     Ok(group_rows(read_rows(db, message, 0, None)?.1))
 }
 
-fn read_one(db: &Connection, message: Id) -> Result<Reactions> {
-    let (version, rows) = read_rows(db, message, 0, None)?;
-    Ok(Reactions {
-        message,
-        version,
-        reactions: group_rows(rows),
-    })
-}
-
 /// Part of one message's reactions, for a reply that pages: its version and
 /// rows `skip..skip+take` in order, with whether more follow.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,9 +124,9 @@ fn bump(db: &Connection, message: Id) -> Result<()> {
 }
 
 /// One member's reactions, by the member index.
-pub(crate) const MEMBER_ROWS: &str = "SELECT message_id FROM reactions WHERE member_id=?1";
+pub(crate) const MEMBER_ROWS: &str = "SELECT DISTINCT message_id FROM reactions WHERE member_id=?1";
 /// One member's reactions on messages of one channel, by the member index.
-pub(crate) const MEMBER_CHANNEL_ROWS: &str = "SELECT r.message_id FROM reactions r
+pub(crate) const MEMBER_CHANNEL_ROWS: &str = "SELECT DISTINCT r.message_id FROM reactions r
      JOIN messages m ON m.id=r.message_id WHERE r.member_id=?1 AND m.channel=?2";
 
 #[cfg(test)]
@@ -265,24 +242,8 @@ impl Session<'_> {
         })
     }
 
-    /// The reactions of each message in `messages` that is still readable in
-    /// `channel`, in the order asked. Gone or unreadable ones are left out.
-    pub fn reactions(&self, channel: Id, messages: &[Id], now: u64) -> Result<Vec<Reactions>> {
-        self.transaction(TransactionBehavior::Deferred, |db, actor| {
-            actor.channel(db, channel)?;
-            let mut out = Vec::with_capacity(messages.len());
-            for &message in messages {
-                if readable(db, channel, message, now)? {
-                    out.push(read_one(db, message)?);
-                }
-            }
-            Ok(out)
-        })
-    }
-
     /// Rows `skip..skip+take` of `message`'s reactions in `channel`, in the
-    /// order [`Session::reactions`] groups them. `None` when the message is
-    /// gone or hidden by retention.
+    /// order a whole message has them. `None` when it is gone.
     pub fn reaction_rows(
         &self,
         channel: Id,
@@ -293,7 +254,8 @@ impl Session<'_> {
     ) -> Result<Option<RowPage>> {
         self.transaction(TransactionBehavior::Deferred, |db, actor| {
             actor.channel(db, channel)?;
-            if !readable(db, channel, message, now)? {
+            let floor = retention::floor(db, channel, now)?;
+            if removed(db, channel, message, floor)? != Some(false) {
                 return Ok(None);
             }
             let (version, mut rows) = read_rows(db, message, skip, Some(take.saturating_add(1)))?;
@@ -307,46 +269,42 @@ impl Session<'_> {
         })
     }
 
-    /// Set the caller's reaction on `message` to `emoji`, or remove it with
-    /// `None`. A write that changes nothing keeps the version. `None` when
-    /// the message is gone or hidden by retention. The emoji is checked by
-    /// the caller.
+    /// Put the caller's `emoji` on `message`, or take it off. Their other
+    /// emojis stay. A write that changes nothing leaves the message's clock
+    /// alone. The emoji is checked by the caller.
     pub fn react(
         &self,
         channel: Id,
         message: Id,
-        emoji: Option<&str>,
+        emoji: &str,
+        on: bool,
         now: u64,
-    ) -> Result<Option<Reactions>> {
+    ) -> Result<Outcome> {
         self.transaction(TransactionBehavior::Immediate, |db, actor| {
             let member = may_react(db, &actor, channel)?;
-            if !readable(db, channel, message, now)? {
-                return Ok(None);
+            let floor = retention::floor(db, channel, now)?;
+            let removed = removed(db, channel, message, floor)?;
+            if removed != Some(false) {
+                let removed = removed.is_some();
+                return Ok(Outcome::Gone { message, removed });
             }
-            let current: Option<String> = db
-                .query_row(
-                    "SELECT emoji FROM reactions WHERE message_id=? AND member_id=?",
-                    params![message, member],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if current.as_deref() == emoji {
-                return read_one(db, message).map(Some);
-            }
-            // A new row, so a changed reaction counts from now.
-            db.execute(
-                "DELETE FROM reactions WHERE message_id=? AND member_id=?",
-                params![message, member],
-            )?;
-            if let Some(emoji) = emoji {
-                let at = i64::try_from(now).map_err(|_| crate::Error::Invalid)?;
+            let changed = if on {
                 db.execute(
-                    "INSERT INTO reactions VALUES(?,?,?,?)",
-                    params![message, member, emoji, at],
-                )?;
+                    "INSERT INTO reactions VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+                    params![message, member, emoji, current::integer(now)?],
+                )?
+            } else {
+                db.execute(
+                    "DELETE FROM reactions WHERE message_id=? AND member_id=? AND emoji=?",
+                    params![message, member, emoji],
+                )?
+            };
+            if changed > 0 {
+                bump(db, message)?;
             }
-            bump(db, message)?;
-            read_one(db, message).map(Some)
+            let current = current::read(db, &actor, channel, floor, message, false)?;
+            let current = current.ok_or(crate::Error::Invalid)?;
+            Ok(Outcome::Saved(Box::new(current)))
         })
     }
 }

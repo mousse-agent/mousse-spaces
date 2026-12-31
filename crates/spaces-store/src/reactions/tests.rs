@@ -1,9 +1,11 @@
-//! One reaction per person per message, a version that only grows, and
+//! A row for each emoji of each person, changes that everybody hears of, and
 //! reactions that go with the message or with the person's access.
-use super::Reactions;
 use crate::{Error::Policy, Service, Session, SoftwareKey};
 use spaces_core::{
-    wire::Message,
+    wire::{
+        messages::{Current, Outcome},
+        Message,
+    },
     Command::{self, *},
     Error::Denied,
     Id, Selection,
@@ -96,93 +98,85 @@ fn now() -> u64 {
     crate::retention::now()
 }
 
-fn one(r: Option<Reactions>) -> Reactions {
-    r.expect("message still readable")
+/// The message as it stands after a write.
+fn one(outcome: Outcome) -> Current {
+    match outcome {
+        Outcome::Saved(m) => *m,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn read(s: &Session<'_>, channel: Id, m: Id, t: u64) -> Current {
+    let got = s.messages(channel, &[m], usize::MAX, t).unwrap();
+    got.messages.into_iter().next().expect("it is still kept")
+}
+
+fn version(s: &Session<'_>, channel: Id, m: Id, t: u64) -> u64 {
+    let rows = s.reaction_rows(channel, m, 0, 1, t).unwrap();
+    rows.expect("it is still kept").version
 }
 
 #[test]
-fn a_write_sets_the_state_and_only_a_change_raises_the_version() {
+fn a_person_has_several_emojis_and_each_goes_on_and_off_by_itself() {
     let a = atlas();
     let t = now();
     let m = a.post(a.general, 10, t);
     let (mina, jo) = (a.person(1), a.person(2));
+    let react = |who: &Session<'_>, emoji, on| one(who.react(a.general, m, emoji, on, t).unwrap());
+    let mut clock = read(&mina, a.general, m, t).clock;
+    // Each write names its emoji, so one from another device of Jo's that
+    // knows nothing of the others takes none of them away.
+    let writes = [(&jo, "👍"), (&jo, "🎉"), (&jo, "👀"), (&mina, "🎉")];
+    for (who, emoji) in writes {
+        let r = react(who, emoji, true);
+        assert!(r.clock > clock, "everybody hears of it");
+        clock = r.clock;
+    }
+    let r = read(&mina, a.general, m, t);
+    let all: Vec<(String, Vec<Id>)> = vec![
+        ("👍".into(), vec![a.jo]),
+        ("🎉".into(), vec![a.jo, a.owner]),
+        ("👀".into(), vec![a.jo]),
+    ];
+    assert_eq!(r.reactions, all);
 
-    // Never reacted: returned with version 0 and nothing in it.
-    let none = mina.reactions(a.general, &[m], t).unwrap();
-    assert_eq!(
-        none,
-        vec![Reactions {
-            message: m,
-            version: 0,
-            reactions: vec![]
-        }]
-    );
-    // Removing a reaction that is not there changes nothing either.
-    assert_eq!(one(jo.react(a.general, m, None, t).unwrap()).version, 0);
+    // On twice, or off for one that is not there: nothing changed.
+    assert_eq!(react(&jo, "🎉", true), r);
+    assert_eq!(react(&mina, "👍", false), r);
+    assert_eq!(read(&jo, a.general, m, t), r);
 
-    let r = one(jo.react(a.general, m, Some("👍"), t).unwrap());
-    assert_eq!(
-        (r.version, r.reactions.clone()),
-        (1, vec![("👍".into(), vec![a.jo])])
-    );
-    // The same write again keeps the version.
-    assert_eq!(one(jo.react(a.general, m, Some("👍"), t).unwrap()), r);
-
-    // Mina joins the same emoji after Jo, then adds a second one first seen later.
-    let r = one(mina.react(a.general, m, Some("👍"), t).unwrap());
-    assert_eq!(r.version, 2);
-    assert_eq!(r.reactions, vec![("👍".into(), vec![a.jo, a.owner])]);
-
-    // Jo changes: one emoji per person, the new one counts from now.
-    let r = one(jo.react(a.general, m, Some("🎉"), t).unwrap());
-    assert_eq!(r.version, 3);
-    assert_eq!(
-        r.reactions,
-        vec![("👍".into(), vec![a.owner]), ("🎉".into(), vec![a.jo])]
-    );
-    assert_eq!(mina.reactions(a.general, &[m], t).unwrap(), vec![r]);
-
-    // Removing raises the version, and so does every later change.
-    let r = one(jo.react(a.general, m, None, t).unwrap());
-    assert_eq!(
-        (r.version, r.reactions),
-        (4, vec![("👍".into(), vec![a.owner])])
-    );
-    let r = one(mina.react(a.general, m, None, t).unwrap());
-    assert_eq!((r.version, r.reactions), (5, vec![]));
+    let off = react(&jo, "🎉", false);
+    assert!(off.clock > r.clock);
+    let left: Vec<(String, Vec<Id>)> = vec![
+        ("👍".into(), vec![a.jo]),
+        ("👀".into(), vec![a.jo]),
+        ("🎉".into(), vec![a.owner]),
+    ];
+    assert_eq!(off.reactions, left);
 }
 
 #[test]
-fn reads_leave_out_what_is_gone_or_in_another_channel() {
+fn nobody_reacts_to_what_is_gone_or_in_a_channel_they_cannot_read() {
     let a = atlas();
     let t = now();
-    let m = a.post(a.general, 10, t);
     let plans = a.apply(Create(a.room(vec![a.owner])));
     let elsewhere = a.post(plans, 11, t);
-    let mina = a.person(1);
-    let asked = [[9; 16], elsewhere, m];
-    let got = mina.reactions(a.general, &asked, t).unwrap();
-    assert_eq!(got.iter().map(|r| r.message).collect::<Vec<_>>(), vec![m]);
-    // Reacting to a missing message or one from another channel is gone.
-    assert_eq!(mina.react(a.general, [9; 16], Some("👍"), t).unwrap(), None);
-    assert_eq!(
-        mina.react(a.general, elsewhere, Some("👍"), t).unwrap(),
-        None
-    );
-}
-
-#[test]
-fn people_who_cannot_read_the_channel_neither_read_nor_react() {
-    let a = atlas();
-    let t = now();
-    let plans = a.apply(Create(a.room(vec![a.owner])));
-    let m = a.post(plans, 10, t);
-    let jo = a.person(2);
-    assert!(matches!(jo.reactions(plans, &[m], t), Err(Policy(Denied))));
-    assert!(matches!(
-        jo.react(plans, m, Some("👍"), t),
-        Err(Policy(Denied))
-    ));
+    let (mina, jo) = (a.person(1), a.person(2));
+    for message in [[9; 16], elsewhere] {
+        assert_eq!(
+            mina.react(a.general, message, "👍", true, t).unwrap(),
+            Outcome::Gone {
+                message,
+                removed: false
+            }
+        );
+        let rows = mina.reaction_rows(a.general, message, 0, 5, t);
+        assert_eq!(rows.unwrap(), None);
+    }
+    let denied = jo.react(plans, elsewhere, "👍", true, t);
+    assert!(matches!(denied, Err(Policy(Denied))));
+    let denied = jo.reaction_rows(plans, elsewhere, 0, 5, t);
+    assert!(matches!(denied, Err(Policy(Denied))));
 }
 
 #[test]
@@ -194,7 +188,7 @@ fn members_react_in_channels_where_only_admins_post() {
         channel: a.general,
         admins_only: true,
     });
-    let r = one(a.person(2).react(a.general, m, Some("👀"), t).unwrap());
+    let r = one(a.person(2).react(a.general, m, "👀", true, t).unwrap());
     assert_eq!(r.reactions, vec![("👀".into(), vec![a.jo])]);
 }
 
@@ -205,45 +199,45 @@ fn losing_the_channel_between_read_and_write_takes_the_reactions_too() {
     let plans = a.apply(Create(a.room(vec![a.owner, a.jo])));
     let m = a.post(plans, 10, t);
     let jo = a.person(2);
-    assert_eq!(one(jo.react(plans, m, Some("👍"), t).unwrap()).version, 1);
-    // Jo read the message, then lost the channel before writing again.
-    let seen = jo.reactions(plans, &[m], t).unwrap();
-    assert_eq!(seen[0].version, 1);
+    // Jo reacts twice, then loses the channel before writing again.
+    one(jo.react(plans, m, "👍", true, t).unwrap());
+    let seen = one(jo.react(plans, m, "👀", true, t).unwrap());
     a.apply(Update(plans, a.room(vec![a.owner])));
     assert!(matches!(
-        jo.react(plans, m, Some("🎉"), t),
+        jo.react(plans, m, "🎉", true, t),
         Err(Policy(Denied))
     ));
     assert_eq!(a.rows(a.jo), 0);
-    let now_seen = a.person(1).reactions(plans, &[m], t).unwrap();
-    assert_eq!((now_seen[0].version, now_seen[0].reactions.len()), (2, 0));
+    let left = read(&a.person(1), plans, m, t);
+    assert!(left.reactions.is_empty());
+    assert_eq!(left.clock, seen.clock + 1, "both go in one change");
 }
 
 #[test]
-fn keeping_the_channel_keeps_the_reactions_and_the_version() {
+fn keeping_the_channel_keeps_the_reactions_and_the_clock() {
     let a = atlas();
     let t = now();
     let plans = a.apply(Create(a.room(vec![a.owner, a.jo])));
     let m = a.post(plans, 10, t);
-    one(a.person(2).react(plans, m, Some("👍"), t).unwrap());
+    let seen = one(a.person(2).react(plans, m, "👍", true, t).unwrap());
     // Saving the channel with the same people rewrites its member rows.
     a.apply(Update(plans, a.room(vec![a.owner, a.jo])));
-    let r = a.person(1).reactions(plans, &[m], t).unwrap();
-    assert_eq!((r[0].version, r[0].reactions.len()), (1, 1));
+    assert_eq!(read(&a.person(1), plans, m, t), seen);
 }
 
 #[test]
-fn a_removed_member_takes_their_reactions_and_raises_the_version() {
+fn a_removed_member_takes_all_their_reactions_in_one_change() {
     let a = atlas();
     let t = now();
     let m = a.post(a.general, 10, t);
-    one(a.person(2).react(a.general, m, Some("👍"), t).unwrap());
-    one(a.person(1).react(a.general, m, Some("👍"), t).unwrap());
+    one(a.person(2).react(a.general, m, "👍", true, t).unwrap());
+    one(a.person(2).react(a.general, m, "🎉", true, t).unwrap());
+    let seen = one(a.person(1).react(a.general, m, "👍", true, t).unwrap());
     a.apply(RemoveMember(a.jo));
     assert_eq!(a.rows(a.jo), 0);
-    let r = a.person(1).reactions(a.general, &[m], t).unwrap();
-    assert_eq!(r[0].version, 3);
-    assert_eq!(r[0].reactions, vec![("👍".into(), vec![a.owner])]);
+    let left = read(&a.person(1), a.general, m, t);
+    assert_eq!(left.clock, seen.clock + 1, "both go in one change");
+    assert_eq!(left.reactions, vec![("👍".into(), vec![a.owner])]);
 }
 
 #[test]
@@ -253,8 +247,8 @@ fn an_expired_message_is_gone_with_its_reactions() {
     let old = a.post(a.general, 10, t - 3 * DAY);
     let fresh = a.post(a.general, 11, t);
     let jo = a.person(2);
-    one(jo.react(a.general, old, Some("👍"), t).unwrap());
-    one(jo.react(a.general, fresh, Some("👍"), t).unwrap());
+    one(jo.react(a.general, old, "👍", true, t).unwrap());
+    one(jo.react(a.general, fresh, "👍", true, t).unwrap());
 
     // Hidden by retention before the purge reached it: already gone. Set at
     // a time the old message was not yet expired, so nothing is purged.
@@ -262,11 +256,12 @@ fn an_expired_message_is_gone_with_its_reactions() {
         days: 1,
         now: t - 3 * DAY,
     });
-    assert_eq!(jo.react(a.general, old, None, t).unwrap(), None);
-    let got = jo.reactions(a.general, &[old, fresh], t).unwrap();
     assert_eq!(
-        got.iter().map(|r| r.message).collect::<Vec<_>>(),
-        vec![fresh]
+        jo.react(a.general, old, "👍", false, t).unwrap(),
+        Outcome::Gone {
+            message: old,
+            removed: false
+        }
     );
 
     // The purge deletes its rows and version with it.
@@ -292,7 +287,7 @@ fn a_full_or_read_only_group_still_takes_reactions() {
     let t = now();
     let m = a.post(a.general, 10, t);
     let jo = a.person(2);
-    one(jo.react(a.general, m, Some("👍"), t).unwrap());
+    one(jo.react(a.general, m, "👍", true, t).unwrap());
     let used = a.store.usage(a.group).unwrap().logical_bytes;
     let limits = crate::GroupLimits {
         version: 1,
@@ -302,10 +297,7 @@ fn a_full_or_read_only_group_still_takes_reactions() {
     };
     a.store.set_limits(a.group, limits).unwrap();
     // Usage is reported, never enforced on reactions.
-    assert_eq!(
-        one(a.person(1).react(a.general, m, Some("🎉"), t).unwrap()).version,
-        2
-    );
+    one(a.person(1).react(a.general, m, "🎉", true, t).unwrap());
     let frozen = crate::GroupLimits {
         version: 2,
         max_people: 10,
@@ -313,11 +305,9 @@ fn a_full_or_read_only_group_still_takes_reactions() {
         read_only: true,
     };
     a.store.set_limits(a.group, frozen).unwrap();
-    assert_eq!(one(jo.react(a.general, m, None, t).unwrap()).version, 3);
-    assert_eq!(
-        one(jo.react(a.general, m, Some("👀"), t).unwrap()).version,
-        4
-    );
+    one(jo.react(a.general, m, "👍", false, t).unwrap());
+    let r = one(jo.react(a.general, m, "👀", true, t).unwrap());
+    assert_eq!(r.reactions.len(), 2);
 }
 
 #[test]
@@ -341,27 +331,14 @@ fn the_version_stays_after_the_last_reaction_goes_and_after_reopening() {
         let mina = store.session(g.group, &key(1)).unwrap();
         mina.send(&raw, t).unwrap();
         let m = [10; 16];
-        one(mina.react(g.general, m, Some("👍"), t).unwrap());
-        let r = one(mina.react(g.general, m, None, t).unwrap());
-        assert_eq!((r.version, r.reactions.len()), (2, 0));
-        let read = mina.reactions(g.general, &[m], t).unwrap();
-        assert_eq!((read[0].version, read[0].reactions.len()), (2, 0));
+        one(mina.react(g.general, m, "👍", true, t).unwrap());
+        one(mina.react(g.general, m, "👍", false, t).unwrap());
+        assert_eq!(version(&mina, g.general, m, t), 2);
         (g.group, g.general, m)
     };
     let store = Service::open(root.path()).unwrap();
-    let read = store
-        .session(group, &key(1))
-        .unwrap()
-        .reactions(general, &[m], t)
-        .unwrap();
-    assert_eq!(
-        read,
-        vec![Reactions {
-            message: m,
-            version: 2,
-            reactions: vec![]
-        }]
-    );
+    let mina = store.session(group, &key(1)).unwrap();
+    assert_eq!(version(&mina, general, m, t), 2);
 }
 
 #[test]
@@ -374,10 +351,10 @@ fn every_change_gets_a_later_sequence_for_live_delivery() {
     let (mina, jo) = (a.person(1), a.person(2));
     assert_eq!(mina.reaction_head().unwrap(), 0);
     let start = mina.reaction_head().unwrap();
-    one(jo.react(a.general, m, Some("👍"), t).unwrap());
-    one(jo.react(plans, p, Some("👍"), t).unwrap());
+    one(jo.react(a.general, m, "👍", true, t).unwrap());
+    one(jo.react(plans, p, "👍", true, t).unwrap());
     // A repeated write is no change.
-    one(jo.react(a.general, m, Some("👍"), t).unwrap());
+    one(jo.react(a.general, m, "👍", true, t).unwrap());
     let both = [a.general, plans];
     let seen = mina.reaction_changes(&both, start, 10).unwrap();
     assert_eq!(seen, vec![(a.general, m, 1, 1), (plans, p, 1, 2)]);
@@ -409,7 +386,7 @@ fn every_change_gets_a_later_sequence_for_live_delivery() {
     assert_eq!(mina.reaction_head().unwrap(), 3);
     let fresh = a.post(a.general, 12, t + 3 * DAY);
     one(mina
-        .react(a.general, fresh, Some("🎉"), t + 3 * DAY)
+        .react(a.general, fresh, "🎉", true, t + 3 * DAY)
         .unwrap());
     assert_eq!(
         mina.reaction_changes(&both, 3, 10).unwrap(),
@@ -428,8 +405,8 @@ fn cleanup_runs_only_where_access_changes() {
     let plans = a.apply(Create(a.room(vec![a.owner, a.jo])));
     let m = a.post(plans, 10, t);
     let g = a.post(a.general, 11, t);
-    one(a.person(2).react(plans, m, Some("👍"), t).unwrap());
-    one(a.person(2).react(a.general, g, Some("👍"), t).unwrap());
+    one(a.person(2).react(plans, m, "👍", true, t).unwrap());
+    one(a.person(2).react(a.general, g, "👍", true, t).unwrap());
 
     // Commands that change no one's access leave the reaction tables alone.
     let start = cleanups();
@@ -445,15 +422,13 @@ fn cleanup_runs_only_where_access_changes() {
     a.apply(Update(plans, a.room(vec![a.owner])));
     assert_eq!(cleanups(), start + 1);
     let mina = a.person(1);
-    let r = mina.reactions(plans, &[m], t).unwrap();
-    assert_eq!((r[0].version, r[0].reactions.len()), (2, 0));
+    assert!(read(&mina, plans, m, t).reactions.is_empty());
     assert_eq!(a.rows(a.jo), 1);
 
     // Jo removed: the rest goes too.
     a.apply(RemoveMember(a.jo));
     assert_eq!(cleanups(), start + 2);
-    let r = mina.reactions(a.general, &[g], t).unwrap();
-    assert_eq!((r[0].version, r[0].reactions.len()), (2, 0));
+    assert!(read(&mina, a.general, g, t).reactions.is_empty());
     assert_eq!(a.rows(a.jo), 0);
 }
 
@@ -462,7 +437,7 @@ fn cleanup_looks_reactions_up_by_member_never_scans_them() {
     let a = atlas();
     let t = now();
     let m = a.post(a.general, 10, t);
-    one(a.person(2).react(a.general, m, Some("👍"), t).unwrap());
+    one(a.person(2).react(a.general, m, "👍", true, t).unwrap());
     let plans: Vec<String> = a
         .store
         .with(a.group, |db| {
@@ -498,8 +473,8 @@ fn rows_page_in_the_same_order_as_a_whole_read() {
     let a = atlas();
     let t = now();
     let m = a.post(a.general, 10, t);
-    one(a.person(2).react(a.general, m, Some("👍"), t).unwrap());
-    one(a.person(1).react(a.general, m, Some("🎉"), t).unwrap());
+    one(a.person(2).react(a.general, m, "👍", true, t).unwrap());
+    one(a.person(1).react(a.general, m, "🎉", true, t).unwrap());
     let mina = a.person(1);
     let first = mina.reaction_rows(a.general, m, 0, 1, t).unwrap().unwrap();
     assert_eq!((first.version, first.rows.len(), first.more), (2, 1, true));
@@ -507,32 +482,22 @@ fn rows_page_in_the_same_order_as_a_whole_read() {
     assert_eq!((rest.rows.len(), rest.more), (1, false));
     let mut rows = first.rows;
     rows.extend(rest.rows);
-    let whole = mina.reactions(a.general, &[m], t).unwrap();
-    assert_eq!(super::group_rows(rows), whole[0].reactions);
-    assert_eq!(
-        mina.reaction_rows(a.general, [9; 16], 0, 5, t).unwrap(),
-        None
-    );
+    let whole = read(&mina, a.general, m, t);
+    assert_eq!(super::group_rows(rows), whole.reactions);
 }
 
 /// What the store must return, kept the simple way: live rows in the order
-/// they were made. A change is a new row; a removal takes the row away.
+/// they were made. One put on again after it was off counts from then.
 #[derive(Default)]
 struct Model(Vec<(Id, String)>);
 
 impl Model {
-    fn set(&mut self, member: Id, emoji: Option<&str>) {
-        let current = self
-            .0
-            .iter()
-            .find(|(m, _)| *m == member)
-            .map(|(_, e)| e.as_str());
-        if current == emoji {
-            return;
-        }
-        self.0.retain(|(m, _)| *m != member);
-        if let Some(emoji) = emoji {
-            self.0.push((member, emoji.to_owned()));
+    fn set(&mut self, member: Id, emoji: &str, on: bool) {
+        let row = (member, emoji.to_owned());
+        if !on {
+            self.0.retain(|r| *r != row);
+        } else if !self.0.contains(&row) {
+            self.0.push(row);
         }
     }
 
@@ -549,21 +514,12 @@ impl Model {
     }
 }
 
-/// The whole read and the paged rows of `m` both equal `expected`, and
-/// nobody is under two emojis.
+/// The whole message and the paged rows of `m` both have `expected`.
 fn agrees(s: &Session<'_>, channel: Id, m: Id, t: u64, page: u64, expected: &[(String, Vec<Id>)]) {
-    let whole = s.reactions(channel, &[m], t).unwrap().remove(0);
-    assert_eq!(whole.reactions, expected);
-    let mut seen = std::collections::HashSet::new();
-    assert!(whole
-        .reactions
-        .iter()
-        .flat_map(|(_, people)| people)
-        .all(|p| seen.insert(*p)));
+    assert_eq!(read(s, channel, m, t).reactions, expected);
     let (mut rows, mut skip) = (Vec::new(), 0);
     loop {
         let part = s.reaction_rows(channel, m, skip, page, t).unwrap().unwrap();
-        assert_eq!(part.version, whole.version);
         skip += part.rows.len() as u64;
         rows.extend(part.rows);
         if !part.more {
@@ -589,31 +545,28 @@ fn removals_and_re_reactions_reorder_emojis_by_first_reaction() {
     }
     let emojis = ["👍", "🎉", "❤️", "👀"];
     let mut model = Model::default();
-    let step = |model: &mut Model, who: usize, emoji: Option<&str>| {
+    let step = |model: &mut Model, who: usize, emoji: &str, on: bool| {
         let (n, id) = people[who];
-        one(a.person(n).react(a.general, m, emoji, t).unwrap());
-        model.set(id, emoji);
+        one(a.person(n).react(a.general, m, emoji, on, t).unwrap());
+        model.set(id, emoji, on);
         agrees(&a.person(1), a.general, m, t, 3, &model.expected());
     };
-    // 👍 first, then 🎉; the only early 👍 goes, so 🎉 leads, and coming
-    // back puts that person last under 👍.
-    step(&mut model, 0, Some("👍"));
-    step(&mut model, 1, Some("🎉"));
-    step(&mut model, 2, Some("👍"));
-    step(&mut model, 0, None);
-    step(&mut model, 2, None);
+    // 👍 first, then 🎉; every early 👍 goes, so 🎉 leads, and coming back
+    // puts that person last under 👍.
+    step(&mut model, 0, "👍", true);
+    step(&mut model, 1, "🎉", true);
+    step(&mut model, 2, "👍", true);
+    step(&mut model, 0, "👍", false);
+    step(&mut model, 2, "👍", false);
     assert_eq!(model.expected()[0].0, "🎉");
-    step(&mut model, 0, Some("👍"));
-    // Switching emoji moves a person, and can empty and reorder groups.
-    step(&mut model, 1, Some("👍"));
-    assert_eq!(model.expected()[0].0, "👍");
-    // Then a long mixed run of sets, switches, repeats and removals.
+    step(&mut model, 0, "👍", true);
+    // Then a long mixed run of both, repeats too.
     let mut seed = 7u32;
     for _ in 0..80 {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         let who = (seed >> 16) as usize % people.len();
-        let pick = (seed >> 8) as usize % (emojis.len() + 1);
-        step(&mut model, who, emojis.get(pick).copied());
+        let emoji = emojis[(seed >> 8) as usize % emojis.len()];
+        step(&mut model, who, emoji, (seed >> 24) & 3 != 0);
     }
 }
 
@@ -623,10 +576,10 @@ fn many_reactors_read_in_one_pass_and_in_order() {
     let a = atlas();
     let t = now();
     let m = a.post(a.general, 10, t);
-    // The first reaction creates the tables; the rest are written directly.
-    one(a.person(1).react(a.general, m, Some("👀"), t).unwrap());
+    // The rest are written directly.
+    one(a.person(1).react(a.general, m, "👀", true, t).unwrap());
     let mut model = Model::default();
-    model.set(a.owner, Some("👀"));
+    model.set(a.owner, "👀", true);
     let emojis = ["👍", "🎉", "❤️", "👀", "🙏"];
     let people: Vec<(Id, &str)> = (0..ROWS)
         .map(|n| {
@@ -666,11 +619,11 @@ fn many_reactors_read_in_one_pass_and_in_order() {
         })
         .unwrap();
     for (id, emoji) in &people {
-        model.set(*id, Some(emoji));
+        model.set(*id, emoji, true);
     }
     for (id, emoji) in people.iter().step_by(997) {
-        model.set(*id, None);
-        model.set(*id, Some(emoji));
+        model.set(*id, emoji, false);
+        model.set(*id, emoji, true);
     }
     agrees(&a.person(1), a.general, m, t, 1_000, &model.expected());
 

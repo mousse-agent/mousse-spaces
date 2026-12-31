@@ -2625,6 +2625,12 @@ async fn a_bots_desktop_answers_the_words_that_stand() {
     assert!(second["result"]["messageId"].is_string(), "{second}");
     let other = p.call("groups.bots.reply", &reply("three", &on, &[parent]));
     assert_eq!(other["error"], "question_answered");
+    let mut act = on.clone();
+    let done = p.call("groups.bots.check", &act);
+    assert_eq!(done["error"], "question_answered");
+    act["first"] = first["messageId"].clone();
+    let going_on = p.call("groups.bots.check", &act);
+    assert_eq!(going_on["result"], checked["result"], "{going_on}");
     let removed = writer.change(channel, [8; 16], now, edited.wrote, State::Removed, "");
     assert!(matches!(removed.await, Ok(Outcome::Saved(_))));
     let late = p.call("groups.bots.reply", &reply("four", &on, &more));

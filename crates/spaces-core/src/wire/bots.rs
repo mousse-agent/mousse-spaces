@@ -164,6 +164,5 @@ pub fn decode_check(body: &[u8]) -> Result<(Id, Reply)> {
     let mut f = Fields::decode(body)?;
     let check = (f.fixed(1)?, Reply::read(&mut f)?);
     f.finish()?;
-    ensure(check.1.first.is_none())?;
     Ok(check)
 }

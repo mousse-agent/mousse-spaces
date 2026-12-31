@@ -98,7 +98,7 @@ fn whatever_changes_on_a_message_comes_with_the_message_it_shows_on() {
     saved(a.choose(1, Some(reply)));
     assert_eq!(ids(&next("a choice")), [1]);
     a.person(KIM)
-        .react(a.general, [2; 16], Some("👀"), 1000)
+        .react(a.general, [2; 16], "👀", true, 1000)
         .unwrap();
     assert_eq!(next("a reaction")[0].reactions[0].0, "👀");
     saved(a.edit(JO, 2, "The blue one"));
@@ -195,7 +195,7 @@ fn a_page_that_is_cut_says_what_it_covers() {
     assert!(ids(&around.messages).contains(&5) && around.older && around.newer);
     // However little fits, one message comes, and it names what is missing.
     a.person(KIM)
-        .react(a.general, [9; 16], Some("👀"), 1000)
+        .react(a.general, [9; 16], "👀", true, 1000)
         .unwrap();
     let one = page(At::Newest, 1);
     assert_eq!((ids(&one.messages), one.from), (vec![9], 9));

@@ -4,7 +4,7 @@
 //! `update_required`. Private conversations get no reactions in this version.
 use super::{connect, fixed, object, Profile};
 use crate::{Result, INVALID};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use spaces_core::wire::reactions::{valid_emoji, Entry, MAX_IDS};
 use spaces_core::Id;
@@ -26,13 +26,8 @@ struct React {
     group_id: String,
     channel_id: String,
     message_id: String,
-    /// Present, and `null` to remove.
-    #[serde(deserialize_with = "nullable")]
-    emoji: Option<String>,
-}
-
-fn nullable<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
-    Option::deserialize(d)
+    emoji: String,
+    on: bool,
 }
 
 /// 1 to 64 message IDs, none twice.
@@ -85,11 +80,13 @@ pub(super) async fn react(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: React = object(input)?;
     let channel = fixed::<16>(&req.channel_id)?;
     let message = fixed::<16>(&req.message_id)?;
-    if req.emoji.as_deref().is_some_and(|e| !valid_emoji(e)) {
+    if !valid_emoji(&req.emoji) {
         return Err(INVALID);
     }
     let mut client = connect(&profile.groups, &req.group_id).await?;
-    let entry = client.react(channel, message, req.emoji.as_deref()).await?;
+    client.react(channel, message, &req.emoji, req.on).await?;
+    let now = client.reactions(channel, &[message]).await?.pop();
+    let entry = now.ok_or(crate::Failure("gone"))?;
     Ok(json!({
         "groupId":req.group_id,
         "channelId":req.channel_id,

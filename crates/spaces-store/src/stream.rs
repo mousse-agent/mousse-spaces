@@ -108,6 +108,8 @@ pub struct News {
     pub floor: u64,
     pub changes: Option<Changes>,
     pub reads: Vec<Read>,
+    /// This is not all of it: ask again after the last place here.
+    pub more: bool,
 }
 
 impl Session<'_> {
@@ -190,6 +192,7 @@ impl Session<'_> {
                     reads: from.reads,
                 },
             };
+            let (reads, more_reads) = reads(db, &actor, channel, floor, place)?;
             Ok(Some(News {
                 floor,
                 changes: (!page.messages.is_empty()).then_some(Changes {
@@ -197,30 +200,40 @@ impl Session<'_> {
                     messages: page.messages,
                     more,
                 }),
-                reads: reads(db, &actor, channel, floor, place)?,
+                reads,
+                more: more || more_reads,
             }))
         })
     }
 }
 
-/// The reader's places that moved after `place`, each where it is now.
+/// The reader's places that moved after `place`, each where it is now, and
+/// whether there are more of them.
 fn reads(
     db: &Connection,
     actor: &Principal,
     channel: Id,
     floor: u64,
     place: Place,
-) -> Result<Vec<Read>> {
+) -> Result<(Vec<Read>, bool)> {
     let Principal::Person { id: member, .. } = actor else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let mut q = db.prepare_cached(
         "SELECT moved,parent,seq FROM read_places
          WHERE member=? AND channel=? AND moved>? ORDER BY moved LIMIT ?",
     )?;
-    let mut rows = q.query(params![member, channel, integer(place.reads)?, MOST as i64])?;
+    let mut rows = q.query(params![
+        member,
+        channel,
+        integer(place.reads)?,
+        MOST as i64 + 1
+    ])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
+        if out.len() == MOST {
+            return Ok((out, true));
+        }
         let parent: Vec<u8> = r.get(1)?;
         let parent = Id::try_from(parent.as_slice()).ok();
         out.push(Read {
@@ -237,5 +250,5 @@ fn reads(
             },
         });
     }
-    Ok(out)
+    Ok((out, false))
 }
