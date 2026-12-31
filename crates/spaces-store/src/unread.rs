@@ -35,8 +35,8 @@ pub(crate) fn main(db: &Connection, member: Id, channel: Id, after: u64) -> Resu
 /// (`r`), above the number `?3`.
 fn under(what: &str) -> String {
     format!(
-        "(SELECT {what} FROM messages m WHERE m.parent=r.parent AND m.seq>max(r.seq,?3)
-            AND NOT m.also AND {OTHERS})"
+        "(SELECT {what} FROM messages m WHERE m.parent=r.parent
+            AND m.seq>max(r.seq,r.follows,?3) AND NOT m.also AND {OTHERS})"
     )
 }
 
@@ -51,7 +51,7 @@ pub(crate) fn replies(
 ) -> Result<Option<u64>> {
     db.prepare_cached(&format!(
         "SELECT {} FROM read_places r
-         WHERE r.member=?1 AND r.channel=?2 AND r.parent=?4 AND r.following",
+         WHERE r.member=?1 AND r.channel=?2 AND r.parent=?4 AND r.follows IS NOT NULL",
         under("count(*)")
     ))?
     .query_row(params![member, channel, integer(floor)?, parent], |r| {
@@ -67,7 +67,7 @@ pub(crate) fn all_replies(db: &Connection, member: Id, channel: Id, floor: u64) 
     let n = db
         .prepare_cached(&format!(
             "SELECT coalesce(sum({}),0) FROM read_places r
-             WHERE r.member=?1 AND r.channel=?2 AND r.following",
+             WHERE r.member=?1 AND r.channel=?2 AND r.follows IS NOT NULL",
             under("count(*)")
         ))?
         .query_row(params![member, channel, integer(floor)?], |r| r.get(0))?;
@@ -87,7 +87,7 @@ pub(crate) fn with_unread_replies(
     let ids = db
         .prepare_cached(&format!(
             "SELECT parent FROM (SELECT r.parent,{} newest FROM read_places r
-                WHERE r.member=?1 AND r.channel=?2 AND r.following)
+                WHERE r.member=?1 AND r.channel=?2 AND r.follows IS NOT NULL)
              WHERE newest IS NOT NULL ORDER BY newest DESC LIMIT ?4",
             under("max(m.seq)")
         ))?

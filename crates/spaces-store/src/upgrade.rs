@@ -45,8 +45,8 @@ pub(crate) fn run(db: &mut Connection) -> Result<()> {
     stream::start(&tx)?;
     if has_table(&tx, "member_reads")? {
         tx.execute_batch(
-            "INSERT INTO read_places(member,channel,parent,seq,following)
-                SELECT member_id,channel_id,x'',seq,0 FROM member_reads WHERE seq>0;
+            "INSERT INTO read_places(member,channel,parent,seq)
+                SELECT member_id,channel_id,x'',seq FROM member_reads WHERE seq>0;
              DROP TABLE member_reads;",
         )?;
     }

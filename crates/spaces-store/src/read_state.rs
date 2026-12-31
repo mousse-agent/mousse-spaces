@@ -2,9 +2,9 @@
 //! list, and in the replies to one message. Exempt from `read_only` and
 //! `max_bytes`, never bumps the Group's revision.
 //!
-//! The same row says whether they follow those replies, so that new ones
-//! count as unread for them: they wrote the message, wrote there, or were
-//! named there.
+//! The same row says from which reply on they follow the others, so that
+//! those count as unread for them: they wrote the message, wrote there, or
+//! were named there. That says nothing about what they read.
 use crate::{
     current::{counter, integer},
     retention, unread, Connection, Id, Principal, Result, Session,
@@ -17,32 +17,29 @@ pub(crate) fn list(parent: &Option<Id>) -> &[u8] {
     parent.as_ref().map_or(&[], |id| id)
 }
 
-/// The last number `member` read in a list, and whether they follow it.
+/// The last number `member` read in a list. `None`: nothing yet.
 pub(crate) fn place(
     db: &Connection,
     member: Id,
     channel: Id,
     parent: Option<Id>,
-) -> Result<Option<(u64, bool)>> {
-    let row: Option<(i64, bool)> = db
-        .prepare_cached(
-            "SELECT seq,following FROM read_places WHERE channel=? AND parent=? AND member=?",
-        )?
-        .query_row(params![channel, list(&parent), member], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?;
-    row.map(|(seq, following)| Ok((counter(seq)?, following)))
-        .transpose()
+) -> Result<Option<u64>> {
+    db.prepare_cached(
+        "SELECT seq FROM read_places WHERE channel=? AND parent=? AND member=? AND seq>0",
+    )?
+    .query_row(params![channel, list(&parent), member], |r| r.get(0))
+    .optional()?
+    .map(counter)
+    .transpose()
 }
 
 /// A person follows the replies to `parent` from the reply `seq` on.
 pub(crate) fn follow(db: &Connection, member: Id, channel: Id, parent: Id, seq: i64) -> Result<()> {
     db.execute(
-        "INSERT INTO read_places(member,channel,parent,seq,following)
-         SELECT id,?2,?3,?4-1,1 FROM members WHERE id=?1 AND active
+        "INSERT INTO read_places(member,channel,parent,seq,follows)
+         SELECT id,?2,?3,0,?4-1 FROM members WHERE id=?1 AND active
          ON CONFLICT(channel,parent,member) DO UPDATE
-            SET seq=max(seq,excluded.seq),following=1 WHERE NOT following",
+            SET follows=excluded.follows WHERE follows IS NULL",
         params![member, channel, parent, seq],
     )?;
     Ok(())
@@ -96,14 +93,15 @@ impl Session<'_> {
                     |r| r.get(0),
                 )?,
             };
-            let (at, following) = place(db, member, channel, parent)?.unwrap_or_default();
+            let at = place(db, member, channel, parent)?.unwrap_or(0);
             let seq = seq.min(counter(head)?).max(at);
             if seq > at {
                 // A new row: its number says that this move is the newest.
                 db.execute(
-                    "INSERT OR REPLACE INTO read_places(member,channel,parent,seq,following)
-                     VALUES(?,?,?,?,?)",
-                    params![member, channel, list(&parent), integer(seq)?, following],
+                    "INSERT OR REPLACE INTO read_places(member,channel,parent,seq,follows)
+                     VALUES(?1,?2,?3,?4,(SELECT follows FROM read_places
+                        WHERE channel=?2 AND parent=?3 AND member=?1))",
+                    params![member, channel, list(&parent), integer(seq)?],
                 )?;
             }
             let floor = retention::floor(db, channel, retention::now())?;

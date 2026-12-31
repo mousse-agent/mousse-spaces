@@ -375,6 +375,7 @@ async fn what_did_not_fit_with_a_message_is_read_after_it() {
 }
 
 /// The Group starts to keep messages for a day only, while a watch is open.
+/// One more message gets a day old soon after, and nobody writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_watch_is_told_what_expired() {
     let root = tempfile::tempdir().unwrap();
@@ -382,23 +383,26 @@ async fn a_watch_is_told_what_expired() {
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
     let local = store.session(g.group, &mina).unwrap();
-    let old = now().unwrap() - 3 * 86_400_000;
-    let message = spaces_core::wire::Message {
-        group: g.group,
-        channel: g.general,
-        id: [10; 16],
-        member: g.owner,
-        author: mina.public_key(),
-        created: old,
-        text: "Hello".into(),
-    };
-    local.send(&message.signed(&mina).unwrap(), old).unwrap();
+    let day = 86_400_000;
+    let start = now().unwrap();
+    for (id, at) in [(10, start - 3 * day), (11, start - day + 5000)] {
+        let message = spaces_core::wire::Message {
+            group: g.group,
+            channel: g.general,
+            id: [id; 16],
+            member: g.owner,
+            author: mina.public_key(),
+            created: at,
+            text: "Hello".into(),
+        };
+        local.send(&message.signed(&mina).unwrap(), at).unwrap();
+    }
     drop(store);
     let server = Keys::generate().start(root.path()).await;
     let client = server.endpoint.open(&mina, g.group).await.unwrap();
     let watching = client.watch(&[(g.general, None)], None).await;
     let (mut sub, watched) = watching.unwrap();
-    assert_eq!((watched[0].head, watched[0].floor), (1, 0));
+    assert_eq!((watched[0].head, watched[0].floor), (2, 0));
     let mut owner = server.endpoint.open(&mina, g.group).await.unwrap();
     owner.group_info().await.unwrap();
     owner
@@ -407,20 +411,20 @@ async fn a_watch_is_told_what_expired() {
         .unwrap();
     let place = loop {
         match next(&mut sub).await {
-            LiveEvent::Expired { floor, place, .. } => {
-                assert_eq!(floor, 1);
-                break place;
-            }
-            LiveEvent::Changed { .. } => {}
+            LiveEvent::Expired {
+                floor: 2, place, ..
+            } => break place,
+            LiveEvent::Expired { floor: 1, .. } | LiveEvent::Changed { .. } => {}
             _ => panic!("nothing else happened"),
         }
     };
+    assert!(now().unwrap() > start + 5000);
     let after = say(&mut owner, g.general, "After", None).await;
     let (posts, now) = messages(&mut sub).await;
     assert_eq!(posts, [after]);
     assert!(now.clock > place.clock);
     let page = page(&mut owner, newest(g.general)).await;
-    assert_eq!((page.floor, page.posts.len(), page.older), (1, 1, false));
+    assert_eq!((page.floor, page.posts.len(), page.older), (2, 1, false));
     server.shutdown().await;
 }
 

@@ -17,7 +17,7 @@ fn summary(db: &Connection, actor: &Principal, channel: Channel) -> Result<Chann
     let floor = crate::retention::floor(db, channel.id, crate::retention::now())?;
     let (mut max_read, mut unread_replies) = (None, 0);
     if let Principal::Person { id, .. } = actor {
-        max_read = crate::read_state::place(db, *id, channel.id, None)?.map(|(seq, _)| seq);
+        max_read = crate::read_state::place(db, *id, channel.id, None)?;
         unread_replies = crate::unread::all_replies(db, *id, channel.id, floor)?;
     }
     Ok(ChannelSummary {

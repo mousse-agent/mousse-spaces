@@ -1,5 +1,8 @@
 //! Group message retention.
-use crate::{Connection, Id, Result};
+use crate::{
+    current::{counter, integer},
+    Connection, Id, Result,
+};
 use rusqlite::{params, OptionalExtension};
 use spaces_core::Error::Limit;
 
@@ -133,6 +136,26 @@ pub(crate) fn floor(db: &Connection, channel: Id, now: u64) -> Result<u64> {
         .optional()?
         .unwrap_or(0);
     u64::try_from(hidden.max(purged)).map_err(|_| crate::Error::Invalid)
+}
+
+/// When the oldest message of `channel` above `floor` expires. `None`: it is
+/// empty, or the Group keeps its messages.
+pub(crate) fn next(db: &Connection, channel: Id, floor: u64) -> Result<Option<u64>> {
+    let days = days(db)?;
+    if days == 0 {
+        return Ok(None);
+    }
+    let committed: Option<i64> = db
+        .prepare_cached(
+            "SELECT committed FROM messages WHERE channel=? AND seq>? ORDER BY seq LIMIT 1",
+        )?
+        .query_row(params![channel, integer(floor)?], |r| r.get(0))
+        .optional()?;
+    // It is kept through its last millisecond (`cutoff`).
+    let kept = days.saturating_mul(DAY_MS).saturating_add(1);
+    committed
+        .map(|at| Ok(counter(at)?.saturating_add(kept)))
+        .transpose()
 }
 
 /// A purged message's channel, sequence, author, digest and commit time.

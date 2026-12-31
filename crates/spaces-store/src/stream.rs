@@ -31,9 +31,20 @@ pub(crate) fn start(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Note that something about `message` changed, with the next clock of its
-/// channel. Nothing happens for a message that is no longer kept.
+/// Note that something about `message` changed: it gets the next clock of its
+/// channel, and after it each question that shows it as its answer. Nothing
+/// happens for a message that is no longer kept.
 pub(crate) fn stamp(db: &Connection, message: Id) -> Result<()> {
+    let mut q = db.prepare_cached("SELECT message FROM message_changes WHERE reply=?")?;
+    let questions = q.query_map([message], |r| r.get(0))?;
+    let questions = questions.collect::<rusqlite::Result<Vec<Id>>>()?;
+    for message in std::iter::once(message).chain(questions) {
+        tick(db, message)?;
+    }
+    Ok(())
+}
+
+fn tick(db: &Connection, message: Id) -> Result<()> {
     db.execute(
         "INSERT INTO channel_clock SELECT channel,1 FROM messages WHERE id=?
          ON CONFLICT(channel) DO UPDATE SET clock=clock+1",
@@ -106,6 +117,8 @@ fn moved(db: &Connection, actor: &Principal, channel: Id) -> Result<u64> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct News {
     pub floor: u64,
+    /// When the next message expires (Unix ms), if one ever does.
+    pub expires: Option<u64>,
     pub changes: Option<Changes>,
     pub reads: Vec<Read>,
     /// This is not all of it: ask again after the last place here.
@@ -145,7 +158,7 @@ impl Session<'_> {
                 place,
                 head: counter(retention::head(db, channel)?)?,
                 floor: retention::floor(db, channel, now)?,
-                read: read.map(|(seq, _)| seq),
+                read,
                 reset,
             })
         })
@@ -195,6 +208,7 @@ impl Session<'_> {
             let (reads, more_reads) = reads(db, &actor, channel, floor, place)?;
             Ok(Some(News {
                 floor,
+                expires: retention::next(db, channel, floor)?,
                 changes: (!page.messages.is_empty()).then_some(Changes {
                     place,
                     messages: page.messages,

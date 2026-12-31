@@ -153,6 +153,24 @@ pub fn starting_children() -> std::sync::RwLockWriteGuard<'static, ()> {
 }
 
 impl Error {
+    /// Whether the server answered with this, and the Group's file is sound.
+    /// The others are a fault of the file, the disk or the system.
+    pub(crate) fn is_answer(&self) -> bool {
+        match self {
+            Self::Policy(_)
+            | Self::ReadersChanged
+            | Self::Unconfirmed
+            | Self::Account(_)
+            | Self::Request
+            | Self::Gone
+            | Self::QuestionChanged
+            | Self::QuestionRemoved
+            | Self::QuestionAnswered
+            | Self::UpdateRequired => true,
+            Self::Storage(_) | Self::Io(_) | Self::Busy | Self::Invalid | Self::Random => false,
+        }
+    }
+
     /// A full disk or a failing one: SQLite's `SQLITE_FULL` or `SQLITE_IOERR`,
     /// or a file operation that failed with a disk-full, quota, or I/O error.
     /// A failure inside a transaction rolls back; one during a post-commit

@@ -372,7 +372,7 @@ impl Session<'_> {
                 to: if newer { to } else { head },
                 older,
                 newer,
-                read: read.map(|(seq, _)| seq),
+                read,
                 messages: page.messages,
                 parents,
                 unread: waiting,

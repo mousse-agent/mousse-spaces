@@ -1347,10 +1347,21 @@ async fn live_with_keepalive<S>(
                 _ => std::future::pending().await,
             }
         };
+        // By the wall clock, looked at again with every ping.
+        let expires = sub.expires_in();
+        let expired_message = async {
+            match expires {
+                Some(left) => tokio::time::sleep(left).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             () = revoked => {
                 denied(&mut socket).await;
                 return;
+            }
+            () = expired_message => {
+                poll = true;
             }
             () = narrowed => {
                 poll = true;

@@ -13,7 +13,7 @@ use spaces_core::{
 use spaces_store::RemoteSession;
 use std::{
     collections::BTreeMap,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Encoded event bytes in one poll; the rest follows on the next poll.
@@ -50,6 +50,8 @@ pub(crate) struct Subscription {
     pub(super) member_id: Option<Id>,
     /// The watched channels, each from where its device left it.
     pub(super) stream: Vec<Watching>,
+    /// When the next message of these channels expires (Unix ms).
+    pub(super) expires: Option<u64>,
     /// Round-robin cursor so a busy channel cannot starve later channels.
     pub(super) next_channel: usize,
     /// While the changes up to a revision take more than one page: that
@@ -86,6 +88,11 @@ impl Subscription {
     }
     pub fn member_id(&self) -> Option<Id> {
         self.member_id
+    }
+    /// How long until a watched channel has lost a message by its age.
+    pub fn expires_in(&self) -> Option<Duration> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        Some(Duration::from_millis(self.expires?).saturating_sub(now))
     }
     fn watching(&mut self, channel: Id) -> Option<&mut Watching> {
         self.stream.iter_mut().find(|w| w.channel == channel)

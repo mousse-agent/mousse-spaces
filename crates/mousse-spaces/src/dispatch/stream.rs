@@ -72,6 +72,7 @@ impl Engine {
             revision: last,
             member_id,
             stream: std::mem::take(watching),
+            expires: None,
             next_channel: 0,
             paging: None,
             private,
@@ -103,6 +104,7 @@ pub(super) fn events(
         used
     };
     let mut more = false;
+    sub.expires = None;
     let start = sub.next_channel % sub.stream.len().max(1);
     for i in (start..sub.stream.len()).chain(0..start) {
         let Watching {
@@ -133,6 +135,7 @@ pub(super) fn events(
             full = push(expired, Mark::Floor(channel, news.floor));
         }
         more |= news.more;
+        sub.expires = sub.expires.into_iter().chain(news.expires).min();
         if let Some(changes) = news.changes {
             full = push(changes.encode(channel), Mark::Place(channel, changes.place));
         }
