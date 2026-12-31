@@ -112,17 +112,13 @@ fn recoverable_id(handle: &str, token: Id) -> Id {
     id
 }
 
-/// Refuse a request for matches before anything is contacted. Version 1 never
-/// had the field, so there it stays an unknown one.
-pub(super) fn check(profile: &Profile, asked: Option<&[String]>) -> Result<()> {
+/// Refuse a request for matches before anything is contacted.
+pub(super) fn check(asked: Option<&[String]>) -> Result<()> {
     let Some(tokens) = asked else {
         return Ok(());
     };
     let mut seen = HashSet::new();
-    if profile.floorless
-        || tokens.len() > CANDIDATES
-        || !tokens.iter().all(|t| is_token(t) && seen.insert(t))
-    {
+    if tokens.len() > CANDIDATES || !tokens.iter().all(|t| is_token(t) && seen.insert(t)) {
         return Err(INVALID);
     }
     Ok(())
@@ -302,10 +298,9 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         .map_or_else(|| req.text.clone(), |f| f.text(&req.text));
     let recoverable = match req.created_at {
         None => None,
-        Some(created) if !profile.floorless && (1..=SAFE_INTEGER).contains(&created) => {
+        Some(created) if (1..=SAFE_INTEGER).contains(&created) => {
             Some((recoverable_id(&req.group_id, fixed(token)?), created))
         }
-        // Version 1 never had the field.
         Some(_) => return Err(INVALID),
     };
 

@@ -4,7 +4,7 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use mousse_spaces_client::{Operation, Profile, CAPABILITIES, CAPABILITIES_V1, FRAME, LIMIT};
+use mousse_spaces_client::{Operation, Profile, FRAME, LIMIT};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
@@ -83,9 +83,9 @@ struct Unwatch {
 #[serde(deny_unknown_fields)]
 struct Hello {
     version: u32,
-    /// What the desktop's readers take past old caps (version 2): announced
-    /// to the member's other devices. A desktop sends it only once its
-    /// readers take larger values.
+    /// What the desktop's readers take past old caps: announced to the
+    /// member's other devices. A desktop sends it only once its readers take
+    /// larger values.
     #[serde(default)]
     abilities: Vec<String>,
 }
@@ -97,25 +97,15 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T> {
     serde_json::from_str(raw).map_err(|_| INVALID)
 }
 
-/// The reply, the version, and the abilities the desktop declared (set on
-/// the profile once it is loaded).
-fn hello(input: &str) -> Result<(Value, u32, Vec<String>)> {
-    // Version 1 keeps its original list. Version 2 adds the Group edit ops
-    // and `groups.watch`.
+/// The one version of this protocol.
+const VERSION: u32 = 2;
+
+/// The abilities the desktop declared, set on the profile once it is loaded.
+fn hello(input: &str) -> Result<Vec<String>> {
     let h = object::<Hello>(input)?;
-    match h.version {
-        1 if h.abilities.is_empty() => Ok((
-            json!({"version":1, "capabilities":CAPABILITIES_V1}),
-            1,
-            Vec::new(),
-        )),
-        2 => Ok((
-            json!({"version":2, "capabilities":CAPABILITIES.as_slice()}),
-            2,
-            h.abilities,
-        )),
-        _ => Err("unsupported"),
-    }
+    (h.version == VERSION)
+        .then_some(h.abilities)
+        .ok_or("unsupported")
 }
 
 fn frame(reader: &mut impl Read, first: u8) -> io::Result<Vec<u8>> {
@@ -316,7 +306,6 @@ async fn serve(
     let mut writer = io::stdout().lock();
     let mut ids = HashSet::new();
     let mut profile: Option<Profile> = None;
-    let mut version = 0;
     let queue = Queue::default();
     let mut watches = tokio::task::JoinSet::new();
     let mut next_watch = 0u64;
@@ -345,9 +334,7 @@ async fn serve(
                     {
                         p.raise_approvals(&group, Some(&conversation)).await;
                         for ev in p.take_events() {
-                            if version >= 2 {
-                                guarded(dog, &mut writer, &ev)?;
-                            }
+                            guarded(dog, &mut writer, &ev)?;
                         }
                     }
                 }
@@ -408,172 +395,68 @@ async fn serve(
             if req.op == "hello" {
                 Err(INVALID)
             } else if req.op == "groups.watch" {
-                // Pushed events go only to a parent that said hello v2.
-                if version < 2 {
-                    Err("unsupported")
-                } else {
-                    let result =
-                        p.watch(input)
-                            .await
-                            .map_err(|e| e.code())
-                            .map(|(mut value, w)| {
-                                next_watch += 1;
-                                value["watchId"] = json!(next_watch.to_string());
-                                queue.open(next_watch, w.group_id());
-                                let task = watches.spawn(forward(w, next_watch, queue.clone()));
-                                running.insert(next_watch, task);
-                                value
-                            });
-                    // Requests that reached this owner's bots while no watch
-                    // ran (a restart) get their cards now, once.
-                    if let Ok(value) = &result {
-                        if let Some(group) = value["groupId"].as_str() {
-                            p.raise_approvals(group, None).await;
-                        }
+                let result = p
+                    .watch(input)
+                    .await
+                    .map_err(|e| e.code())
+                    .map(|(mut value, w)| {
+                        next_watch += 1;
+                        value["watchId"] = json!(next_watch.to_string());
+                        queue.open(next_watch, w.group_id());
+                        let task = watches.spawn(forward(w, next_watch, queue.clone()));
+                        running.insert(next_watch, task);
+                        value
+                    });
+                // Requests that reached this owner's bots while no watch
+                // ran (a restart) get their cards now, once.
+                if let Ok(value) = &result {
+                    if let Some(group) = value["groupId"].as_str() {
+                        p.raise_approvals(group, None).await;
                     }
-                    // Hosted Groups raise pass events before the reply to `groups.watch`.
-                    for ev in p.take_events() {
-                        if version >= 2 {
-                            guarded(dog, &mut writer, &ev)?;
-                        }
-                    }
-                    result
                 }
+                // Hosted Groups raise pass events before the reply to `groups.watch`.
+                for ev in p.take_events() {
+                    guarded(dog, &mut writer, &ev)?;
+                }
+                result
             } else if req.op == "groups.unwatch" {
-                if version < 2 {
-                    Err("unsupported")
-                } else {
-                    object::<Unwatch>(input).map(|u| {
-                        unwatched.clear();
-                        // Same barrier as an ended watch: queued notices are
-                        // dropped and `ended` is its last frame, after this reply.
-                        let ended = queue.unwatch(&p.watched_handle(&u.group_id));
-                        unwatched.extend(ended.iter().copied());
-                        for id in &ended {
-                            if let Some(task) = running.remove(id) {
-                                task.abort();
-                            }
+                object::<Unwatch>(input).map(|u| {
+                    unwatched.clear();
+                    // Same barrier as an ended watch: queued notices are
+                    // dropped and `ended` is its last frame, after this reply.
+                    let ended = queue.unwatch(&p.watched_handle(&u.group_id));
+                    unwatched.extend(ended.iter().copied());
+                    for id in &ended {
+                        if let Some(task) = running.remove(id) {
+                            task.abort();
                         }
-                        json!({"groupId":u.group_id,"unwatched":!ended.is_empty()})
-                    })
-                }
+                    }
+                    json!({"groupId":u.group_id,"unwatched":!ended.is_empty()})
+                })
             } else {
                 let op = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&req.op);
                 let result = match Operation::deserialize(op) {
-                    // The runner's view of a personal bot: version 2 only.
-                    Ok(Operation::RightsRead)
-                        if version < 2 && mousse_spaces_client::runner_asked(input) =>
-                    {
-                        Err("access_denied")
-                    }
-                    // Hosted Groups need events, so their operations are version 2 only.
-                    Ok(op)
-                        if version >= 2
-                            || !matches!(
-                                op,
-                                Operation::Create
-                                    | Operation::CreateStatus
-                                    | Operation::PassSupply
-                                    | Operation::IssuersSet
-                                    | Operation::BotsPrepare
-                                    | Operation::BotsRegister
-                                    | Operation::BotsApprove
-                                    | Operation::BotsRemove
-                                    | Operation::BotsList
-                                    | Operation::BotsPending
-                                    | Operation::BotsMentions
-                                    | Operation::BotsReply
-                                    | Operation::BotsReplyStatus
-                                    | Operation::BotsCheck
-                                    | Operation::Retention
-                                    | Operation::ChannelPosting
-                                    | Operation::ChannelMute
-                                    | Operation::Leave
-                                    | Operation::Delete
-                                    | Operation::TransferOffer
-                                    | Operation::TransferPending
-                                    | Operation::TransferAccept
-                                    | Operation::TransferStatus
-                                    | Operation::ApprovalsDraftContext
-                                    | Operation::ApprovalsDraftSupply
-                                    | Operation::ApprovalsDraftFail
-                                    | Operation::OwnerRequests
-                                    | Operation::OwnerCommit
-                                    | Operation::OwnerJournalRead
-                                    | Operation::OwnerJournalAppend
-                                    | Operation::OwnerReceipts
-                                    | Operation::OwnerReceiptsRecord
-                                    | Operation::OwnerPublicationLookup
-                                    | Operation::OwnerPublicationCommit
-                                    | Operation::OwnerCurrent
-                                    | Operation::OwnerVerified
-                                    | Operation::WakeTake
-                                    | Operation::WakeVerified
-                                    | Operation::WakeOpen
-                                    | Operation::OwnerToolsObserve
-                                    | Operation::OwnerSession
-                                    | Operation::OwnerAccess
-                                    | Operation::OwnerReceipt
-                                    | Operation::PersonalList
-                                    | Operation::PersonalAdd
-                                    | Operation::PersonalStatus
-                                    | Operation::PhonePersonalReserve
-                                    | Operation::PhonePersonalConfirm
-                                    | Operation::PhonePersonalEnd
-                                    | Operation::PhonePersonalExpire
-                                    | Operation::PhonePersonalStatus
-                                    | Operation::PhonePersonalPending
-                                    | Operation::PhonePersonalRevoke
-                                    | Operation::ServersList
-                                    | Operation::ServersRemove
-                                    | Operation::ServerReview
-                                    | Operation::ServerTrust
-                                    | Operation::MessagesGet
-                                    | Operation::MessagesRead
-                                    | Operation::MessagesEdit
-                                    | Operation::MessagesRemove
-                                    | Operation::MessagesAnswer
-                                    | Operation::React
-                                    | Operation::Abilities
-                            ) =>
-                    {
-                        p.request(op, input).await.map_err(|e| e.code())
-                    }
+                    Ok(op) => p.request(op, input).await.map_err(|e| e.code()),
                     _ => Err("unsupported"),
                 };
                 // Pass events go just before the reply that raised them.
                 for ev in p.take_events() {
-                    if version >= 2 {
-                        guarded(dog, &mut writer, &ev)?;
-                    }
+                    guarded(dog, &mut writer, &ev)?;
                 }
-                // Wakes only to a version 2 desktop session; taken only then,
-                // so they wait for one rather than being lost.
-                if version >= 2 {
-                    for ev in p.take_wakes() {
-                        guarded(dog, &mut writer, &ev)?;
-                    }
+                for ev in p.take_wakes() {
+                    guarded(dog, &mut writer, &ev)?;
                 }
                 result
             }
         } else if req.op == "hello" {
-            hello(input).and_then(|(mut response, v, declared)| {
+            hello(input).and_then(|declared| {
                 let mut loaded = desktop::load()?;
-                version = v;
-                if version >= 2 {
-                    response["capabilities"] = json!(loaded.capabilities());
-                }
+                let mut response = json!({"version":VERSION, "capabilities":loaded.capabilities()});
                 // Only when declared: the reply stays as it was for others.
                 if !declared.is_empty() {
                     response["abilities"] = json!(loaded.declare_abilities(&declared));
                 }
                 profile = Some(loaded);
-                if version < 2 {
-                    if let Some(p) = profile.as_mut() {
-                        p.hide_hosted();
-                        p.without_floor();
-                    }
-                }
                 Ok(response)
             })
         } else {
@@ -588,10 +471,10 @@ async fn serve(
         for event in queue.take_watches(&std::mem::take(&mut unwatched)) {
             guarded(dog, &mut writer, &event)?;
         }
-        // After the first version 2 hello (so after a restart): draft jobs
-        // still waiting for this owner's desktop are announced again, with
-        // no watch needed. After the reply, never part of it; bounded.
-        if greeted && version >= 2 {
+        // After the hello (so after a restart): draft jobs still waiting for
+        // this owner's desktop are announced again, with no watch needed.
+        // After the reply, never part of it; bounded.
+        if greeted {
             if let Some(p) = profile.as_mut() {
                 p.announce_drafts().await;
                 for ev in p.take_events() {

@@ -516,10 +516,6 @@ pub struct Profile {
     pub(crate) join_need: Option<serde_json::Value>,
     /// Pinned Mousse Plus issuer keys. Without them hosted Groups are off.
     pub(crate) plus_issuers: Pins,
-    /// False for a version 1 session: hosted Groups are hidden entirely.
-    pub(crate) hosted_visible: bool,
-    /// A version 1 parent validates pages exactly and has no retention floor.
-    pub(crate) floorless: bool,
     /// Download checks for `groups.files.read`, memory only.
     pub(crate) file_checks: crate::groups::FileChecks,
     /// Generation of issuer keys set through `groups.issuers.set`, if any.
@@ -1338,8 +1334,6 @@ impl Profile {
             join_need: None,
             wanted: Vec::new(),
             plus_issuers: pins,
-            hosted_visible: true,
-            floorless: false,
             file_checks: Default::default(),
             issuer_generation: None,
             hosted_key_store: None,
@@ -1470,7 +1464,7 @@ impl Profile {
         Ok(())
     }
 
-    /// The capabilities a version 2 `hello` advertises for this profile:
+    /// The capabilities `hello` advertises for this profile:
     /// all of them. Any profile can trust a private server from a link at
     /// any time, so the setup operations are there before the first trust,
     /// and a session that cached its hello needs no restart after it. Each
@@ -1494,17 +1488,6 @@ impl Profile {
         let out = known.iter().cloned().collect();
         self.declared = Some(known);
         out
-    }
-
-    /// Hide hosted Groups from every operation, as for a version 1 session.
-    pub fn hide_hosted(&mut self) {
-        self.hosted_visible = false;
-    }
-
-    /// A version 1 session: a page with a retention gap is `update_required`,
-    /// as the server answers clients that do not declare the floor.
-    pub fn without_floor(&mut self) {
-        self.floorless = true;
     }
 
     /// Events raised by the last request, in order: one `pass.needed` per

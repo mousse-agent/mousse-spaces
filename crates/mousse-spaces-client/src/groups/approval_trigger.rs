@@ -37,9 +37,9 @@
 //! imported or written, every pass it needs is checked (the member pass and each run
 //! bot's own pass, as `groups.approvals.*` checks them). A missing or
 //! refused one is asked for with `pass.needed` (the runner emits it with
-//! the watch's events, to a version 2 parent only) and nothing settles: the
-//! cursor stays, and a later scan proposes from the same place. A scan with
-//! nothing to propose asks for no bot pass.
+//! the watch's events) and nothing settles: the cursor stays, and a later
+//! scan proposes from the same place. A scan with nothing to propose asks
+//! for no bot pass.
 use super::approvals::Approvals;
 use super::asks::{self, Carried};
 use super::authority::Authority;
@@ -232,10 +232,6 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
         return Ok(0);
     };
     let hosted = matches!(entry.home, Home::Plus(_));
-    // A hosted Group only where this session may reach it (never the phone).
-    if owner_ops::route(hosted, profile.hosted_visible).is_none() {
-        return Ok(0);
-    }
     let group = entry.group;
     if only.is_none() {
         // Its outcome never changes the scan's: a job not announced now is
@@ -257,8 +253,7 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
     let seats = if hosted {
         // Every pass first, before any bot session or write: a missing one
         // is asked for and nothing settles now.
-        let reach = [(handle.to_owned(), group, owner_ops::Route::Hosted)];
-        if owner_ops::hosted_passes_missing(profile, &reach)? {
+        if owner_ops::hosted_passes_missing(profile, &[handle])? {
             return Ok(0);
         }
         match owner_ops::hosted_seats(profile, handle, group).await {
@@ -330,16 +325,11 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
     Ok(cards)
 }
 
-/// Announce every draft job still pending in `handle` again, where this
-/// session may reach it (never a hosted Group on the phone).
+/// Announce every draft job still pending in `handle` again.
 pub(crate) async fn announce(profile: &mut Profile, handle: &str) -> Result<()> {
     let Some(entry) = profile.groups.iter().find(|g| g.handle == handle) else {
         return Ok(());
     };
-    let hosted = matches!(entry.home, Home::Plus(_));
-    if owner_ops::route(hosted, profile.hosted_visible).is_none() {
-        return Ok(());
-    }
     // A hosted Group with no live member pass is not connected to: the
     // announcement runs after the hello reply, so a pass request from it
     // would land on whatever request the desktop sent next. It waits for
@@ -365,10 +355,7 @@ pub(crate) async fn announce_waiting(profile: &mut Profile, handle: &str) -> Res
     let Some(h) = entry.hosted() else {
         return Ok(());
     };
-    if owner_ops::route(true, profile.hosted_visible).is_none()
-        || !h.holds_live_pass()
-        || !h.take_announce()
-    {
+    if !h.holds_live_pass() || !h.take_announce() {
         return Ok(());
     }
     let out = resume(profile, handle).await;

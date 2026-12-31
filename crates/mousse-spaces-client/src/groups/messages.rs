@@ -399,10 +399,6 @@ pub(super) async fn read(profile: &mut Profile, op: Operation, input: &str) -> R
         };
         match read {
             Err(CHANGED) => {}
-            // As the server answers clients that do not know the floor.
-            Ok(page) if profile.floorless && page.get("floor").is_some() => {
-                return Err(Failure("update_required"));
-            }
             read => return read,
         }
     }
@@ -425,7 +421,7 @@ struct Open {
 async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Open = object(input)?;
     let asked = req.client_message_ids.as_deref();
-    outbox::check(profile, asked)?;
+    outbox::check(asked)?;
     let group = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
     let ask = List {
         channel: fixed(&req.channel_id)?,
@@ -506,7 +502,7 @@ struct History {
 async fn history(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: History = object(input)?;
     let asked = req.client_message_ids.as_deref();
-    outbox::check(profile, asked)?;
+    outbox::check(asked)?;
     let ask = List {
         channel: fixed(&req.channel_id)?,
         parent: req.parent_id.as_deref().map(fixed).transpose()?,

@@ -1991,7 +1991,7 @@ fn rows(dir: &Path, table: &str) -> i64 {
 
 /// Stops `h`'s client (it holds `client.sqlite` exclusively while it runs),
 /// runs `f` on the closed profile folder, then starts a fresh, cold client
-/// (version 2 hello, no pass in memory) in its place.
+/// (a new hello, no pass in memory) in its place.
 fn offline<T>(h: &mut Hosted, f: impl FnOnce(&Path) -> T) -> T {
     let _ = h.p.0.kill();
     let _ = h.p.0.wait();

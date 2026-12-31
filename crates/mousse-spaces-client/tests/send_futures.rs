@@ -14,7 +14,7 @@ fn watch_future_is_send(profile: &mut Profile) {
     sent(profile.watch("{}"));
 }
 
-/// Run after the first version 2 hello: announces waiting draft jobs.
+/// Run after the first hello: announces waiting draft jobs.
 #[allow(dead_code)]
 fn announce_drafts_future_is_send(profile: &mut Profile) {
     sent(profile.announce_drafts());

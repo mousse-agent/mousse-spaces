@@ -323,16 +323,7 @@ async fn hosted_group_create_open_send_and_renew() {
         input
     };
 
-    // Version 1 has no events, so it cannot reach hosted Groups.
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
     let create = json!({"target":"hosted","opId":OP,"name":"Team","displayName":"Ada"});
-    let (events, reply) = v1.call("groups.create", &create);
-    assert!(events.is_empty());
-    assert_eq!(reply["error"], "unsupported");
-    drop(v1.0.stdin.take());
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.call("hello", &json!({"version":2}));
     // First call: a device key is journaled and the parent is asked for an
@@ -535,21 +526,6 @@ async fn hosted_group_create_open_send_and_renew() {
     assert_eq!(reply["result"]["messages"][0]["text"], "hello hosted");
     drop(p.0.stdin.take());
     p.finish();
-
-    // Version 1 lists exactly the private Groups and cannot reach hosted ones.
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let (events, reply) = v1.call("groups.list", &json!({}));
-    assert!(events.is_empty());
-    let groups = reply["result"]["groups"].as_array().unwrap();
-    assert_eq!(groups.len(), 1, "{reply}");
-    assert_eq!(groups[0]["name"], "Atlas");
-    assert!(reply["result"].get("next").is_none());
-    let (events, reply) = v1.call("groups.info", &json!({"groupId":group}));
-    assert!(events.is_empty());
-    assert_eq!(reply["error"], "access_denied");
-    drop(v1.0.stdin.take());
-    v1.finish();
 
     // The node committed initialize but the child stopped before recording
     // it. Recovery opens the Space with an open pass and checks ownership.

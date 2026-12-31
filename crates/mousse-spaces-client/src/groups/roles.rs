@@ -189,8 +189,8 @@ pub(super) async fn remove(profile: &mut Profile, input: &str) -> Result<Value> 
 struct Bot {
     group_id: String,
     bot_id: String,
-    /// Internal, owner only, desktop version 2 only: the runner's view of
-    /// the sealed record. Refused for anyone else (`access_denied`).
+    /// Internal, owner only: the runner's view of the sealed record. Refused
+    /// for anyone else (`access_denied`).
     #[serde(default)]
     include_runner: bool,
 }
@@ -557,19 +557,10 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         super::private::features(&mut client, &req.group_id, d.as_ref(), genesis).await?;
     let private_offered = !private.is_empty();
     methods.extend(private);
-    // Owner-stream methods: a version 2 desktop session (hosted Groups
-    // visible only there), self-hosted or hosted, and only with private and
-    // the owner stream both offered on this Group's session.
-    let hosted = profile
-        .groups
-        .iter()
-        .any(|g| g.handle == req.group_id && g.hosted().is_some());
-    let (owner, owner_tools) = super::owner_ops::owner_features(
-        profile.hosted_visible,
-        hosted,
-        private_offered,
-        client.supports_owner_stream(),
-    );
+    // Owner-stream methods: only with private and the owner stream both
+    // offered on this Group's session.
+    let (owner, owner_tools) =
+        super::owner_ops::owner_features(private_offered, client.supports_owner_stream());
     methods.extend(owner);
     // Requests and approvals: only where this Group's effects can be
     // verified now (a Local or Keepers genesis, the owner stream offered).
@@ -582,11 +573,9 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     );
     let approvals = requests.contains(&"groups.approvals.list");
     methods.extend(requests);
-    // The bot's draft calls ride the owner's version 2 path: approvals
-    // offered, personal bots offered, and a personal bot of theirs run here.
+    // The bot's draft calls ride the owner's path: approvals offered,
+    // personal bots offered, and a personal bot of theirs run here.
     methods.extend(super::owner_ops::policy_features(
-        profile.hosted_visible,
-        hosted,
         private_offered && client.supports_owner_stream() && authority.known(),
         policy_verified,
         approvals && personal && runs,
@@ -602,7 +591,8 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
             methods.push("groups.rights.agree");
         }
         methods.push("groups.receipts.list");
-        if profile.hosted_visible && !hosted {
+        let hosted = |g: &crate::profile::Binding| g.handle == req.group_id && g.hosted().is_some();
+        if !profile.groups.iter().any(hosted) {
             methods.push("groups.owner.receipt");
             // Who may read needs membership starts, which only the keeper
             // log records.

@@ -156,16 +156,14 @@ control listener, discovery, setup or pairing commands.
    changes. Never log frames or forward keys, file paths or endpoint data
    through the pipes.
 
-## IPC v1
+## IPC
 
 Prefix each UTF-8 JSON object with a four-byte big-endian length and a byte
 of value 1. Length includes the type byte, excludes the prefix and cannot
 exceed 262144. Exchange one request at a time. Start with
-`{"id":1,"op":"hello","input":{"version":1}}`. Expect
-`{"re":1,"result":{"version":1,"capabilities":["groups.list","groups.info","groups.channels.info","groups.open","groups.send"]}}`.
-Version 1 always lists exactly these five. Send `{"version":2}` instead to get
-`{"version":2,"capabilities":[...]}` listing every operation in the table below.
-Other versions are refused.
+`{"id":1,"op":"hello","input":{"version":2}}`. Expect
+`{"re":1,"result":{"version":2,"capabilities":[...]}}` listing every operation
+in the table below. Other versions are refused.
 Hello validates local provisioning. Remote access is checked on each operation.
 
 Use unique positive u32 IDs, at most 65536 requests per process. Malformed
@@ -190,21 +188,21 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. A denied Group is omitted even if access changes during the read. A Group that cannot be read right now is listed as `{groupId, name, unreachable, channels: []}`: `unreachable` is the reason (an error code) and `name` its last known name. Only faults of the profile itself fail the list. |
 | `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. |
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
-| `groups.audience` | `groupId, channelId` | Version 2. Who can read the channel now, read at one revision: `{groupId, channelId, revision, open, readers: [{memberId, name, role, because}], bots: [{botId, name, ownerMemberId}]}`. `open` is true for `#general`, which every present and later member reads. `readers` are the channel's members (`because` holds `"member"`) and the owner of each active bot in it, whose device runs the bot (`"botOwner"`), each once, ordered by ID. Nobody else is named: a Group owner outside a channel is not a reader. A change during the read is retried once, then `stale_revision`. Re-read it on `groups.changed` with reason `revision`. |
+| `groups.audience` | `groupId, channelId` | Who can read the channel now, read at one revision: `{groupId, channelId, revision, open, readers: [{memberId, name, role, because}], bots: [{botId, name, ownerMemberId}]}`. `open` is true for `#general`, which every present and later member reads. `readers` are the channel's members (`because` holds `"member"`) and the owner of each active bot in it, whose device runs the bot (`"botOwner"`), each once, ordered by ID. Nobody else is named: a Group owner outside a channel is not a reader. A change during the read is retried once, then `stale_revision`. Re-read it on `groups.changed` with reason `revision`. |
 | `groups.features` | `groupId` | `{methods}`: the permission methods that work in this Group for this person now. Only what this Group's own server supports (it echoes `roles-v1`); edits only for the owner and admins. |
 | `groups.roles.list` | `groupId` | `{groupId, version, roles: [{roleId, name, memberIds}], canEdit}`. `version` is the Group revision as a JSON number. Every member reads roles. |
 | `groups.roles.save` | `groupId, opId, expectedVersion, name, memberIds`, optional `roleId` | Owner and admins. Creates (without `roleId`, which is then derived from `opId`) or replaces a role. Names are 1–64 characters, unique ignoring case; members must be current. Answers like `groups.roles.list` at the new version. |
 | `groups.roles.remove` | `groupId, opId, expectedVersion, roleId` | Owner and admins. Rights that named the role no longer count through it. |
 | `groups.rights.read` | `groupId, botId` | `{groupId, botId, version, personal: false, set, abilities, groupOwner, canEdit}`. The only ability is `{abilityId: "answer", kind: "answer", version: 1, to}`. `set: false`: no right was saved, so nobody may ask the bot until the owner or an admin grants it. The owner and admins see the holders in `to` (`{kind: "everyone"}`, `{kind: "role", roleId}`, `{kind: "person", memberId}`). Anyone else gets the ability with `to: []` only when they may ask, and no ability otherwise (also when no right is saved): the server never sends them holders. |
 | `groups.rights.save` | `groupId, opId, expectedVersion, botId, abilities: [{abilityId: "answer", version: 1, to}]` | Owner and admins. Exactly that one ability; any other field or ability is `invalid_request`. An empty `to` answers nobody. Answers like `groups.rights.read`. |
-| `groups.open` | `groupId, channelId`, optional `parentId`, `clientMessageIds` | The newest page of the channel's main list, or with `parentId` of the replies to that message ([Messages](#messages)). Marks that list as read up to `to`, on all this member's devices, except on the first look of a new device; `maxRead` is where the place is then. On the main list `repliesTo` names the messages of the channel under which replies are unread for this member, newest reply first, at most 8. A version 1 session gets `update_required` instead of a page with a `floor`. |
+| `groups.open` | `groupId, channelId`, optional `parentId`, `clientMessageIds` | The newest page of the channel's main list, or with `parentId` of the replies to that message ([Messages](#messages)). Marks that list as read up to `to`, on all this member's devices, except on the first look of a new device; `maxRead` is where the place is then. On the main list `repliesTo` names the messages of the channel under which replies are unread for this member, newest reply first, at most 8. |
 | `groups.send` | `groupId, channelId, clientMessageId, text, mentions`, optional `parentId`, `alsoInChannel`, `people`, `everyone`, `files`, `createdAt` | Text of any length, nonblank unless there are files. `mentions` are bot IDs, `people` member IDs, `everyone` is `channel` or `here`. `parentId` makes it a reply to that message of the main list, `alsoInChannel: true` puts the reply in the main list too. Returns `groupId, channelId, parentId, clientMessageId, messageId, sequence, created, committed` (`committed` is left out for a file send acknowledged by an older client). `createdAt` makes the send recoverable (see below). |
-| `groups.messages.get` | `groupId, channelId, messageIds` (1 to 64) | Version 2 only. Whole messages by ID: `{groupId, channelId, clock, messages, gone}`. `gone` has those that expired or never were in this channel. |
-| `groups.messages.read` | `groupId, channelId, sequence`, optional `parentId` | Version 2 only. Moves this member's place in one list forward, never back: `{groupId, channelId, parentId, maxRead, unread}`. |
-| `groups.messages.edit` | `groupId, channelId, messageId, opId, createdAt, seen, text, mentions`, optional `people`, `everyone` | Version 2 only. Other words for one's own message. `seen` is the `version` that was on screen. Files, parent and place stay ([Changes](#changes)). |
-| `groups.messages.remove` | `groupId, channelId, messageId, opId, createdAt` | Version 2 only. Removes a message for good: one's own, one's own bot's, or as owner or admin any. |
-| `groups.messages.answer` | `groupId, channelId, messageId, opId, createdAt, seen, answer` | Version 2 only. The writer of the question `messageId` chooses the reply that answers it, `{messageId, version}`, or takes the choice back with `null`. `seen` is the question's `answer.version`, `"0"` without one. |
-| `groups.react` | `groupId, channelId, messageId, emoji, on` | Version 2 only. One emoji of this member on or off, several per message: `{groupId, channelId, message}`. `gone` when the message expired or was removed. |
+| `groups.messages.get` | `groupId, channelId, messageIds` (1 to 64) | Whole messages by ID: `{groupId, channelId, clock, messages, gone}`. `gone` has those that expired or never were in this channel. |
+| `groups.messages.read` | `groupId, channelId, sequence`, optional `parentId` | Moves this member's place in one list forward, never back: `{groupId, channelId, parentId, maxRead, unread}`. |
+| `groups.messages.edit` | `groupId, channelId, messageId, opId, createdAt, seen, text, mentions`, optional `people`, `everyone` | Other words for one's own message. `seen` is the `version` that was on screen. Files, parent and place stay ([Changes](#changes)). |
+| `groups.messages.remove` | `groupId, channelId, messageId, opId, createdAt` | Removes a message for good: one's own, one's own bot's, or as owner or admin any. |
+| `groups.messages.answer` | `groupId, channelId, messageId, opId, createdAt, seen, answer` | The writer of the question `messageId` chooses the reply that answers it, `{messageId, version}`, or takes the choice back with `null`. `seen` is the question's `answer.version`, `"0"` without one. |
+| `groups.react` | `groupId, channelId, messageId, emoji, on` | One emoji of this member on or off, several per message: `{groupId, channelId, message}`. `gone` when the message expired or was removed. |
 | `groups.invite` | `groupId, opId, action`, then `purpose: "member", expires` for `invite.issue` or `inviteId` for `invite.revoke` | Issue returns `groupId, inviteId, purpose, locator, expires` (Unix ms). Revoke returns `revision`. A private loopback endpoint cannot issue an invitation. Hosted Groups issue managed invitations even on profiles with a private loopback server. |
 | `groups.pending.list` | `groupId`, optional `cursor` | Returns `requests` of `requestId, displayName, comparison, expires` (up to 16) and optional `next`. |
 | `groups.pending.decide` | `groupId, opId, expectedRevision, requestId, approve` | Approves or denies one join request. Returns `revision`. |
@@ -212,15 +210,15 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.channels.create` | `groupId, opId, expectedRevision, name, memberIds, botIds` | Returns `revision, channelId`. The caller must be one of `memberIds`. |
 | `groups.channels.update` | the same plus `channelId` | Replaces the name and roster. Returns `revision, channelId`. |
 | `groups.permissions` | `groupId, opId, expectedRevision, membersCanAddChannels, membersCanInvite` | Returns `revision`. |
-| `groups.retention` | `groupId, opId, expectedRevision, retentionDays` | Message retention in days, `0` for none. Returns `revision`. Version 2 only. A server too old for retention refuses it with `access_denied`. |
-| `groups.channels.posting` | `groupId, opId, expectedRevision, channelId, adminsOnly` | Version 2 only. Only owners and admins may post in that channel, or everyone again. Returns `revision`. |
-| `groups.channels.mute` | `groupId, opId, channelId, muted` | Version 2 only. Mutes or unmutes the channel for this member only, signed on the session that sends it. Changes no revision. Returns `groupId, channelId, muted`. |
-| `groups.leave` | `groupId, opId, expectedRevision` | Version 2 only. Removes your own member and revokes this device. Returns `revision`. |
-| `groups.delete` | `groupId, opId, expectedRevision` | Version 2 only. Owner only. Deletes the Group and revokes this device. Returns `revision`. |
-| `groups.transfer.offer` | `groupId, opId, expectedRevision, successorMemberId` | Version 2 only. Owner only. Journals a new transfer ID and posts an in-band offer to `#general` for `successorMemberId`. Returns `{opId, groupId, transferId, successorMemberId, expectedRevision, expires, state}` (`offered`, `expired`, or `committed` on retry after commit). |
-| `groups.transfer.pending` | `groupId` | Version 2 only. Lists live ownership transfer offers from the current owner at the current revision addressed to this member: `{groupId, offers: [{transferId, fromMemberId, expectedRevision, expires, state, acceptanceExpires?}]}`. |
-| `groups.transfer.accept` | `groupId, opId, transferId, expectedRevision` | Version 2 only. Successor verifies the live offer, signs an `Acceptance` with its device key (60-second window), journals the reply and posts it to `#general`. Returns `{opId, groupId, transferId, expectedRevision, expires, state}` (`accepted` or `expired`). |
-| `groups.transfer.status` | `groupId, opId` | Version 2 only. Owner polls or completes a journaled transfer. Once the successor's acceptance appears within its 60-second window, journals and submits `Action::TransferOwner` and returns `{..., state: "committed", revision}`. After a prepared submission, reads the receipt via `command_status` and returns `uncertain` on a denied lookup, never resending. Also readable via `groups.commands.status`. |
+| `groups.retention` | `groupId, opId, expectedRevision, retentionDays` | Message retention in days, `0` for none. Returns `revision`. A server too old for retention refuses it with `access_denied`. |
+| `groups.channels.posting` | `groupId, opId, expectedRevision, channelId, adminsOnly` | Only owners and admins may post in that channel, or everyone again. Returns `revision`. |
+| `groups.channels.mute` | `groupId, opId, channelId, muted` | Mutes or unmutes the channel for this member only, signed on the session that sends it. Changes no revision. Returns `groupId, channelId, muted`. |
+| `groups.leave` | `groupId, opId, expectedRevision` | Removes your own member and revokes this device. Returns `revision`. |
+| `groups.delete` | `groupId, opId, expectedRevision` | Owner only. Deletes the Group and revokes this device. Returns `revision`. |
+| `groups.transfer.offer` | `groupId, opId, expectedRevision, successorMemberId` | Owner only. Journals a new transfer ID and posts an in-band offer to `#general` for `successorMemberId`. Returns `{opId, groupId, transferId, successorMemberId, expectedRevision, expires, state}` (`offered`, `expired`, or `committed` on retry after commit). |
+| `groups.transfer.pending` | `groupId` | Lists live ownership transfer offers from the current owner at the current revision addressed to this member: `{groupId, offers: [{transferId, fromMemberId, expectedRevision, expires, state, acceptanceExpires?}]}`. |
+| `groups.transfer.accept` | `groupId, opId, transferId, expectedRevision` | Successor verifies the live offer, signs an `Acceptance` with its device key (60-second window), journals the reply and posts it to `#general`. Returns `{opId, groupId, transferId, expectedRevision, expires, state}` (`accepted` or `expired`). |
+| `groups.transfer.status` | `groupId, opId` | Owner polls or completes a journaled transfer. Once the successor's acceptance appears within its 60-second window, journals and submits `Action::TransferOwner` and returns `{..., state: "committed", revision}`. After a prepared submission, reads the receipt via `command_status` and returns `uncertain` on a denied lookup, never resending. Also readable via `groups.commands.status`. |
 | `groups.commands.status` | `groupId, opId` | Reads the receipt without running the command: `{opId, state: "committed", result}`. A denied read (access may have changed since) returns `access_denied`, never absence. An unknown opId returns `unknown_operation`. |
 | `groups.join.preview` | `locator` | Parses a Join locator offline. Returns `{kind: "managed", expires}` for Plus or `{kind: "standalone", host, fingerprint, expires}` for a configured private server. Any other private server returns `trust_failed`. |
 | `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
@@ -235,22 +233,21 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.confirm` | `operationId, decision: "connect", candidateId` | Claims creator rights with the code. Returns `{state: "ready", serverHandle}` or `{state: "failed", errorCode}` (`trust_failed`, `pairing_failed`, `unsupported`). The candidate is single use. The creator key and claim are journaled per server before it is contacted. Any later confirmation for that server, under any `operationId`, resumes the saved claim through claim status and returns the same handle. While a sent finish could still commit (code lifetime plus the attempt window, 11 minutes) it returns `pairing_pending` and keeps the key. |
 | `groups.create` (private server) | `opId, target: {serverHandle}, name, displayName`, optional `projectId, agentIds` | Creates a Group as the claimed creator with a new owner key and enrolls it. Returns `{state: "created", groupId, channelId}`, `{state: "pending"}` when the reply was lost, or `{state: "failed", errorCode}`. A string `target` such as `"hosted"` goes to hosted creation (see below). Retry with the same `opId`. |
 | `groups.status` | `operationId` (the create `opId`) | `{state: "retry"}` when nothing was journaled, so nothing was sent. Otherwise looks up the receipt on the server without sending the create: the created result, or `retry` when the server has no such Group. Only an explicit `groups.create` with the same `opId` sends it again. |
-| `groups.watch` | `groupId, channelIds`, optional `places, revision`, and with `groups.limits` optional `limits` | Version 2 only. Watches any number of channels, each from its `place` in `places` (by channel ID), or from now. Returns `{groupId, revision, channels: [{channelId, place, head, floor, maxRead, reset}]}` (the last three only where there is something to say). `reset: true`: the server is not where this place left it, for example after it was restored from a copy; drop what is kept of the channel and read it again. The child then pushes events between replies (see below). With `revision` the changes of the Group since then are told again. |
-| `groups.unwatch` | `groupId` | Version 2 only. Ends every watch of that Group and frees their slots at once. Returns `{groupId, unwatched}`, `false` when none was active. Each ended watch then writes one final `{reason: "ended", error: "unwatched"}` frame and nothing after it. To change a watch's channels, unwatch and watch again. |
-| `groups.bots.prepare` | `groupId, opId, name` | Version 2 only, private server only. Generates and stores a bot key locally in `client.sqlite` under `opId`, returning `{groupId, name, publicKey}` (65-byte uncompressed SEC1 hex; never the private key). A moderator uses that `publicKey` in `groups.bots.register`, and this device binds and activates it with `groups.bots.approve`. |
-| `groups.bots.register` | `groupId, opId, expectedRevision, name`, optional `ownerMemberId, publicKey` | Version 2 only, private server only. Without `ownerMemberId` and `publicKey`, registers a bot owned by this member, with a new key made and kept in `client.sqlite` (never returned); the server enables it at once, run by this device. With both `ownerMemberId` and `publicKey` (moderators only, for another member), registers a pending bot with that member's public key and keeps no key locally. Returns `{revision, botId}`. A retry with the same `opId` replays the same registration; read a lost reply back with `groups.commands.status`. |
-| `groups.bots.approve` | `groupId, opId, expectedRevision, botId, publicKey` | Version 2 only, private server only. Owner only. Approves a pending bot registered for this member, binding this device as its runner on the server and binding `botId` to the local private key prepared for `publicKey` (fails with `not_found` if this device does not hold that key). Returns `{revision}`. |
-| `groups.bots.remove` | `groupId, opId, expectedRevision, botId` | Version 2 only, private server only. Removes a bot (its owner or a moderator). Returns `revision`. Once it committed, this profile forgets the key of a bot it ran. |
-| `groups.bots.list` | `groupId` | Version 2 only, private server only. Read locally: `{groupId, bots: [{botId, name}]}`, the bots this profile runs in that Group. |
-| `groups.bots.pending` | `groupId` | Version 2 only, private server only. Moderators: `{groupId, bots: [{botId, name, ownerMemberId}]}`, bots registered for members who have not approved them yet. |
-| `groups.bots.mentions` | `groupId, botId`, optional `after`, optional `bots` | Version 2 only, private server only, for a bot this profile runs. Who asks the bot, oldest first, at most 12, each question as it stands now: `{groupId, botId, start, head, mentions: [{cursor, channelId, messageId, memberId, sequence, version, created, committed, text}]}`, and where there is something to say `parentId` (it was asked in the replies to that message), `people` (named in it), `files`, `answered: true` (this bot replied to it already) and `allowed` (whether its author may ask the bot now). `version` says which words these are. Keep it as it is and give it back in the reply. A question that was removed, or that no longer names the bot, is not listed; a bot that an edit took out stays out. The first read records the newest mention as the bot's `start` and returns none: earlier mentions are context, never invocations. Later reads never reach back past `start`, whatever `after` says. With `bots: true` (advertised as `groups.bots.asks`), other bots' questions appear too, each with `botId` (the calling bot) and `askerId` (the author of the person's message the chain started from); `memberId` stays the reply's member, `allowed` is whether both that author and the calling bot's owner may ask the bot now, and `version` is that of the person's words. Pass the last handled `cursor` as `after`, and dedupe by cursor and `messageId` before invoking. A page that would not fit one reply frame is cut to its longest oldest-first prefix; read on after its last cursor. A long question comes with its whole text; one that fits no frame even alone has its `text` shortened and `truncated: true`. |
-| `groups.bots.reply` | `groupId, botId, opId, channelId, text, replyTo, version`, optional `parentId`, `first`, `mentions` | Version 2 only, private server only. Posts as the bot, as the answer to the question `replyTo` with the `version` and `parentId` of its row. The server takes it only while those words stand and their author may ask the bot, and only one answer to each question; the second and later messages of one answer name its `first` message ID, and are taken even when the question was edited in between. Refusals, with nothing written or kept: `question_changed` (other words by now, read `groups.bots.mentions` again after the last cursor that is done), `question_removed` (it, or in a chain the first question or the reply that asked, is gone), `question_answered` (this bot answered it before), `invalid_request` (another `parentId` than the question's, or a `first` that isn't), `access_denied` and `limit`. For another bot's question, both the author of the person's message the chain started from and the calling bot's owner must be allowed. With no right saved, nobody may ask. The reply's outline is kept before it is first sent, never its text; a retry with the same `opId` reads its status and sends the same reply again only if it never committed. Returns `{messageId, sequence}`. Once a reply committed, only a small receipt is kept (its outline is dropped): a retry answers from it and sends nothing, also when the question was edited since. The newest 1024 receipts are kept; a reply still in flight is never dropped. `mentions` (`groups.bots.asks`): unique 32-hex bot IDs in one list of any length, never the bot itself, else `invalid_request`. Each named bot is invoked once per person's message the chain started from: never one that message named, one already invoked under it, or the bot itself; a skipped one stays in the signed reply. A retry with anything else in it is `id_conflict`. |
-| `groups.bots.check` | `groupId, botId, channelId, replyTo, version`, optional `first` | Version 2 only, private server only. Ask right before the bot does something outside the Group. `{current: true}`: the question still says what the bot read, and its reply would be taken now. `first` is the answer's first message, once that is sent. The server notes it, so the answer to this `version` is taken even when the words change afterwards. Else the refusals of `groups.bots.reply`. |
-| `groups.bots.reply.status` | `groupId, botId, opId` | Version 2 only, private server only. Never sends: `{state: "committed" \| "purged", messageId, sequence}` or `{state: "not_committed", messageId}`. `unknown_operation` when nothing was kept under that `opId`. |
+| `groups.watch` | `groupId, channelIds`, optional `places, revision`, and with `groups.limits` optional `limits` | Watches any number of channels, each from its `place` in `places` (by channel ID), or from now. Returns `{groupId, revision, channels: [{channelId, place, head, floor, maxRead, reset}]}` (the last three only where there is something to say). `reset: true`: the server is not where this place left it, for example after it was restored from a copy; drop what is kept of the channel and read it again. The child then pushes events between replies (see below). With `revision` the changes of the Group since then are told again. |
+| `groups.unwatch` | `groupId` | Ends every watch of that Group and frees their slots at once. Returns `{groupId, unwatched}`, `false` when none was active. Each ended watch then writes one final `{reason: "ended", error: "unwatched"}` frame and nothing after it. To change a watch's channels, unwatch and watch again. |
+| `groups.bots.prepare` | `groupId, opId, name` | Private server only. Generates and stores a bot key locally in `client.sqlite` under `opId`, returning `{groupId, name, publicKey}` (65-byte uncompressed SEC1 hex; never the private key). A moderator uses that `publicKey` in `groups.bots.register`, and this device binds and activates it with `groups.bots.approve`. |
+| `groups.bots.register` | `groupId, opId, expectedRevision, name`, optional `ownerMemberId, publicKey` | Private server only. Without `ownerMemberId` and `publicKey`, registers a bot owned by this member, with a new key made and kept in `client.sqlite` (never returned); the server enables it at once, run by this device. With both `ownerMemberId` and `publicKey` (moderators only, for another member), registers a pending bot with that member's public key and keeps no key locally. Returns `{revision, botId}`. A retry with the same `opId` replays the same registration; read a lost reply back with `groups.commands.status`. |
+| `groups.bots.approve` | `groupId, opId, expectedRevision, botId, publicKey` | Private server only. Owner only. Approves a pending bot registered for this member, binding this device as its runner on the server and binding `botId` to the local private key prepared for `publicKey` (fails with `not_found` if this device does not hold that key). Returns `{revision}`. |
+| `groups.bots.remove` | `groupId, opId, expectedRevision, botId` | Private server only. Removes a bot (its owner or a moderator). Returns `revision`. Once it committed, this profile forgets the key of a bot it ran. |
+| `groups.bots.list` | `groupId` | Private server only. Read locally: `{groupId, bots: [{botId, name}]}`, the bots this profile runs in that Group. |
+| `groups.bots.pending` | `groupId` | Private server only. Moderators: `{groupId, bots: [{botId, name, ownerMemberId}]}`, bots registered for members who have not approved them yet. |
+| `groups.bots.mentions` | `groupId, botId`, optional `after`, optional `bots` | Private server only, for a bot this profile runs. Who asks the bot, oldest first, at most 12, each question as it stands now: `{groupId, botId, start, head, mentions: [{cursor, channelId, messageId, memberId, sequence, version, created, committed, text}]}`, and where there is something to say `parentId` (it was asked in the replies to that message), `people` (named in it), `files`, `answered: true` (this bot replied to it already) and `allowed` (whether its author may ask the bot now). `version` says which words these are. Keep it as it is and give it back in the reply. A question that was removed, or that no longer names the bot, is not listed; a bot that an edit took out stays out. The first read records the newest mention as the bot's `start` and returns none: earlier mentions are context, never invocations. Later reads never reach back past `start`, whatever `after` says. With `bots: true` (advertised as `groups.bots.asks`), other bots' questions appear too, each with `botId` (the calling bot) and `askerId` (the author of the person's message the chain started from); `memberId` stays the reply's member, `allowed` is whether both that author and the calling bot's owner may ask the bot now, and `version` is that of the person's words. Pass the last handled `cursor` as `after`, and dedupe by cursor and `messageId` before invoking. A page that would not fit one reply frame is cut to its longest oldest-first prefix; read on after its last cursor. A long question comes with its whole text; one that fits no frame even alone has its `text` shortened and `truncated: true`. |
+| `groups.bots.reply` | `groupId, botId, opId, channelId, text, replyTo, version`, optional `parentId`, `first`, `mentions` | Private server only. Posts as the bot, as the answer to the question `replyTo` with the `version` and `parentId` of its row. The server takes it only while those words stand and their author may ask the bot, and only one answer to each question; the second and later messages of one answer name its `first` message ID, and are taken even when the question was edited in between. Refusals, with nothing written or kept: `question_changed` (other words by now, read `groups.bots.mentions` again after the last cursor that is done), `question_removed` (it, or in a chain the first question or the reply that asked, is gone), `question_answered` (this bot answered it before), `invalid_request` (another `parentId` than the question's, or a `first` that isn't), `access_denied` and `limit`. For another bot's question, both the author of the person's message the chain started from and the calling bot's owner must be allowed. With no right saved, nobody may ask. The reply's outline is kept before it is first sent, never its text; a retry with the same `opId` reads its status and sends the same reply again only if it never committed. Returns `{messageId, sequence}`. Once a reply committed, only a small receipt is kept (its outline is dropped): a retry answers from it and sends nothing, also when the question was edited since. The newest 1024 receipts are kept; a reply still in flight is never dropped. `mentions` (`groups.bots.asks`): unique 32-hex bot IDs in one list of any length, never the bot itself, else `invalid_request`. Each named bot is invoked once per person's message the chain started from: never one that message named, one already invoked under it, or the bot itself; a skipped one stays in the signed reply. A retry with anything else in it is `id_conflict`. |
+| `groups.bots.check` | `groupId, botId, channelId, replyTo, version`, optional `first` | Private server only. Ask right before the bot does something outside the Group. `{current: true}`: the question still says what the bot read, and its reply would be taken now. `first` is the answer's first message, once that is sent. The server notes it, so the answer to this `version` is taken even when the words change afterwards. Else the refusals of `groups.bots.reply`. |
+| `groups.bots.reply.status` | `groupId, botId, opId` | Private server only. Never sends: `{state: "committed" \| "purged", messageId, sequence}` or `{state: "not_committed", messageId}`. `unknown_operation` when nothing was kept under that `opId`. |
 
 After `groups.watch`, the child writes unsolicited frames with the same
-framing, `{"ev":"groups.changed", ...}` with no `re`, only to a parent that
-said hello version 2:
+framing, `{"ev":"groups.changed", ...}` with no `re`:
 
 - `{groupId, channelId, reason: "messages", place, clock, messages}` for new and
   changed messages, each once and as it stands now, in the order they changed.
@@ -368,7 +365,7 @@ mentions never can. No automatic replay or eviction occurs.
 Deleting the database loses retry identity. Never reset it.
 
 **Finding a send whose answer was lost.** When `groups.messages.sent` is
-advertised (version 2), `groups.open` and `groups.history` take an optional
+advertised, `groups.open` and `groups.history` take an optional
 `clientMessageIds`: up to 64 different client message IDs of sends the parent
 is unsure about. A message on the returned page that is one of them carries its
 `clientMessageId`, and no other message does. Without the field no message in
@@ -391,7 +388,7 @@ any reply has one.
   without them: page on with `groups.history` as usual.
 - More than 64 IDs, a repeated or malformed one, or `null` is
   `invalid_request`, before anything is contacted. An empty list asks for
-  nothing. Version 1 refuses the field, as it always did.
+  nothing.
 
 The match is made in this process, after the server allowed the read. The IDs
 are never sent to the server, and a refused read returns only its error. Asking
@@ -399,7 +396,7 @@ changes no saved send. `groups.open` marks messages as read as it does without
 the field. Events never carry a `clientMessageId`.
 
 **A send that survives a lost or older `client.sqlite`.** When
-`groups.send.recoverable` is advertised (version 2), `groups.send` takes an
+`groups.send.recoverable` is advertised, `groups.send` takes an
 optional `createdAt`: when the person sent the message, a JSON integer of Unix
 milliseconds from 1 to 9007199254740991. `clientMessageId` must then be 32
 lowercase hex digits of a random 128-bit value, never a counter or a hash of the
@@ -429,7 +426,7 @@ the original `messageId` and `sequence`.
 - Use `createdAt` from the first attempt on. A send first tried without it keeps
   its own message ID while its outline is there, and is not recoverable without.
 - `null`, any other type or range, and another form of `clientMessageId` are
-  `invalid_request`, before anything is contacted. So is the field in version 1.
+  `invalid_request`, before anything is contacted.
   Without the field a send works as it always did.
 
 Neither the `clientMessageId` nor the `groupId` is sent to the server, only a
@@ -479,15 +476,12 @@ object to stdout. A valid hosted invitation returns the same managed
 preview as `groups.join.preview`. Other inputs return `{error: code}`.
 Preview alone never submits a membership request.
 
-## Groups hosted by Mousse Plus (IPC v2)
+## Groups hosted by Mousse Plus
 
 The child can also hold Groups hosted by Mousse Plus beside the profile's
 private server. It never contacts Plus. The parent calls Plus
 (`/v1/spaces/reserve`, `/v1/spaces/resolve`) and hands each Space pass to the
-child with the node that serves it. Hosted operations need `hello` version 2.
-A version 1 session never sees hosted Groups: they are left out of
-`groups.list`, any operation naming one returns `access_denied`, the hosted
-operations return `unsupported`, and no events are written.
+child with the node that serves it.
 
 Pin the Plus issuer keys in `profile.json` as `"plusIssuers": ["SEC1_HEX", ...]`
 (1-8 keys, provisioned like the server CA). Without them `groups.create`
@@ -505,8 +499,7 @@ out `address`, `serverKey`, `spki`, `groups`, `servers` and `ca.der`, and give
 Give all three of `address`, `serverKey` and `spki` (with any `groups`) or
 none of them. A profile with neither a private server nor issuer keys is
 refused at `hello` with `storage_unavailable`. A profile with only issuer keys supports
-hosted invitations and joins in version 2. A version 1 session lists no
-hosted Groups. Existing private profiles work as before. The child checks every supplied pass itself before
+hosted invitations and joins. Existing private profiles work as before. The child checks every supplied pass itself before
 using it: the Plus signature, the Space, purpose, expiry, creation operation
 and this device. The pass must also name the node (`nodeId`, the SHA-256 of
 `serverKey`), and the node must prove that key in `hello` before the pass is
@@ -530,7 +523,7 @@ With the ID, status and cancellation use the node's applicant operations.
 An approval that wins a race with cancellation still requires a successful
 open. Keep checking if Plus has yet to receive the new roster.
 
-**Events.** In version 2 the child may write event frames, framed like
+**Events.** The child may write event frames, framed like
 replies, with `ev` and no `re`. They come only just before the reply to the
 request that raised them, at most one per Space or creation, so the pipe
 stays one request at a time and in order:

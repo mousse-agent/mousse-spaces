@@ -27,15 +27,10 @@ pub(super) struct Live<'p> {
 
 /// Whether personal bots of Group `scope` are offered on this profile.
 fn visible(profile: &Profile, scope: &str) -> Result<()> {
-    let entry = profile
-        .groups
-        .iter()
-        .find(|g| g.handle == scope)
-        .ok_or(personal::NOT_AVAILABLE)?;
-    // Plus-hosted Groups too, through the member's own hosted session,
-    // and only where a version 2 parent sees them. Admission needs no
-    // bot pass; running the bot afterwards does (`bots.rs` BotConn).
-    if entry.hosted().is_some() && !profile.hosted_visible {
+    // Plus-hosted Groups too, through the member's own hosted session.
+    // Admission needs no bot pass; running the bot afterwards does
+    // (`bots.rs` BotConn).
+    if !profile.groups.iter().any(|g| g.handle == scope) {
         return Err(personal::NOT_AVAILABLE);
     }
     Ok(())
@@ -681,7 +676,7 @@ pub(super) fn offered(
     }
 }
 
-/// The personal bot methods, as `groups.features` and a version 2 `hello`
+/// The personal bot methods, as `groups.features` and `hello`
 /// list them. PENDING review.
 pub const PERSONAL_METHODS: [&str; 10] = [
     "groups.personal.list",
@@ -1074,7 +1069,7 @@ pub(super) async fn allowance(
     Some((body, now))
 }
 
-/// `groups.rights.read` with `includeRunner` (owner only, desktop version 2
+/// `groups.rights.read` with `includeRunner` (owner and desktop
 /// only; the caller refuses anyone else): the owner projection plus the
 /// runner's own view of the verified sealed record, after reconciling the
 /// admission from the journal. A server rights version other than the

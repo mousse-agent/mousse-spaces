@@ -1,6 +1,6 @@
 //! The sealed transport for structured ability publications: desktop
 //! `src/mms/groups/abilities/publication.ts` (`AbilityTransport`). Desktop
-//! only (hello version 2), self-hosted or Plus-hosted Groups, never on the phone.
+//! only, self-hosted or Plus-hosted Groups, never on the phone.
 //!
 //! - `groups.owner.publication.lookup {groupId, opId}` → `{opId, commitment}`
 //!   | `"absent"` | `"unknown"`.
@@ -357,17 +357,15 @@ fn bound(
     Ok(sealed.receipt)
 }
 
-/// The Group's ID: a self-hosted Group of this profile, or a Plus-hosted
-/// one only when this session sees hosted Groups (`owner_ops::route`). A
-/// hosted Group's session is opened with its member pass (`connect`), so a
-/// missing or refused pass is `pass_required` before anything is written.
+/// The ID of a Group of this profile. A hosted Group's session is opened
+/// with its member pass (`connect`), so a missing or refused pass is
+/// `pass_required` before anything is written.
 fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
     let b = profile
         .groups
         .iter()
         .find(|g| g.handle == handle)
         .ok_or(DENIED)?;
-    super::owner_ops::route(b.hosted().is_some(), profile.hosted_visible).ok_or(DENIED)?;
     Ok(b.group)
 }
 

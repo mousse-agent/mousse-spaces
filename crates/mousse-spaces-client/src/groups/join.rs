@@ -111,9 +111,6 @@ fn preview_for(profile: Option<&Profile>, input: &str) -> Result<Value> {
         ..
     } = link
     {
-        if profile.is_some_and(|p| !p.hosted_visible) {
-            return Err(Failure("unsupported"));
-        }
         return Ok(json!({"kind":"managed","expires":expires}));
     }
     let profile = profile.ok_or(Failure("unsupported"))?;

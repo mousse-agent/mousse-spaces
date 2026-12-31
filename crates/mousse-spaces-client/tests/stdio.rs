@@ -109,7 +109,7 @@ fn framing_and_handshake_fail_closed() {
     p.finish();
     let mut p = Pipe::start(root.path());
     assert_eq!(
-        p.call("hello", &json!({"version":1}))["error"],
+        p.call("hello", &json!({"version":2}))["error"],
         "storage_unavailable"
     );
     p.finish();
@@ -194,13 +194,7 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     };
     provision([0; 32]);
     let mut wrong = Pipe::start(dir);
-    // Version 1 keeps exactly its original five operations.
-    assert_eq!(
-        wrong.call("hello", &json!({"version":1}))["result"],
-        json!({"version":1,"capabilities":[
-            "groups.list","groups.info","groups.channels.info","groups.open","groups.send"
-        ]})
-    );
+    wrong.hello();
     let listed = wrong.call("groups.list", &json!({}));
     assert_eq!(
         listed["result"]["groups"][0]["unreachable"], "trust_failed",
@@ -211,7 +205,7 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     let mut p = Pipe::start(dir);
     p.hello();
     assert_eq!(
-        p.call("hello", &json!({"version":1}))["error"],
+        p.call("hello", &json!({"version":2}))["error"],
         "invalid_request"
     );
     assert_eq!(p.call("groups.unknown", &json!({}))["error"], "unsupported");
@@ -1631,17 +1625,10 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     jo.0.stdin.take();
     jo.finish();
 
-    // Version 1 never sees the op or an event.
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let watch = json!({"groupId":handle,"channelIds":[general]});
-    assert_eq!(v1.call("groups.watch", &watch)["error"], "unsupported");
-    v1.0.stdin.take();
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watch = json!({"groupId":handle,"channelIds":[general]});
     let started = p.call("groups.watch", &watch);
     // The owner's first list sent the Group's local genesis, so the server
     // offers private conversations to this watch.
@@ -2057,16 +2044,10 @@ async fn unwatch_ends_the_watch_and_frees_its_slot() {
     protect(dir, 0o700);
     let (e, stop, task, group, ids) = one_group(dir, 1).await;
 
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let unwatch = json!({"groupId":handle});
-    assert_eq!(v1.call("groups.unwatch", &unwatch)["error"], "unsupported");
-    v1.0.stdin.take();
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let unwatch = json!({"groupId":handle});
     // Nothing to end yet.
     assert_eq!(
         p.call("groups.unwatch", &unwatch)["result"],
@@ -2163,14 +2144,6 @@ async fn a_member_registers_lists_and_removes_its_own_bot() {
     protect(dir, 0o700);
     let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
 
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let list = json!({"groupId":handle});
-    assert_eq!(v1.call("groups.bots.list", &list)["error"], "unsupported");
-    v1.0.stdin.take();
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     let hello = p.call("hello", &json!({"version":2}))["result"].clone();
     for op in [
@@ -2187,6 +2160,8 @@ async fn a_member_registers_lists_and_removes_its_own_bot() {
             "{op}"
         );
     }
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let list = json!({"groupId":handle});
     let info = p.call("groups.info", &list)["result"].clone();
     let me = info["myMemberId"].clone();
     let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
@@ -2370,24 +2345,9 @@ async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
     let (e, stop, task, group, ids) = one_group(dir, 1).await;
     let general = hex::encode(ids[0]);
 
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    for op in [
-        "groups.bots.mentions",
-        "groups.bots.reply",
-        "groups.bots.reply.status",
-    ] {
-        assert_eq!(
-            v1.call(op, &json!({"groupId":handle}))["error"],
-            "unsupported"
-        );
-    }
-    v1.0.stdin.take();
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
     let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
     let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
         "name":"Helper"});
@@ -3442,7 +3402,7 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
+async fn a_page_says_where_removed_messages_end() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
     let mut store = Service::open(root.path()).unwrap();
     let mina = key(3);
@@ -3476,67 +3436,12 @@ async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
     protect(dir, 0o700);
     provision(dir, &e, 9, &[(g.group, 3)]);
 
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let general = json!({"groupId":handle,"channelId":hex::encode(g.general)});
-    // A version 1 parent validates replies exactly: a page with a gap is an error, never a page.
-    assert_eq!(v1.call("groups.open", &general)["error"], "update_required");
-    // Version 1 has no way to ask which sends arrived, not even for none.
-    for ids in [json!([]), json!(["m-1"])] {
-        assert_eq!(
-            v1.call("groups.open", &asking(&general, ids))["error"],
-            "invalid_request"
-        );
-    }
-    let mut older = general.clone();
-    older["before"] = json!("3");
-    assert_eq!(
-        v1.call("groups.history", &older)["error"],
-        "update_required"
-    );
-    for (op, input) in [
-        (
-            "groups.retention",
-            json!({"groupId":handle,"opId":"r","expectedRevision":"2","retentionDays":7}),
-        ),
-        (
-            "groups.channels.posting",
-            json!({"groupId":handle,"opId":"p","expectedRevision":"2",
-            "channelId":hex::encode(g.general),"adminsOnly":true}),
-        ),
-        (
-            "groups.channels.mute",
-            json!({"groupId":handle,"opId":"m","channelId":hex::encode(g.general),"muted":true}),
-        ),
-        (
-            "groups.leave",
-            json!({"groupId":handle,"opId":"l","expectedRevision":"2"}),
-        ),
-        (
-            "groups.delete",
-            json!({"groupId":handle,"opId":"d","expectedRevision":"2"}),
-        ),
-        (
-            "groups.transfer.offer",
-            json!({"groupId":handle,"opId":"t","expectedRevision":"2","successorMemberId":hex::encode([9u8; 16])}),
-        ),
-        ("groups.transfer.pending", json!({"groupId":handle})),
-        (
-            "groups.transfer.accept",
-            json!({"groupId":handle,"opId":"a","transferId":hex::encode([9u8; 16]),"expectedRevision":"2"}),
-        ),
-        (
-            "groups.transfer.status",
-            json!({"groupId":handle,"opId":"t"}),
-        ),
-    ] {
-        assert_eq!(v1.call(op, &input)["error"], "unsupported", "{op}");
-    }
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let general = json!({"groupId":handle,"channelId":hex::encode(g.general)});
+    let mut older = general.clone();
+    older["before"] = json!("3");
     let page = p.call("groups.open", &general)["result"].clone();
     assert_eq!(page["floor"], "2");
     assert_eq!(page["head"], "3");
@@ -3548,7 +3453,8 @@ async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
     assert_eq!(asked_page["result"]["floor"], page["floor"]);
     assert_eq!(asked_page["result"]["messages"], page["messages"]);
     let asked_below = p.call("groups.history", &asking(&older, asked));
-    assert_eq!(asked_below["result"], below);
+    assert_eq!(asked_below["result"]["floor"], below["floor"]);
+    assert_eq!(asked_below["result"]["messages"], below["messages"]);
     assert_eq!(below["messages"].as_array().unwrap().len(), 0);
     p.finish();
     stop.send(()).unwrap();
@@ -4272,27 +4178,6 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
     provision(mina_dir, &e, 1, &[(g.group, 3)]);
     provision(ada_dir, &e, 2, &[(g.group, 4)]);
 
-    // Version 1 refuses the new ops.
-    let mut v1 = Pipe::start(ada_dir);
-    v1.call("hello", &json!({"version":1}));
-    let ada_handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    assert_eq!(
-        v1.call(
-            "groups.bots.prepare",
-            &json!({"groupId":ada_handle,"opId":"prep-v1","name":"AdaBot"})
-        )["error"],
-        "unsupported"
-    );
-    assert_eq!(
-        v1.call(
-            "groups.bots.approve",
-            &json!({"groupId":ada_handle,"opId":"app-v1","expectedRevision":"2","botId":hex::encode([1; 16]),"publicKey":hex::encode(key(9).public_key().as_bytes())})
-        )["error"],
-        "unsupported"
-    );
-    v1.finish();
-
-    // Version 2 advertises both new ops.
     let mut ada = Pipe::start(ada_dir);
     let hello = ada.call("hello", &json!({"version":2}))["result"].clone();
     for op in ["groups.bots.prepare", "groups.bots.approve"] {
@@ -4304,6 +4189,8 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
             "{op}"
         );
     }
+
+    let ada_handle = ada.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
 
     // 1. Owner (Ada) prepares a bot key locally; only the public key is returned.
     let prep = json!({"groupId":ada_handle,"opId":"prep-1","name":"AdaBot"});
@@ -7094,12 +6981,10 @@ async fn a_recoverable_send_is_asked_for_exactly_and_older_callers_keep_theirs()
     protect(dir, 0o700);
     let (e, stop, task, group, ids) = one_group(dir, 1).await;
     let mut p = Pipe::start(dir);
-    p.call("hello", &json!({"version":1}));
+    p.hello();
     let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
     let read = json!({"groupId":handle,"channelId":hex::encode(ids[0])});
     let send = recoverable(&read, 1);
-    assert_eq!(p.call("groups.send", &send)["error"], "invalid_request");
-    let mut p = reopen(p, dir);
     let with = |field: &str, value: Value| {
         let mut send = send.clone();
         send[field] = value;
@@ -7513,32 +7398,21 @@ async fn a_demoted_admin_gets_no_holder_list_after_the_change() {
     task.await.unwrap().unwrap();
 }
 
-/// Personal bot admission is desktop (version 2) only. The owner's first
-/// list sends the creating device's Local genesis, so the Group is verified
-/// and the roster is shown. (A Group with no verified genesis fails closed:
-/// `an_ordinary_member_cannot_add_a_personal_bot_yet`.)
+/// The owner's first list sends the creating device's Local genesis, so the
+/// Group is verified and the roster is shown. (A Group with no verified genesis
+/// fails closed: `an_ordinary_member_cannot_add_a_personal_bot_yet`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn personal_admission_is_version_2_only_and_verified_after_the_first_list() {
+async fn personal_admission_is_verified_after_the_first_list() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
     let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
 
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let group = json!({"groupId":handle});
-    assert_eq!(
-        v1.call("groups.personal.list", &group)["error"],
-        "unsupported"
-    );
-    v1.0.stdin.take();
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.hello();
-    p.call("groups.list", &json!({}));
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
     let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
     let listed = p.call("groups.personal.list", &group);
     assert_eq!(listed["result"]["owner"], me, "{listed}");
@@ -9966,8 +9840,7 @@ async fn a_personal_record_past_one_frame_is_refused_as_limit_and_nothing_change
 
 /// A desktop declares in `hello` what its readers take past old caps; the
 /// reply names the abilities this build announces (known ones only). A
-/// hello without them answers exactly as before, and version 1 cannot
-/// declare.
+/// hello without them answers without the field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hello_declares_the_known_abilities_only() {
     let data = Box::leak(Box::new(tempfile::tempdir().unwrap()));
@@ -9990,14 +9863,6 @@ async fn hello_declares_the_known_abilities_only() {
     );
     p.0.stdin.take();
     p.finish();
-    let mut v1 = Pipe::start(root.path());
-    let refused = v1.call(
-        "hello",
-        &json!({"version":1,"abilities":["approvals-uncapped"]}),
-    );
-    assert_eq!(refused["error"], "unsupported", "{refused}");
-    v1.0.stdin.take();
-    v1.finish();
     let mut plain = Pipe::start(root.path());
     plain.hello();
     plain.0.stdin.take();
