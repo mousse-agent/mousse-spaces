@@ -355,6 +355,50 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
     assert_eq!((changes.messages.len(), changes.messages[0].seq), (1, 11));
 }
 
+/// The old server took the first message of a bot's answer, and the rest comes
+/// after the update.
+#[test]
+fn an_answer_that_began_before_the_update_goes_on() {
+    let old = Old::new();
+    let g = Group::open(&old);
+    // Build said "@Notes knows." to the question 5, and Notes 7 to that.
+    let more = |id: u8, question: u8, first: Option<u8>| {
+        let raw = g.says(MINA, id, T, "And both copies are on your desk.");
+        let raw = Message {
+            author: key(BUILD).public_key(),
+            ..Message::verify(&raw).unwrap().0
+        }
+        .signed(&key(BUILD))
+        .unwrap();
+        let m = meta(BUILD, &raw, vec![], Some(g.build));
+        let reply = Reply {
+            question: [question; 16],
+            first: first.map(|id| [id; 16]),
+            ..Reply::default()
+        };
+        let bot = g.bot(BUILD);
+        bot.send(&raw, &m, Extra::default(), &reply, None, T)
+    };
+    // Not Build's own, and older than the question.
+    for (question, first) in [(5, 7), (10, 6)] {
+        let refused = more(20, question, Some(first));
+        assert!(matches!(refused, Err(spaces_store::Error::Request)));
+    }
+    more(20, 5, Some(6)).unwrap();
+    more(21, 5, Some(6)).unwrap();
+    let another = more(22, 5, None);
+    assert!(matches!(
+        another,
+        Err(spaces_store::Error::QuestionAnswered)
+    ));
+    // An answer from after the update is known, and none begins with its middle.
+    more(23, 10, None).unwrap();
+    assert!(matches!(
+        more(24, 10, Some(20)),
+        Err(spaces_store::Error::Request)
+    ));
+}
+
 /// A device may still wait for the answer to something it sent before the
 /// update, also to something that has expired since.
 #[test]
