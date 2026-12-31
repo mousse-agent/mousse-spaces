@@ -17,7 +17,7 @@ async fn a_save_for_thousands_applies_whole_or_not_at_all() {
         members: all.member_ids.clone(),
         bots: all.bot_ids.clone(),
     };
-    let start = owner.revision();
+    let start = owner.revision().await.unwrap();
 
     // The connection is lost with parts still missing: nothing happened, and
     // the same saved command then runs once, however often it is sent.
@@ -37,7 +37,7 @@ async fn a_save_for_thousands_applies_whole_or_not_at_all() {
     let again = owner.transmit_command(&saved).await.unwrap();
     assert_eq!(again.acknowledge().await.unwrap(), Some(room));
     assert_eq!(owner.command_status(&saved).await.unwrap(), Some(room));
-    assert_eq!(owner.revision(), start + 1);
+    assert_eq!(owner.revision().await.unwrap(), start + 1);
     let info = owner.channel_info(room).await.unwrap();
     assert_eq!(
         (&info.member_ids, &info.bot_ids),
@@ -59,7 +59,7 @@ async fn a_save_for_thousands_applies_whole_or_not_at_all() {
         .await;
     assert_eq!(refused, Err(Error::Denied));
     let mut owner = e.open(&mina, group).await.unwrap();
-    assert_eq!(owner.revision(), start + 1);
+    assert_eq!(owner.revision().await.unwrap(), start + 1);
     let kept = owner.channel_info(room).await.unwrap();
     assert_eq!(
         (kept.summary.name.as_str(), kept.bot_ids.len()),

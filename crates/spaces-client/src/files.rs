@@ -1,7 +1,7 @@
 //! Files in Group channel messages (`files-v1`): upload, send with a signed
 //! file record, and read back. Only when the server echoed `files-v1`;
 //! else each call answers `update_required` and sends nothing.
-use crate::{random, transport::Transport, Client, Draft, Error, InFlight, Result};
+use crate::{random, Client, Draft, Error, InFlight, Result};
 use spaces_core::{
     wire::{
         bytes, count,
@@ -46,20 +46,17 @@ fn upload(mut f: Fields, size: Option<u64>) -> Result<Upload> {
 }
 
 /// One `file.read`, checked against the request.
-pub(crate) async fn read(
-    transport: &mut Transport,
-    channel: Id,
-    message: Id,
-    index: u64,
-    offset: u64,
-) -> Result<FileBytes> {
-    let body = pack(vec![
+pub(crate) fn read_request(channel: Id, message: Id, index: u64, offset: u64) -> Vec<u8> {
+    pack(vec![
         (1, bytes(&channel)),
         (2, bytes(&message)),
         (3, Uint(index)),
         (4, Uint(offset)),
-    ]);
-    let mut f = transport.exchange("file.read", body, "ok").await?;
+    ])
+}
+
+/// The answer to a [`read_request`] from `offset`.
+pub(crate) fn read_answer(mut f: Fields, offset: u64) -> Result<FileBytes> {
     let out = FileBytes {
         offset: count(&mut f, 1)?,
         size: count(&mut f, 2)?,
@@ -120,11 +117,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             (4, Uint(size)),
             (5, bytes(&sha256)),
         ]);
-        let f = self
-            .ready()
-            .await?
-            .exchange("file.begin", body, "ok")
-            .await?;
+        let f = self.ask("file.begin", body).await?;
         upload(f, Some(size))
     }
 
@@ -140,11 +133,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             (2, Uint(offset)),
             (3, bytes(data)),
         ]);
-        let f = self
-            .ready()
-            .await?
-            .exchange("file.part", body, "ok")
-            .await?;
+        let f = self.ask("file.part", body).await?;
         let up = upload(f, None)?;
         if up.id != upload_id || up.offset < offset {
             return Err(Error::Invalid);
@@ -161,7 +150,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         offset: u64,
     ) -> Result<FileBytes> {
         self.files_ready()?;
-        read(self.ready().await?, channel, message, index, offset).await
+        let body = read_request(channel, message, index, offset);
+        read_answer(self.ask("file.read", body).await?, offset)
     }
 
     /// Test only: one request of any kind on this session, as built, with
@@ -169,7 +159,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// client never would.
     #[doc(hidden)]
     pub async fn raw_exchange_for_tests(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
-        self.ready().await?.exchange(kind, body, "ok").await
+        self.ask(kind, body).await
     }
 
     /// The signed file record for a prepared message. Any number of files;

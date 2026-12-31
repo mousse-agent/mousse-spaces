@@ -21,11 +21,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         let proof = wb::sign_binding(self.device, self.group, self.member, bot, bot_key)?;
         let body = wb::Bind { bot, proof }.encode();
-        self.ready()
-            .await?
-            .exchange("bot.bind", body, "ok")
-            .await?
-            .finish()?;
+        self.ask("bot.bind", body).await?.finish()?;
         Ok(())
     }
 
@@ -54,7 +50,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             place,
         }
         .encode();
-        let f = self.ready().await?.exchange("bot.keys", body, "ok").await?;
+        let f = self.ask("bot.keys", body).await?;
         let entries = wb::BotKeys::decode(f)?.bots;
         // A binding of a bot not asked about fails the whole read.
         if entries.iter().any(|e| bots.binary_search(&e.bot).is_err()) {

@@ -816,8 +816,8 @@ async fn command_recovery_reconnects_and_never_reports_absent_on_denial() {
         .unwrap()
         .unwrap();
     let device = key(4);
-    let guest = e.open(&device, g.group).await.unwrap();
-    let expected = guest.revision();
+    let mut guest = e.open(&device, g.group).await.unwrap();
+    let expected = guest.revision().await.unwrap();
     let prepared = guest
         .prepare_command_at([8; 16], expected, Action::Withdraw(invite))
         .unwrap();
@@ -3675,7 +3675,7 @@ async fn a_departure_whose_receipt_window_has_ended_is_uncertain() {
     // The leave commits, but its reply is lost: only the journal entry remains here.
     let device = key(4);
     let mut ada = e.open(&device, g.group).await.unwrap();
-    let expected = ada.revision();
+    let expected = ada.revision().await.unwrap();
     let me = ada.member();
     let prepared = ada
         .prepare_command_at([8; 16], expected, Action::RemoveMember(me))
@@ -4039,13 +4039,13 @@ async fn lost_transfer_reply_recovers_and_denied_lookup_is_uncertain() {
 
     // Prepare a TransferOwner command that was journaled locally but never committed on server.
     let device = key(3);
-    let mina = e.open(&device, g.group).await.unwrap();
+    let mut mina = e.open(&device, g.group).await.unwrap();
     let sam_key = key(4);
-    let sam = e.open(&sam_key, g.group).await.unwrap();
+    let mut sam = e.open(&sam_key, g.group).await.unwrap();
     let sam_id = sam.member();
     let transfer_op = [42u8; 16];
-    let acceptance = sam.accept_ownership(transfer_op).unwrap();
-    let expected = mina.revision();
+    let acceptance = sam.accept_ownership(transfer_op).await.unwrap();
+    let expected = mina.revision().await.unwrap();
     let prepared = mina
         .prepare_command_at(
             transfer_op,
@@ -6668,8 +6668,9 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
         "1"
     );
     let (mut p, mine) = start(phone);
-    // After the login come the answers to the channel check and to the send.
-    relay.hold(Relay::REPLY + 2, std::time::Duration::from_secs(600));
+    // First comes the answer to the channel check, then the one to the send.
+    relay.hold(2, std::time::Duration::from_secs(600));
+    relay.count_from_now();
     p.write("groups.send", &sending(&mine));
     relay.wait_for_hold().await;
     p.0.kill().unwrap();
@@ -7336,9 +7337,10 @@ async fn a_read_position_that_grew_too_long_never_costs_the_page() {
     fill(&mut p, &read, POSITION);
     let mut tail = read.clone();
     tail["after"] = json!("1");
-    // The page is the first answer after the login. It has 9 messages when it leaves the server.
+    // The page is the first answer. It has 9 messages when it leaves the server.
     let wait = std::time::Duration::from_secs(2);
-    relay.hold(Relay::REPLY + 1, wait);
+    relay.hold(1, wait);
+    relay.count_from_now();
     p.write("groups.open", &tail);
     relay.wait_for_hold().await;
     assert_eq!(post(&mut other).await, 10);
@@ -8444,10 +8446,10 @@ async fn a_personal_bot_asked_by_another_bot_needs_both_people_in_its_grant() {
     task.await.unwrap().unwrap();
 }
 
-/// The connections one `groups.rights.read` of the owner's own personal bot
-/// opens, its waiting agreements included. The agreements are judged at the
-/// rights version the read itself shows, so the bot's rights are not read a
-/// second time, and the sealed read runs on one connection. A connection
+/// What one `groups.rights.read` of the owner's own personal bot asks the
+/// server, its waiting agreements included: all on the kept connection. The
+/// agreements are judged at the rights version the read itself shows, so the
+/// bot's rights are not read a second time. A connection
 /// lost during that read fails the read, and the next read is whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owners_rights_read_reads_the_bots_rights_once() {
@@ -8483,35 +8485,37 @@ async fn an_owners_rights_read_reads_the_bots_rights_once() {
         "{first}"
     );
 
-    let before = relay.connections();
+    let before = (relay.connections(), relay.answers());
     let rights = ask(&mut p, "groups.rights.read", &at)["result"].clone();
-    let opened = relay.connections() - before;
+    let asked = (relay.connections() - before.0, relay.answers() - before.1);
     assert_eq!(rights["personal"], true, "{rights}");
     assert_eq!(rights["version"], first["version"], "{rights}");
     assert_eq!(rights["agreements"], first["agreements"], "{rights}");
-    // The owner's sealed read on one connection (1), then its agreements:
-    // the owner stream (1), the owner's term on both sides of the policy read
-    // (2), and the policy read on one connection (1).
-    assert_eq!(opened, 5, "connections opened by one groups.rights.read");
+    // The owner's sealed read, then its agreements: the owner stream, the
+    // owner's term on both sides of the policy read, and the policy read.
+    assert_eq!(asked, (0, 55), "asked by one groups.rights.read");
 
     // The sealed read's connection closes partway: an error, never part of
     // a read.
-    relay.cut(Relay::REPLY + 6);
+    relay.cut(6);
+    relay.count_from_now();
     let cut = ask(&mut p, "groups.rights.read", &at);
     assert!(cut["result"].is_null(), "{cut}");
     assert!(cut["error"].is_string(), "{cut}");
     let again = ask(&mut p, "groups.rights.read", &at)["result"].clone();
     assert_eq!(again, rights);
 
-    // The policy read alone, as groups.owner.current makes it: one connection
-    // for the genesis, the local read and the owner's sealed records.
+    // The policy read alone, as groups.owner.current makes it: the genesis,
+    // the local read and the owner's sealed records.
     let current_at = json!({"groupId":handle});
-    let before = relay.connections();
+    let before = (relay.connections(), relay.answers());
     let current = ask(&mut p, "groups.owner.current", &current_at);
-    assert_eq!(relay.connections() - before, 1, "{current}");
+    let asked = (relay.connections() - before.0, relay.answers() - before.1);
+    assert_eq!(asked, (0, 21), "{current}");
     assert!(current["result"].is_object(), "{current}");
     // Its connection closes partway: an error, and the next read is whole.
-    relay.cut(Relay::REPLY + 3);
+    relay.cut(3);
+    relay.count_from_now();
     let cut = ask(&mut p, "groups.owner.current", &current_at);
     assert!(cut["result"].is_null(), "{cut}");
     assert!(cut["error"].is_string(), "{cut}");
@@ -8559,8 +8563,9 @@ async fn a_member_removed_during_a_rights_read_gets_the_refusal() {
     let read = k.call("groups.rights.read", &at);
     assert!(read["result"].is_object(), "{read}");
 
-    // The login reply is held while Mina removes Kim.
-    relay.hold(Relay::REPLY, std::time::Duration::from_secs(5));
+    // Its first answer is held while Mina removes Kim.
+    relay.hold(1, std::time::Duration::from_secs(5));
+    relay.count_from_now();
     k.write("groups.rights.read", &at);
     relay.wait_for_hold().await;
     let mina_key = key(3);
@@ -10564,6 +10569,65 @@ async fn a_host_declares_abilities_with_the_op_and_the_next_watch_announces() {
     let watched = reply_past_events(&mut p, "groups.watch", &watch);
     assert_eq!(watched["result"]["uncapped"], none, "{watched}");
     close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Each Group has one connection, which outlives the server's idle limit of
+/// 60 s and ends when the Group is left or the client goes away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_group_keeps_one_connection_until_it_is_left_or_the_client_ends() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let mut groups = Vec::new();
+    for (n, name) in [(1, "Atlas"), (2, "Beta")] {
+        let g = store.create(&key(3), [n; 16], name, "Mina").unwrap();
+        let admit = Command::Admit {
+            display: "Jo".into(),
+            admin: false,
+            key: key(4).public_key(),
+        };
+        let session = store.session(g.group, &key(3)).unwrap();
+        session.apply([7; 16], 1, admit).unwrap();
+        groups.push((g.group, 4));
+    }
+    let (e, stop, task, relay) = serve_relayed(store).await;
+    let start = |dir: &Path, profile| {
+        #[cfg(unix)]
+        protect(dir, 0o700);
+        provision(dir, &e, profile, &groups);
+        let mut p = Pipe::start(dir);
+        p.hello();
+        assert_eq!(reachable(&mut p), ["Atlas", "Beta"]);
+        p
+    };
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut p = start(first.path(), 9);
+    assert_eq!(relay.connections(), 2);
+    // Another profile, of the same device keys, has connections of its own.
+    let other = start(second.path(), 8);
+    assert_eq!(relay.connections(), 4);
+    close(other);
+    relay.left_open(2).await;
+
+    tokio::time::sleep(std::time::Duration::from_secs(62)).await;
+    assert_eq!(reachable(&mut p), ["Atlas", "Beta"]);
+    assert_eq!(relay.connections(), 4);
+
+    let page = p.call("groups.list", &json!({}))["result"].clone();
+    let handle = &page["groups"][0]["groupId"];
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let leave = json!({"groupId":handle,"opId":"leave-1","expectedRevision":info["revision"]});
+    let left = p.call("groups.leave", &leave);
+    assert!(left["result"].is_object(), "{left}");
+    relay.left_open(1).await;
+    assert_eq!(relay.connections(), 4);
+
+    // The kept connection does not hold the client back.
+    let began = std::time::Instant::now();
+    close(p);
+    assert!(began.elapsed() < std::time::Duration::from_secs(2));
+    relay.left_open(0).await;
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

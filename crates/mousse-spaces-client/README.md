@@ -25,12 +25,17 @@ async fn start(
 * Supply a stable 16-byte profile ID, any number of distinct enrolled Group IDs
   and one trusted `Endpoint { address, ca, spki, server }`. Use a loopback
   `SocketAddr` with a nonzero port, DER CA bytes (1â€“65536), a 32-byte TLS
-  leaf SPKI SHA-256 pin and the server signing `PublicKey`. Each request
-  checks trust and current authorization when connecting. Pairing is
-  outside this interface. An IP endpoint always needs pinned trust.
+  leaf SPKI SHA-256 pin and the server signing `PublicKey`. Trust is
+  checked when connecting, and the server checks current authorization on
+  every request. Pairing is outside this interface. An IP endpoint always needs pinned trust.
   For Groups on several servers call `Profile::open_servers` with one
   `PrivateServer { endpoint, enrollments }` for each. Give each signing key
   once. The same Group ID on two servers is two Groups.
+* Each Group has one connection of its own between requests. It stays open,
+  with a ping while idle, until the Group is left, the account signs out, the
+  server closes it or the profile is dropped. A request that finds it in use
+  opens another, and a watch always has its own. A read that finds it lost is
+  asked once more on a new one. Nothing else is sent twice.
 * Implement `SpaceSigner: Send + Sync` with `public_key(&self) -> PublicKey`
   and `sign(&self, record: &SpaceRecord) -> std::result::Result<RawSignature, SignerError>`.
   All types are re-exported. Bind the native handle to its enrolled Group

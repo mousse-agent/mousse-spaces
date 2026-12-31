@@ -221,6 +221,18 @@ are removed. Unknown, removed and unrelated requests return `access_denied`.
 Approval status requires a matching active device and an approval recorded by
 this version. Older approvals have no pending ID binding. Use `open` for them.
 
+### Keeping a connection between requests
+
+A `Client` closes its connection when it is dropped. With
+`client.keep(&kept, &endpoint, &again)` it goes to `kept` instead, unless an
+answer on it is missing or was an error, and `kept.take(..)` hands it to the
+next `Client` of the same device and Group. `Kept` holds one connection, open
+with pings, and shows a hosted server a newer pass with `renew(pass)`. The
+server checks access on every request, so a removed device is refused on the
+next one. A kept connection may be lost without a sign: the first read on it
+is then asked once more after `again` signed in, and anything else is sent
+only once the server was heard.
+
 ### Recovering an administrative command
 
 For a recoverable member operation, call `Client::prepare_command(op, action)`

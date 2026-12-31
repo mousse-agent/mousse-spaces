@@ -11,7 +11,7 @@ fn select(name: &str, people: &[Id], bots: &[Id]) -> Selection {
 }
 
 async fn lose_reply(mut sender: Client<'_>, saved: &PreparedCommand, observer: &mut Client<'_>) {
-    let expected = sender.revision() + 1;
+    let expected = sender.revision().await.unwrap() + 1;
     let _unread = sender.transmit_command(saved).await.unwrap();
     timeout(Duration::from_secs(10), async {
         while observer.group_info().await.unwrap().revision < expected {
@@ -20,7 +20,7 @@ async fn lose_reply(mut sender: Client<'_>, saved: &PreparedCommand, observer: &
     })
     .await
     .unwrap();
-    assert_eq!(observer.revision(), expected);
+    assert_eq!(observer.revision().await.unwrap(), expected);
 }
 
 async fn retry(client: &mut Client<'_>, saved: &PreparedCommand) -> Id {
@@ -118,7 +118,7 @@ async fn signed_create_and_replace_survive_lost_replies() {
     let mut owner = e.open(&mina, g.group).await.unwrap();
     let saved = owner.load_command(&path).unwrap();
     let channel = retry(&mut owner, &saved).await;
-    assert_eq!(owner.revision(), 6);
+    assert_eq!(owner.revision().await.unwrap(), 6);
     let message = owner.prepare(channel, "First").unwrap();
     owner
         .transmit(&message)
@@ -195,7 +195,7 @@ async fn signed_create_and_replace_survive_lost_replies() {
     let mut owner = e.open(&mina, g.group).await.unwrap();
     assert_eq!(retry(&mut owner, &replace).await, channel);
     assert_eq!(retry(&mut owner, &saved).await, channel);
-    assert_eq!(owner.revision(), 8);
+    assert_eq!(owner.revision().await.unwrap(), 8);
     denied_history(e, &jo, g.group, channel).await;
     let mut reader = e.open(&jo, g.group).await.unwrap();
     assert!(reader.history(g.general, None).await.is_ok());
@@ -232,13 +232,13 @@ async fn signed_create_and_replace_survive_lost_replies() {
     assert_eq!(retry_changed.acknowledge().await, Err(Error::Denied));
     let mut reader = e.open(&jo, g.group).await.unwrap();
     assert_eq!(retry(&mut reader, &private).await, mine);
-    assert_eq!(reader.revision(), 12);
+    assert_eq!(reader.revision().await.unwrap(), 12);
     // Even with the current revision, this ID cannot be reused to edit Mine.
     assert_eq!(
         reader.command([10; 16], change_mine()).await,
         Err(Error::Denied)
     );
-    assert_eq!(reader.revision(), 12);
+    assert_eq!(reader.revision().await.unwrap(), 12);
     second.shutdown().await;
 
     let store = Service::open(root.path()).unwrap();

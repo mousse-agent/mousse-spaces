@@ -44,6 +44,10 @@ pub(crate) struct Binding {
     pub(crate) public: PublicKey,
     signer: Box<dyn SpaceSigner>,
     pub(crate) home: Home,
+    /// This device's connection to this Group between two requests. It ends
+    /// with the binding: when the Group is left, the account signs out or the
+    /// profile closes.
+    pub(crate) kept: spaces_client::Kept,
 }
 
 impl Binding {
@@ -685,6 +689,7 @@ fn enroll(
             public,
             signer,
             home: Home::Private(endpoint.clone()),
+            kept: Default::default(),
         },
     )
 }
@@ -804,6 +809,7 @@ pub(crate) fn hosted_binding_signer(
         public,
         signer,
         home: Home::Plus(Box::new(hosted)),
+        kept: Default::default(),
     }
 }
 
@@ -1422,6 +1428,8 @@ impl Profile {
         for b in &self.groups {
             if let Some(h) = b.hosted() {
                 h.drop_unpinned();
+                // Its pass may be from an issuer that is no longer pinned.
+                b.kept.close();
             }
         }
         let pins = self.plus_issuers.clone();

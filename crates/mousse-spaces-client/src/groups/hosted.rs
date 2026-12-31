@@ -512,7 +512,9 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
                 return Err(UNAVAILABLE);
             }
             if let Some(b) = profile.groups.iter().find(|b| b.hosts(space)) {
+                let pass = supplied.pass.clone();
                 b.hosted().ok_or(crate::DENIED)?.supply(supplied)?;
+                b.kept.renew(pass);
             } else {
                 let op = recovery_op.ok_or(crate::DENIED)?;
                 // Only persist the signed destination after all pass checks.

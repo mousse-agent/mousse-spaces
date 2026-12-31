@@ -754,7 +754,7 @@ impl PolicySource for NativeSource<'_> {
         let group = self.binding(handle)?.group;
         let mut client = super::connect(&self.profile.groups, handle).await?;
         let d = client.group_directory().await?;
-        let mut v = view(&hex::encode(group), &d, client.revision())?;
+        let mut v = view(&hex::encode(group), &d, client.revision().await?)?;
         v.group = handle.to_owned();
         Ok(v)
     }

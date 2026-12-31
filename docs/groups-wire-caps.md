@@ -268,15 +268,11 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
   - 1 watch-changes feature (being designed).
   - `files-v1` and `reactions-v1` (#166).
   - `account-devices` (#156, `docs/groups-account-devices.md`).
-- **Rule: never send more than 16 to a server that has not just echoed `hello-names-v1`.**
+- **Rule: one `hello` with every name; 16 only to a server that refused them.**
   - **Relaxed bound ships first.** The first server release that adds any new name also replaces the 16-name
     check with the `CONTROL` frame bound (Stage R list), and echoes `hello-names-v1`. Echoes have no count limit on
     the client.
-  - **Per connection, no memory.** The client remembers nothing about which servers echoed `hello-names-v1`, so
-    a server rolled back since an earlier connection's echo is never sent more than 16; only a rollback between
-    the two hellos of one connection can cost one refused `hello` (below).
-  - **First `hello` of every connection:** the client sends today's 10 names, then new names in this fixed
-    priority order until 16 are sent:
+  - **First `hello` of a connection:** every name, today's 10 and then new names in this fixed priority order:
     1. `unbounded-v1`
     2. `device-request-pages`
     3. the watch-changes feature
@@ -286,15 +282,14 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
     7. `account-devices`
     8. `sealed-unbounded-v1`
     9. `sealed-long-v1`
-  - **Echo on that same `hello`:** if names were dropped and its challenge echoes `hello-names-v1`, the client
-    reconnects once at once with the full list, so a dropped feature costs one handshake, not a session. If that
-    second `hello` is refused (a rollback in between), the client uses the first connection's answer, with 16
-    names. At most two `hello`s carry names, plus the existing fallback with none.
+  - **Refused:** a server older than `hello-names-v1` refuses that `hello`. The client then sends the first 16 names,
+    and to one that refuses these too, none. Which of the two a server took is remembered for a while by its address
+    and signing key, only once its signed challenge and the login both verified, and not when it echoed
+    `hello-names-v1`. So an old server costs one refused `hello` in that time, and an upgraded one gets every name
+    after it.
   - An old server does not know any new name, so dropping names toward it loses nothing.
 - Every future name joins the end of that order. Then `hello-names-v1` is the only thing an old server needs to
-  have shipped first. A client never sends more than 16 names to a server unless that server just echoed
-  `hello-names-v1` on the immediately preceding connection; a rollback in that window costs one refused `hello`
-  and falls back without retrying.
+  have shipped first.
 
 **Where the decision is made.** `spaces-client` checks the echo on the transport that is about to send
 (`Transport` gains `unbounded` and `long_body`, set as `large_commands` is at `transport.rs:636-637`). If a
@@ -1045,11 +1040,9 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
 - **App capability**: the `CAPABILITIES` array gains exactly one name, `groups.limits`, and holds no
   `groups.unbounded` or `groups.long-body`; every name is unique and well formed (a unit test asserts it). Every `groups.watch` reply has `limits` with both flags. Against a W-only server, `unbounded` is true
   and `longBody` false. Against an old server, both are false, and an over-cap send is refused locally.
-- **Hello budget**: with all 18 names compiled in, the client sends exactly 16 (today's 10 plus the first 6 in
-  priority order) to an old-server fixture on every connection, and the fixture accepts it. A server that echoes
-  `hello-names-v1` gets 16 and then all 18 through the single immediate reconnect, on every connection. A rollback
-  between the two keeps 16 with no third `hello`. A name echoed but not sent stays off. A future 19th name still
-  sends 16 to the old fixture.
+- **Hello budget**: with all 18 names compiled in, a server that echoes `hello-names-v1` gets all 18 in one `hello` on
+  every connection. An old-server fixture refuses them once, accepts the first 16 (today's 10 plus the first 6 in
+  priority order), and gets those at once on the next connection. A name echoed but not sent stays off.
 - **Reserved files slot**: identity with no files equals the identity with `0x00` in the fifth slot; a `send`
   carrying a files record before `files-v1` is `invalid_request`.
 - **Mixed versions**: new client with an old-server fixture (refuses locally, keeps its socket and draft); old

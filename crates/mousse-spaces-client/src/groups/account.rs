@@ -6,7 +6,7 @@
 //! these keep the server's named refusals (`issuer_suspended`,
 //! `ticket_unknown`, `current_list_needed`, `fresh_proof_invalid`,
 //! `tag_key_mismatch`, `suspended`, `revoked`) and answer `handoff_needed`.
-use super::{commands::token, connect, object, Profile};
+use super::{commands::token, connect_anew, object, Profile};
 use crate::{
     profile::{destination, fixed, Home},
     Endpoint, Failure, Result, INVALID, STORAGE,
@@ -176,7 +176,9 @@ pub(super) async fn account(profile: &mut Profile, input: &str) -> Result<Value>
                 .iter()
                 .find(|g| g.handle == group_id)
                 .ok_or(crate::DENIED)?;
-            let mut client = connect(&profile.groups, &group_id).await.map_err(reach)?;
+            let mut client = connect_anew(&profile.groups, &group_id)
+                .await
+                .map_err(reach)?;
             if !client.serves_account_devices() {
                 return Err(Failure("unsupported"));
             }
@@ -240,7 +242,7 @@ pub(super) async fn account(profile: &mut Profile, input: &str) -> Result<Value>
                 .ok_or(crate::DENIED)?;
             // On an open session while the device has access; a suspended
             // device opens with the list instead.
-            let fresh = match connect(&profile.groups, &group_id).await {
+            let fresh = match connect_anew(&profile.groups, &group_id).await {
                 Ok(mut client) if refresh.list.len() <= spaces_core::wire::account::LIST_PART => {
                     if !client.serves_account_devices() {
                         return Err(Failure("unsupported"));
@@ -270,7 +272,9 @@ pub(super) async fn account(profile: &mut Profile, input: &str) -> Result<Value>
                 id: fixed(&ticket_id)?,
                 hash: ticket_hash(&*secret),
             };
-            let mut client = connect(&profile.groups, &group_id).await.map_err(reach)?;
+            let mut client = connect_anew(&profile.groups, &group_id)
+                .await
+                .map_err(reach)?;
             client.account_ticket(&issue).await.map_err(named)?;
             Ok(json!({"groupId":group_id,"group":hex::encode(group),"ticketId":ticket_id}))
         }
@@ -358,7 +362,9 @@ pub(super) async fn account(profile: &mut Profile, input: &str) -> Result<Value>
         Request::Remove { group_id, tag } => {
             let (group, _) = private(profile, &group_id)?;
             let tag = fixed(&tag)?;
-            let mut client = connect(&profile.groups, &group_id).await.map_err(reach)?;
+            let mut client = connect_anew(&profile.groups, &group_id)
+                .await
+                .map_err(reach)?;
             let revoked = client.account_remove(tag).await.map_err(named)?;
             Ok(json!({"groupId":group_id,"group":hex::encode(group),
                 "revoked":revoked.map(hex::encode)}))

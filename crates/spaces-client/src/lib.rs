@@ -22,8 +22,10 @@ pub mod private;
 mod reactions;
 mod renew;
 pub use bot::{Ask, BotClient, Mention, Mentions, ReplyStatus};
+pub use kept::{Kept, SignIn, SigningIn};
 pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
+mod kept;
 mod transport;
 mod unread;
 pub use directory::{
@@ -112,6 +114,10 @@ pub enum Error {
     /// The server does not serve this (no `account-devices` echo).
     #[error("unsupported")]
     Unsupported,
+    /// Signing in to a hosted Group again needs a pass the host lacks
+    /// ([`SignIn`]).
+    #[error("pass_required")]
+    PassRequired,
 }
 impl From<wire::Invalid> for Error {
     fn from(_: wire::Invalid) -> Self {
@@ -364,12 +370,21 @@ pub struct GroupInfo {
     pub members_can_invite: bool,
 }
 pub struct Client<'a, K: SpaceSigner + ?Sized = SoftwareKey> {
-    transport: Transport,
+    transport: kept::Lent,
+    /// Signs in again when a kept connection turns out to be lost.
+    again: Option<&'a dyn SignIn<K>>,
+    /// It goes on with a kept connection, not with one of its own.
+    reused: bool,
     device: &'a K,
     group: Id,
     member: Id,
     device_id: Id,
+    /// The Group's version last heard.
     revision: u64,
+    /// Whether it was heard by this client. A kept connection starts with the
+    /// one heard long before, and its first answer may bring a newer one, as a
+    /// sign-in would. From then on every page must be of that version.
+    current: bool,
     server: PublicKey,
     /// Set for a managed session that renews its pass itself.
     renewal: Option<Renewal>,
@@ -739,17 +754,8 @@ impl Endpoint {
         if f.text(7)? != "managed" || count(&mut f, 5)? != 1 {
             return Err(Error::Invalid);
         }
-        Ok(Client {
-            transport,
-            device,
-            group,
-            server: self.server,
-            member: f.fixed(1)?,
-            device_id: f.fixed(3)?,
-            revision: count(&mut f, 6)?,
-            renewal: None,
-            pass_schedule,
-        })
+        let member = f.fixed(1)?;
+        Client::new(self, transport, device, group, member, f, pass_schedule)
     }
 
     /// Open a hosted Space with an `open` pass signed directly by a
@@ -773,17 +779,8 @@ impl Endpoint {
         if f.text(7)? != "managed" || count(&mut f, 5)? != 1 {
             return Err(Error::Invalid);
         }
-        Ok(Client {
-            transport,
-            device,
-            group,
-            server: self.server,
-            member: f.fixed(1)?,
-            device_id: f.fixed(3)?,
-            revision: count(&mut f, 6)?,
-            renewal: None,
-            pass_schedule,
-        })
+        let member = f.fixed(1)?;
+        Client::new(self, transport, device, group, member, f, pass_schedule)
     }
 
     /// Bind the owner in a staged hosted Space with a [`SpaceSigner`].
@@ -865,17 +862,8 @@ impl Endpoint {
         if f.text(7)? != "managed" || count(&mut f, 5)? != 1 {
             return Err(Error::Invalid);
         }
-        Ok(Client {
-            transport,
-            device,
-            group,
-            server: self.server,
-            member: f.fixed(1)?,
-            device_id: f.fixed(3)?,
-            revision: count(&mut f, 6)?,
-            renewal: None,
-            pass_schedule,
-        })
+        let member = f.fixed(1)?;
+        Client::new(self, transport, device, group, member, f, pass_schedule)
     }
 
     pub async fn open<'a>(&self, device: &'a SoftwareKey, group: Id) -> Result<Client<'a>> {
@@ -914,16 +902,31 @@ impl<'a, K: SpaceSigner + ?Sized> Client<'a, K> {
         if f.text(7)? != "standalone" || count(&mut f, 5)? != 1 {
             return Err(Error::Invalid);
         }
+        Self::new(endpoint, transport, device, group, member, f, None)
+    }
+
+    fn new(
+        endpoint: &Endpoint,
+        transport: Transport,
+        device: &'a K,
+        group: Id,
+        member: Id,
+        mut f: Fields,
+        pass_schedule: Option<(u64, u64)>,
+    ) -> Result<Self> {
         Ok(Client {
-            transport,
+            transport: transport.into(),
+            again: None,
+            reused: false,
             device,
             group,
             server: endpoint.server,
             member,
             device_id: f.fixed(3)?,
             revision: count(&mut f, 6)?,
+            current: true,
             renewal: None,
-            pass_schedule: None,
+            pass_schedule,
         })
     }
 }
@@ -1301,8 +1304,30 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     pub fn device_id(&self) -> Id {
         self.device_id
     }
-    pub fn revision(&self) -> u64 {
-        self.revision
+    /// The Group's version now, or as it was when this client first heard it.
+    pub async fn revision(&mut self) -> Result<u64> {
+        if !self.current {
+            self.group_info().await?;
+        }
+        Ok(self.revision)
+    }
+
+    /// Take the version an answer is of. The first one a client hears sets it.
+    fn check_revision(&mut self, revision: u64) -> Result<()> {
+        if revision < self.revision || (self.current && revision != self.revision) {
+            return Err(Error::Stale);
+        }
+        (self.revision, self.current) = (revision, true);
+        Ok(())
+    }
+
+    /// Take the version of an answer that is whole by itself.
+    fn advance_revision(&mut self, revision: u64) -> Result<()> {
+        if revision < self.revision {
+            return Err(Error::Invalid);
+        }
+        (self.revision, self.current) = (revision, true);
+        Ok(())
     }
 }
 
@@ -1310,18 +1335,20 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Convenience for a new command. To recover a lost reply use prepare_command
     /// once and keep the returned record until acknowledgement.
     pub async fn command(&mut self, op: Id, action: Action) -> Result<Option<Id>> {
-        let saved = self.prepare_command(op, action)?;
+        let expected = self.revision().await?;
+        let saved = self.prepare_command_at(op, expected, action)?;
         self.transmit_command(&saved).await?.acknowledge().await
     }
 
     /// As the successor, consent to one owner transfer at the current revision.
     /// The current owner sends it in `Action::TransferOwner` within a minute.
-    pub fn accept_ownership(&self, op: Id) -> Result<Vec<u8>> {
+    pub async fn accept_ownership(&mut self, op: Id) -> Result<Vec<u8>> {
+        let revision = self.revision().await?;
         let acceptance = wire::Acceptance {
             group: self.group,
             op,
             successor: self.member,
-            revision: self.revision,
+            revision,
             expires: now()? + 60_000,
         };
         Ok(acceptance.signed_with(self.device)?)
@@ -1339,7 +1366,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         expected: u64,
         mut action: Action,
     ) -> Result<PreparedCommand> {
-        if expected != self.revision {
+        // Before this client heard a version, a newer one than the last is not
+        // known to be wrong. The server checks it in any case.
+        if expected < self.revision || (self.current && expected != self.revision) {
             return Err(Error::Stale);
         }
         names_fit(&self.transport, &action)?;
@@ -1436,6 +1465,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     ) -> Result<CommandInFlight<'_>> {
         let command = self.verify_command(saved)?;
         let request = random()?;
+        // A device that left meanwhile may still read its receipts, but only
+        // after a sign-in as one that left.
+        if self.reused && kind == "status" {
+            self.sign_in_again().await?;
+        }
         let transport = self.ready().await?;
         // The frame around the record takes less than 256 bytes.
         let body = if saved.signed.len() + 256 <= wire::CONTROL {
@@ -1469,11 +1503,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Refresh the current Group settings and revision in one authorized read.
     pub async fn group_info(&mut self) -> Result<GroupInfo> {
-        let mut f = self
-            .ready()
-            .await?
-            .exchange("group.info", pack(vec![]), "ok")
-            .await?;
+        let mut f = self.ask("group.info", pack(vec![])).await?;
         let info = GroupInfo {
             name: f.text(1)?,
             revision: count(&mut f, 2)?,
@@ -1481,12 +1511,10 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             members_can_add_channels: wire::flag(&mut f, 4)?,
             members_can_invite: wire::flag(&mut f, 5)?,
         };
-        if info.revision < self.revision
-            || spaces_core::read_label(&info.name).as_ref() != Ok(&info.name)
-        {
+        if spaces_core::read_label(&info.name).as_ref() != Ok(&info.name) {
             return Err(Error::Invalid);
         }
-        self.revision = info.revision;
+        self.advance_revision(info.revision)?;
         Ok(info)
     }
 
@@ -1530,17 +1558,10 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 result => result?,
             }
         } else {
-            let f = self
-                .ready()
-                .await?
-                .exchange("role.list", pack(vec![]), "ok")
-                .await?;
+            let f = self.ask("role.list", pack(vec![])).await?;
             wire::roles::RoleList::decode(f)?
         };
-        if list.revision < self.revision {
-            return Err(Error::Invalid);
-        }
-        self.revision = list.revision;
+        self.advance_revision(list.revision)?;
         Ok(list)
     }
 
@@ -1553,9 +1574,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         loop {
             let after = roles.last().map(|r| r.id);
             let f = self
-                .ready()
-                .await?
-                .exchange("role.list", RolePage::request(after, ROLE_PAGE), "ok")
+                .ask("role.list", RolePage::request(after, ROLE_PAGE))
                 .await?;
             let page = RolePage::decode(f, after, ROLE_PAGE)?;
             if *read_at.get_or_insert(page.revision) != page.revision {
@@ -1577,15 +1596,10 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             return Err(Error::UpdateRequired);
         }
         let f = self
-            .ready()
-            .await?
-            .exchange("right.read", wire::roles::RightRead::request(bot), "ok")
+            .ask("right.read", wire::roles::RightRead::request(bot))
             .await?;
         let read = wire::roles::RightRead::decode(f)?;
-        if read.revision < self.revision {
-            return Err(Error::Invalid);
-        }
-        self.revision = read.revision;
+        self.advance_revision(read.revision)?;
         Ok(read)
     }
 
@@ -1597,12 +1611,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             return Ok(None);
         }
         let mut f = self
-            .ready()
-            .await?
-            .exchange(
+            .ask(
                 "read.advance",
                 pack(vec![(1, bytes(&channel)), (2, Uint(seq))]),
-                "ok",
             )
             .await?;
         let max_read = count(&mut f, 1)?;
@@ -1629,11 +1640,10 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if let Some(id) = after {
             body.push((1, bytes(&id)));
         }
-        let transport = self.ready().await?;
-        if let (true, Some(id)) = (transport.server_device_request_pages, requests) {
+        if let (true, Some(id)) = (self.transport.server_device_request_pages, requests) {
             body.push((3, bytes(&id)));
         }
-        let mut f = transport.exchange("device.list", pack(body), "ok").await?;
+        let mut f = self.ask("device.list", pack(body)).await?;
         let devices = f
             .array(1)?
             .into_iter()
@@ -1699,10 +1709,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 body.push((2, Uint(ROSTER_PAGE)));
                 body.extend(bots.last().map(|(id, ..)| (1, bytes(id))));
             }
-            let mut f = self
-                .transport
-                .exchange("bot.pending", pack(body), "ok")
-                .await?;
+            let mut f = self.ask("bot.pending", pack(body)).await?;
             let rows = f.array(1)?;
             let next = wire::optional_id(&mut f, 2)?;
             // A next page that brings nothing new could go on for ever.
@@ -1738,11 +1745,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if let Some(id) = after {
             body.push((1, bytes(&id)))
         }
-        let mut f = self
-            .ready()
-            .await?
-            .exchange("pending.list", pack(body), "ok")
-            .await?;
+        let mut f = self.ask("pending.list", pack(body)).await?;
         let rows = f.array(1)?;
         if rows.len() > 16 {
             return Err(Error::Invalid);
@@ -1871,9 +1874,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     pub async fn history(&mut self, channel: Id, before: Option<u64>) -> Result<History> {
         let f = self
-            .ready()
-            .await?
-            .exchange("history", history_request(channel, before), "ok")
+            .ask("history", history_request(channel, before))
             .await?;
         let files = self.transport.server_files;
         decode_history(f, self.group, channel, before, files)

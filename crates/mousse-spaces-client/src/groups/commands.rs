@@ -1,6 +1,6 @@
 //! Signed Group edits with a durable journal. A command is committed locally
 //! before it is sent. Only an explicit retry with the same opId resends it.
-use super::{connect, counter, fixed, object, Profile};
+use super::{connect, connect_anew, counter, fixed, object, Profile};
 use crate::{
     profile::{Binding, Home},
     Failure, Result, DENIED, INVALID, STORAGE,
@@ -153,7 +153,7 @@ async fn replay(
     record: &[u8],
     expected: u64,
 ) -> Result<Receipt> {
-    let mut client = connect(groups, scope).await?;
+    let mut client = connect_anew(groups, scope).await?;
     let id = match receipt_id(&mut client, request, record).await? {
         Ok(id) => id,
         // A denied read is not proof of absence: access may have changed after
@@ -229,7 +229,9 @@ pub(super) async fn execute_with(
     let mut client = connect(groups, scope).await?;
     let action = action.ok_or(STORAGE)?;
     // Without a reviewed revision, sign at this session's own.
-    let expected = expected.unwrap_or_else(|| client.revision());
+    // Asked in any case: a device without access saves nothing.
+    let current = client.revision().await?;
+    let expected = expected.unwrap_or(current);
     let prepared = client.prepare_command_at(spaces_client::random()?, expected, action)?;
     let settled = spaces_client::now()? + SETTLED_MS;
     // The transaction ends before anything is sent.
@@ -310,7 +312,7 @@ pub(super) async fn proven_absent(
     if received(&record).is_some() || spaces_client::now()? <= settled as u64 {
         return Ok(false);
     }
-    let mut client = connect(groups, scope).await?;
+    let mut client = connect_anew(groups, scope).await?;
     let saved = restore(&client, &record)?;
     match client.command_status(&saved).await {
         Err(spaces_client::Error::Denied) => {}
@@ -360,7 +362,7 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
     let Some((request, record, expected, _settled)) = row else {
         return Err(UNKNOWN);
     };
-    let mut client = connect(&profile.groups, scope).await?;
+    let mut client = connect_anew(&profile.groups, scope).await?;
     match receipt_id(&mut client, &request, &record).await? {
         Ok(id) => {
             keep_receipt(&mut profile.db, scope, op, id)?;
@@ -498,13 +500,13 @@ pub(super) async fn invite(profile: &mut Profile, input: &str) -> Result<Value> 
         ),
         _ => return Err(INVALID),
     };
-    let client = connect(&profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
+    let expected = client.revision().await?;
     if let Action::Invite(expires) = action {
         // Check the locator can be issued before creating a live invitation.
         invitation(profile, &req.group_id, [1; 16], expires)?;
     }
     let text = request.to_string();
-    let expected = client.revision();
     drop(client);
     let receipt = execute(
         &mut profile.db,

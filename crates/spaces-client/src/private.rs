@@ -263,7 +263,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if !self.transport.server_private {
             return Err(Error::UpdateRequired);
         }
-        self.ready().await?.exchange(kind, body, "ok").await
+        self.ask(kind, body).await
     }
 
     /// `private.find`: the conversation and seq of the reply with message ID

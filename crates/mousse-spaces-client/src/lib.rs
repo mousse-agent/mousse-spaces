@@ -57,6 +57,7 @@ impl From<Error> for Failure {
             // (`groups::account`); every other operation answers as before.
             Error::Account(_) => DENIED,
             Error::Unsupported => Self("unsupported"),
+            Error::PassRequired => profile::PASS_REQUIRED,
             _ => Self("unavailable"),
         }
     }

@@ -10,7 +10,7 @@ use super::transfer_scan::{self as scan, Seen};
 fn channel_ids(d: &GroupDirectory) -> Vec<Id> {
     d.channels.iter().map(|c| c.id).collect()
 }
-use super::{commands::token, connect, counter, fixed, object, Profile};
+use super::{commands::token, connect, connect_anew, counter, fixed, object, Profile};
 use crate::{profile::Binding, Failure, Result, DENIED, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
@@ -258,7 +258,7 @@ async fn resolve_submitted(
     row: &TransferRow,
 ) -> Result<Value> {
     let record = row.submit_record.as_deref().ok_or(STORAGE)?;
-    let mut client = match connect(groups, scope).await {
+    let mut client = match connect_anew(groups, scope).await {
         Ok(client) => client,
         // A revoked device after a lost transfer reply is not proof either way.
         Err(e) if e.code() == "access_denied" => return Err(UNCERTAIN),
@@ -599,7 +599,7 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
     if d.role == "owner" {
         return Err(DENIED);
     }
-    if d.settings.revision != expected || client.revision() != expected {
+    if d.settings.revision != expected || client.revision().await? != expected {
         return Err(Failure("stale_revision"));
     }
     let owner = d.members.iter().find(|m| m.role == "owner").ok_or(DENIED)?;
@@ -647,7 +647,7 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
         return Err(Failure("expired"));
     }
 
-    let acceptance = client.accept_ownership(transfer_op)?;
+    let acceptance = client.accept_ownership(transfer_op).await?;
     let verified = Acceptance::verify(&acceptance, public).map_err(|_| STORAGE)?;
     let expires = verified.expires;
     let reply_text = format!(

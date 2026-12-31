@@ -109,11 +109,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             after,
         }
         .encode();
-        let f = self
-            .ready()
-            .await?
-            .exchange("owner.load", body, "ok")
-            .await?;
+        let f = self.ask("owner.load", body).await?;
         Ok(Page::decode(&raw(f, 4)?)?)
     }
 
@@ -135,11 +131,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if !append_fits(&body) {
             return Err(Error::Limit);
         }
-        let f = self
-            .ready()
-            .await?
-            .exchange("owner.append", body, "ok")
-            .await?;
+        let f = self.ask("owner.append", body).await?;
         let out = Appended::decode(&raw(f, 5)?)?;
         if let Appended::Recorded { receipt, .. } = &out {
             if append.effect != receipt.is_some() {
@@ -156,11 +148,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             stream,
         }
         .encode();
-        let f = self
-            .ready()
-            .await?
-            .exchange("owner.current", body, "ok")
-            .await?;
+        let f = self.ask("owner.current", body).await?;
         Ok(Head::decode(&raw(f, 2)?)?)
     }
 
@@ -171,11 +159,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             intent: *intent,
         }
         .encode();
-        let f = self
-            .ready()
-            .await?
-            .exchange("owner.lookup", body, "ok")
-            .await?;
+        let f = self.ask("owner.lookup", body).await?;
         Ok(Found::decode(&raw(f, 6)?)?)
     }
 
@@ -257,11 +241,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             owner: self.member,
         }
         .encode();
-        let f = self
-            .ready()
-            .await?
-            .exchange("approval.lookup", body, "ok")
-            .await?;
+        let f = self.ask("approval.lookup", body).await?;
         Ok(Sent::decode_lookup(&raw(f, 3)?)?)
     }
 }

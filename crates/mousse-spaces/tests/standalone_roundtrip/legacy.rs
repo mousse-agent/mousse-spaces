@@ -185,18 +185,19 @@ async fn a_new_client_opens_an_old_server_and_reprobes_after_an_upgrade() {
     let (endpoint, server) = old_server(&keys).await;
     let device = key(3);
     endpoint.open(&device, [5; 16]).await.unwrap();
-    // The declared feature was refused once, then the plain hello was used.
-    assert_eq!(server.hellos(), [NEW.to_vec(), OLD.to_vec()]);
+    // Every name was refused, then the first sixteen, then the plain hello
+    // was used.
+    assert_eq!(server.hellos(), [NEW.to_vec(), NEW.to_vec(), OLD.to_vec()]);
     // A verified fallback is remembered: no second attempt right away.
     endpoint.open(&device, [5; 16]).await.unwrap();
-    assert_eq!(server.hellos()[2], OLD);
+    assert_eq!(server.hellos()[3], OLD);
     // The server is upgraded in place, same address and key. After the
     // interval the client declares the feature again and keeps it.
     server.modern.store(true, SeqCst);
     tokio::time::sleep(Duration::from_millis(400)).await;
     endpoint.open(&device, [5; 16]).await.unwrap();
-    assert_eq!(server.hellos()[3], NEW);
-    assert_eq!(server.hellos().len(), 4);
+    assert_eq!(server.hellos()[4], NEW);
+    assert_eq!(server.hellos().len(), 5);
 }
 
 #[tokio::test]
@@ -210,10 +211,10 @@ async fn an_unverified_fallback_is_not_remembered() {
         endpoint.open(&device, [5; 16]).await,
         Err(Error::Trust)
     ));
-    assert_eq!(server.hellos(), [NEW.to_vec(), OLD.to_vec()]);
+    assert_eq!(server.hellos(), [NEW.to_vec(), NEW.to_vec(), OLD.to_vec()]);
     // Nothing was cached: the next session declares the feature again.
     assert!(endpoint.open(&device, [5; 16]).await.is_err());
-    assert_eq!(server.hellos()[2], NEW);
+    assert_eq!(server.hellos()[3], NEW);
 }
 
 #[tokio::test]
@@ -223,13 +224,12 @@ async fn todays_client_opens_a_server_that_takes_sixteen_names() {
     server.capped.store(true, SeqCst);
     let device = key(3);
     endpoint.open(&device, [5; 16]).await.unwrap();
-    // One hello, no retry, no reconnect: the first sixteen names, which is
-    // today's whole first list. `parts-v1` rides only a second hello, sent
-    // to a server that echoed `hello-names-v1`; this one never asks.
+    // It refuses every name at once and then takes the first sixteen, which
+    // leave out `parts-v1`. The next session asks with those.
+    endpoint.open(&device, [5; 16]).await.unwrap();
     let every = spaces_client::hello_names().len();
     assert_eq!(every, 17);
-    assert_eq!(server.hellos(), [NEW.to_vec()]);
-    assert_eq!(*server.names.lock().unwrap(), [16]);
+    assert_eq!(*server.names.lock().unwrap(), [every, 16, 16]);
 }
 
 /// Eighteen names: 16 unknown ones, then `read-sync`, which is echoed in
@@ -280,28 +280,26 @@ async fn open_with_eighteen(
 }
 
 #[tokio::test]
-async fn an_old_server_never_gets_more_than_sixteen_names() {
+async fn an_old_server_gets_more_than_sixteen_names_only_once() {
     // It echoes read-sync though the client did not send it: still off.
     let (names, read_sync) = open_with_eighteen(true, &[FEATURE_READ_SYNC], 3).await;
-    assert_eq!(names, [16, 16, 16]);
+    assert_eq!(names, [18, 16, 16, 16]);
     assert_eq!(read_sync, [false, false, false]);
 }
 
 #[tokio::test]
-async fn a_new_server_gets_every_name_after_its_echo() {
+async fn a_new_server_gets_every_name_in_one_hello() {
     let (names, read_sync) =
         open_with_eighteen(false, &[FEATURE_HELLO_NAMES, FEATURE_READ_SYNC], 3).await;
-    // The first session: 16, then all 18. The server is remembered, so each
-    // later session opens one connection with all 18.
-    assert_eq!(names, [16, 18, 18, 18]);
+    assert_eq!(names, [18, 18, 18]);
     assert_eq!(read_sync, [true, true, true]);
 }
 
 /// A server that took all 18, rolled back to one that takes 16 and no
 /// longer echoes `hello-names-v1`: the whole list is refused once, the
-/// session falls back and opens, and the next one asks with 16 again.
+/// session falls back and opens, and the next one asks with 16.
 #[tokio::test]
-async fn a_remembered_server_rolled_back_is_forgotten_after_one_refusal() {
+async fn a_server_rolled_back_gets_every_name_once_more() {
     spaces_client::set_hello_names_on_this_thread(Some(&EIGHTEEN));
     let keys = Keys::generate();
     let (endpoint, server) = old_server(&keys).await;
@@ -318,37 +316,35 @@ async fn a_remembered_server_rolled_back_is_forgotten_after_one_refusal() {
     drop(session);
     endpoint.open(&device, [5; 16]).await.unwrap();
     spaces_client::set_hello_names_on_this_thread(None);
-    // 16, 18; then 18 refused and 16; then 16 alone.
-    assert_eq!(*server.names.lock().unwrap(), [16, 18, 18, 16, 16]);
+    // 18; then 18 refused and 16; then 16 alone.
+    assert_eq!(*server.names.lock().unwrap(), [18, 18, 16, 16]);
 }
 
 /// What is remembered is kept per address and signing key: another key at
-/// the same address gets the first 16 names, never the remembered list.
+/// the same address is asked with every name again.
 #[tokio::test]
-async fn another_key_at_the_same_address_does_not_get_the_remembered_list() {
+async fn another_key_at_the_same_address_is_not_taken_for_the_old_server() {
     spaces_client::set_hello_names_on_this_thread(Some(&EIGHTEEN));
     let keys = Keys::generate();
     let (endpoint, server) = old_server(&keys).await;
-    server.modern.store(true, SeqCst);
-    *server.echo.lock().unwrap() = vec![FEATURE_HELLO_NAMES, FEATURE_READ_SYNC];
+    server.capped.store(true, SeqCst);
     let device = key(3);
     endpoint.open(&device, [5; 16]).await.unwrap();
-    endpoint.open(&device, [5; 16]).await.unwrap();
-    // The fixture signs as key 1: this endpoint's check fails after one
-    // `hello`, which carried 16 names.
+    // The fixture signs as key 1: this endpoint's check fails.
     let mut other = endpoint.clone();
     other.server = key(2).public_key();
     assert!(other.open(&device, [5; 16]).await.is_err());
     spaces_client::set_hello_names_on_this_thread(None);
-    assert_eq!(*server.names.lock().unwrap(), [16, 18, 18, 16]);
+    assert_eq!(*server.names.lock().unwrap(), [18, 16, 18, 16]);
 }
 
+/// One that echoes `hello-names-v1` and refuses more than 16, as if rolled
+/// back between two hellos: the session has 16 names, and as it says it takes
+/// all, the next one asks with all again.
 #[tokio::test]
-async fn a_rollback_between_the_two_hellos_keeps_sixteen_names() {
-    // Echoes hello-names-v1 but refuses more than 16: as if rolled back
-    // between the two hellos. The first answer is used, with no third hello.
+async fn a_server_that_says_it_takes_every_name_is_asked_with_them_again() {
     let (names, read_sync) =
         open_with_eighteen(true, &[FEATURE_HELLO_NAMES, FEATURE_READ_SYNC], 2).await;
-    assert_eq!(names, [16, 18, 16, 18]);
+    assert_eq!(names, [18, 16, 18, 16]);
     assert_eq!(read_sync, [false, false]);
 }
