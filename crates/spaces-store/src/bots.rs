@@ -404,7 +404,12 @@ impl Question {
             return Err(Denied.into());
         };
         crate::channel_prefs::check_post(db, actor, channel)?;
-        let question = Self::find(db, *bot, channel, reply.question, now)?;
+        let mut question = Self::find(db, *bot, channel, reply.question, now)?;
+        if let (None, Some(first)) = (question.answer, reply.first) {
+            if question.answered_before(db, first)? {
+                question.answer = Some(first);
+            }
+        }
         if reply.first != question.answer {
             return Err(match reply.first {
                 None => Error::QuestionAnswered,
@@ -420,11 +425,25 @@ impl Question {
         Ok(question)
     }
 
+    /// Whether an answer to it may have begun with `first` before the update.
+    /// No older build kept which question a reply was to, so the bot's word
+    /// counts for a reply of its own that came after the question.
+    fn answered_before(&self, db: &Connection, first: Id) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages m JOIN message_meta a ON a.message=m.id
+                WHERE m.id=? AND m.channel=? AND a.bot=?
+                AND m.seq>(SELECT seq FROM messages WHERE id=?)
+                AND NOT EXISTS(SELECT 1 FROM message_questions WHERE message=m.id))",
+            params![first, self.channel, self.bot, self.message],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Note that `message` answers it, with the words of this version.
     pub(crate) fn answered(&self, db: &Connection, message: Id, version: Option<Id>) -> Result<()> {
         db.execute(
             "UPDATE mentions SET answer=? WHERE seq=? AND answer IS NULL",
-            params![message, self.row],
+            params![self.answer.unwrap_or(message), self.row],
         )?;
         db.execute(
             "INSERT INTO message_questions VALUES(?,?,?,?)",
