@@ -575,9 +575,11 @@ async fn live_messages_carry_their_annotations() {
         .unwrap();
     // 3. Bot reply: annotation with the bot's ID.
     let mut runner = e.open_bot(&bot_key, group).await.unwrap();
-    let reply = runner.prepare_reply(general, "Checked", vec![]).unwrap();
+    let reply = runner
+        .prepare_reply(general, "Checked", vec![], None)
+        .unwrap();
     runner
-        .transmit_reply(&reply, Some(ask.id()))
+        .transmit(&reply, &super::bots::to(ask.id()))
         .await
         .unwrap()
         .acknowledge()

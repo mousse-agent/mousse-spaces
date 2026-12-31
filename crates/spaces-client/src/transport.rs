@@ -127,9 +127,6 @@ pub(crate) struct Transport {
     /// The server echoed `long-names-v1`: it sends and takes names past the
     /// old limits on this connection.
     pub(crate) server_long_names: bool,
-    /// The server serves bots' mentions of other bots on request
-    /// (`bot-asks-v1`).
-    pub(crate) server_bot_asks: bool,
     /// The server echoed `role-pages`: `role.list` reads in pages.
     pub(crate) server_role_pages: bool,
     /// The server echoed `sealed-unbounded-v1` (S1): it takes device
@@ -644,7 +641,6 @@ impl Transport {
             server_changes: false,
             server_account: false,
             named: false,
-            server_bot_asks: false,
             features_asked: false,
         }
     }
@@ -747,7 +743,6 @@ impl Transport {
         if account_login(&login) && !t.server_account {
             return Err(Error::Unsupported);
         }
-        t.server_bot_asks = has_feature(spaces_core::wire::FEATURE_BOT_ASKS);
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;
@@ -866,6 +861,9 @@ impl Transport {
                 "reset_required" => Error::ResetRequired,
                 "invalid_request" => Error::Request,
                 "gone" => Error::Gone,
+                "question_changed" => Error::QuestionChanged,
+                "question_removed" => Error::QuestionRemoved,
+                "question_answered" => Error::QuestionAnswered,
                 code => match account_code(code) {
                     Some(code) if self.named => Error::Account(code),
                     Some(_) => Error::Denied,

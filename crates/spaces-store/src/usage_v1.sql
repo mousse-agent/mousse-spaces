@@ -18,8 +18,8 @@ SELECT (SELECT count(*) FROM members WHERE active),
      -- receipts, reactions, changes with their words, and files.
      + (SELECT coalesce(sum(32 + length(signed)),0) FROM message_meta)
      + (SELECT coalesce(sum(16 + length(signed)),0) FROM message_contexts)
-     + (SELECT 40 * count(*) FROM mentions)
-     + (SELECT 72 * count(*) FROM bot_asks)
+     + (SELECT 56 * count(*) FROM mentions)
+     + (SELECT 48 * count(*) FROM message_questions)
      + (SELECT 80 * count(*) FROM bot_receipts)
      + (SELECT coalesce(sum(40 + length(CAST(emoji AS BLOB))),0) FROM reactions)
      + (SELECT 32 * count(*) FROM reaction_versions)

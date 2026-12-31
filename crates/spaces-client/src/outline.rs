@@ -7,7 +7,8 @@ use crate::{decode_record, Draft, Error, Result, Row};
 use sha2::{Digest, Sha256};
 use spaces_core::{
     wire::{
-        bytes, count, key, optional_id, pack, public, text, Fields, Message, SpaceSigner, Value::*,
+        bytes, context::Context, count, key, optional_bytes, optional_id, pack, public, text,
+        Fields, Message, SpaceSigner, Value::*,
     },
     Id, PublicKey,
 };
@@ -25,6 +26,8 @@ pub struct Outline {
     pub created: u64,
     pub mentions: Vec<Id>,
     bot: Option<Id>,
+    /// What it replies to and the people it names, as signed.
+    context: Option<Vec<u8>>,
 }
 
 /// Whose message it is: only its own author on its own server may rebuild it.
@@ -50,6 +53,7 @@ impl Draft {
             created: m.created,
             mentions: self.mentions(),
             bot: self.meta.as_ref().and_then(|(meta, _)| meta.bot),
+            context: self.context.clone(),
         }
     }
 }
@@ -57,8 +61,7 @@ impl Draft {
 impl Outline {
     /// The outline of a message an earlier version stored whole ([`Draft::record`]).
     pub fn of_record(record: &[u8]) -> Result<Self> {
-        let (server, signed, meta, extension) = decode_record(record, crate::RECORD)?;
-        Ok(Draft::open(server, signed, meta, extension)?.outline())
+        Ok(Draft::open(decode_record(record, crate::RECORD)?)?.outline())
     }
 
     /// The fields and their checksum. A damaged ID would otherwise be sent as a message of its own.
@@ -83,6 +86,7 @@ impl Outline {
         if let Some(bot) = self.bot {
             fields.push((10, bytes(&bot)));
         }
+        fields.extend(self.context.as_ref().map(|raw| (11, bytes(raw))));
         pack(fields)
     }
 
@@ -115,6 +119,7 @@ impl Outline {
                 })
                 .collect::<Result<_>>()?,
             bot: optional_id(&mut f, 10)?,
+            context: optional_bytes(&mut f, 11)?,
         };
         f.finish()?;
         Ok(outline)
@@ -163,14 +168,23 @@ impl Outline {
             text: text.into(),
         };
         let signed = message.signed_with(by.key)?;
-        Draft::sign(
+        if let Some(raw) = &self.context {
+            // It names the digest of the message, so also its text.
+            let digest = Message::verify(&signed)?.1;
+            Context::verify(raw, &message, digest).map_err(|_| Error::Conflict)?;
+        }
+        let draft = Draft::sign(
             self.server,
             message,
             signed,
             self.mentions,
             self.bot,
             by.key,
-        )
+        )?;
+        Ok(Draft {
+            context: self.context,
+            ..draft
+        })
     }
 }
 
@@ -222,8 +236,52 @@ mod tests {
             created: m.created,
             mentions: vec![],
             bot: None,
+            context: None,
         };
         assert!(outline.is(&author, &row(None)));
         assert!(!outline.is(&author, &row(Some([7; 16]))));
+    }
+
+    /// A reply sent again after a lost receipt stands where it was written, and
+    /// only its own text goes with it.
+    #[test]
+    fn a_reply_prepared_again_is_the_same_reply() {
+        let device = SoftwareKey::from_secret_bytes(&[3; 32]).unwrap();
+        let message = Message {
+            group: [1; 16],
+            channel: [4; 16],
+            id: [5; 16],
+            member: [2; 16],
+            author: device.public_key(),
+            created: 6,
+            text: "here".into(),
+        };
+        let signed = message.signed(&device).unwrap();
+        let draft = Draft::sign(
+            device.public_key(),
+            message,
+            signed,
+            vec![],
+            Some([7; 16]),
+            &device,
+        );
+        let draft = draft.unwrap();
+        let draft = draft.within(Some([8; 16]), false, vec![], None, &device);
+        let draft = draft.unwrap();
+        let again = |raw: &[u8], text| {
+            let author = Author {
+                server: device.public_key(),
+                group: [1; 16],
+                member: [2; 16],
+                bot: Some([7; 16]),
+                key: &device,
+            };
+            Outline::decode(raw).unwrap().rebuild(author, text)
+        };
+        let kept = draft.outline().encode();
+        assert_eq!(again(&kept, "here").unwrap().send_body(), draft.send_body());
+        assert!(matches!(again(&kept, "there"), Err(Error::Conflict)));
+        let saved = Outline::of_record(&draft.record()).unwrap();
+        assert_eq!(saved.encode(), kept);
     }
 }

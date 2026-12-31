@@ -6,7 +6,7 @@ use crate::{read_state, retention, stream, Connection, Error, Id, Principal, Res
 use rusqlite::{params, OptionalExtension, TransactionBehavior::Deferred};
 use spaces_core::{
     wire::messages::{
-        Answer, At, Content, Current, Got, List, Listing, Partial, Replies, Stated, ROOM,
+        Answer, At, Content, Current, Got, List, Listing, Partial, Question, Replies, Stated, ROOM,
     },
     Error::Limit,
 };
@@ -55,12 +55,13 @@ pub(crate) fn read(
     let mut q = db.prepare_cached(&format!(
         "SELECT m.seq,m.committed,m.clock,m.parent,m.also,m.signed,
                 a.signed,e.signed,c.signed,CASE WHEN {files} THEN f.signed END,b.signed,
-                s.class,s.signed,s.committed,s.words
+                s.class,s.signed,s.committed,s.words,q.question,q.changed
          FROM messages m LEFT JOIN message_meta a ON a.message=m.id
          LEFT JOIN message_mentions e ON e.message=m.id
          LEFT JOIN message_contexts c ON c.message=m.id
          LEFT JOIN message_files f ON f.message=m.id
          LEFT JOIN message_bodies b ON b.message=m.id
+         LEFT JOIN message_questions q ON q.message=m.id
          LEFT JOIN message_changes s ON s.message=m.id AND s.signed IS NOT NULL
             AND s.class IN (1,2)
          WHERE m.id=? AND m.channel=? AND m.seq>?"
@@ -109,6 +110,13 @@ pub(crate) fn read(
             None
         } else {
             answer(db, actor, channel, floor, message)?
+        },
+        question: match r.get(15)? {
+            None => None,
+            Some(message) => Some(Question {
+                message,
+                changed: r.get(16)?,
+            }),
         },
         partial: Partial::default(),
     }))

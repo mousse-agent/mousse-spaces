@@ -698,9 +698,9 @@ fn decode_message(mut f: Fields) -> Result<Decoded> {
     let channel: Id = f.fixed(2)?;
     let seq = count(&mut f, 3)?;
     let committed = count(&mut f, 4)?;
-    let raw_meta = crate::optional_bytes(&mut f, 6)?;
-    let extension = crate::optional_bytes(&mut f, 7)?;
-    let record = crate::optional_bytes(&mut f, 8)?;
+    let raw_meta = spaces_core::wire::optional_bytes(&mut f, 6)?;
+    let extension = spaces_core::wire::optional_bytes(&mut f, 7)?;
+    let record = spaces_core::wire::optional_bytes(&mut f, 8)?;
     let signed = f.bytes(5)?;
     let body = crate::body::verified_body(&signed, record)?;
     let (message, meta, extension) = crate::verified_extended(&signed, raw_meta, extension)?;

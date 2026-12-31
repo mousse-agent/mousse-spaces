@@ -754,6 +754,8 @@ fn version_one_rejects_open_and_join_before_querying_enrollment_tables() {
          DROP TABLE invites;
          DROP TABLE message_changes;
          DROP TABLE message_contexts;
+         DROP TABLE message_questions;
+         DROP TABLE mentions;
          DROP TABLE channel_clock;
          DROP TABLE channel_runs;
          DROP TABLE read_places;

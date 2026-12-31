@@ -1,10 +1,13 @@
 //! Requests on an authenticated `bot` socket. A bot lists and reads its
-//! channels, reads people's (and, when it asks, other bots') mentions of it
-//! and posts replies. Nothing else.
+//! channels, reads who asks it, and replies. Nothing else.
+use crate::gate::GateAnswers;
 use spaces_core::wire::{
-    self, bytes, count, directory::List, ensure, pack, text, Fields, Frame, Value::*,
+    self, bots, bytes, directory, ensure,
+    messages::{self, Get, List, ROOM},
+    optional_bytes, pack, text, Fields, Frame,
+    Value::*,
 };
-use spaces_store::BotSession;
+use spaces_store::{BotSession, Extra};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -29,13 +32,19 @@ pub(crate) fn respond(
     now: u64,
     features: &crate::dispatch::Features,
 ) -> Result<Vec<u8>> {
-    let (floor_ok, roles_ok, unbounded) = (features.floor, features.roles, features.unbounded);
-    let files_ok = features.files;
-    let parts_ok = features.parts;
+    // A Group bot in a keeper-named Group: its right counts only as confirmed
+    // at the gate's verified head (D5), asked at commit. A personal bot: its
+    // owner's authorization (D2/D3).
+    let rights = || {
+        crate::gate_config::ensure_bot(&session);
+        GateAnswers {
+            group: session.group(),
+        }
+    };
     Ok(match kind {
         "channel.list" => {
-            let (list, after, limit) = List::parse(kind, &r.body)?;
-            ensure(list == List::Channels)?;
+            let (list, after, limit) = directory::List::parse(kind, &r.body)?;
+            ensure(list == directory::List::Channels)?;
             let mut page = session.channel_list(after, limit)?;
             for item in &mut page.items {
                 features.shown(&mut item.name);
@@ -43,158 +52,48 @@ pub(crate) fn respond(
             features.fit(&mut page, wire::CONTROL);
             page.encode()
         }
-        "history" => {
-            let mut f = Fields::decode(&r.body)?;
-            let channel = f.fixed(1)?;
-            let before = match f.optional(2) {
-                None => None,
-                Some(Uint(n)) if n <= wire::MAX => Some(n),
-                _ => return Err(wire::Invalid.into()),
-            };
-            let limit = count(&mut f, 3)?;
-            f.finish()?;
-            let mut page = session.history(channel, before, limit)?;
-            page.rows = fit(page.rows, |r| entry_size(r, unbounded, files_ok, parts_ok));
-            // As for people: a client that cannot read a retention gap gets
-            // a clear error, and one that can gets the floor.
-            if page.floor > 0 && !floor_ok {
-                return Err(crate::dispatch::UpdateRequired.into());
-            }
-            let mut result = vec![(3, Uint(page.head)), (4, Uint(1))];
-            if page.floor > 0 {
-                result.push((5, Uint(page.floor)));
-            }
-            if let Some(row) = page.rows.last().filter(|r| r.seq > page.floor + 1) {
-                result.push((2, Uint(row.seq)))
-            }
-            let rows = page
-                .rows
-                .into_iter()
-                .map(|r| history_row(r, unbounded, files_ok, parts_ok))
-                .collect();
-            result.push((1, Array(rows)));
-            pack(result)
+        messages::LIST => session
+            .listing(&List::decode(&r.body)?, ROOM, now)?
+            .encode(),
+        messages::GET => {
+            let ask = Get::decode(&r.body)?;
+            let got = session.messages(ask.channel, &ask.messages, ROOM, now)?;
+            got.encode()
         }
-        "mentions" => {
-            let mut f = Fields::decode(&r.body)?;
-            let after = match f.optional(1) {
-                None => 0,
-                Some(Uint(n)) if n <= wire::MAX => n,
-                _ => return Err(wire::Invalid.into()),
-            };
-            let limit = count(&mut f, 2)?;
-            // Bots' mentions too (`bot-asks-v1`): only for a bot that asks.
-            let bots = match f.optional(3) {
-                None => false,
-                Some(Uint(1)) => true,
-                _ => return Err(wire::Invalid.into()),
-            };
-            f.finish()?;
-            let rows = session.mentions_with(after, limit, bots)?;
-            // A bot named only in the extension can't see why in the v1
-            // annotation it reads (field 6 is required): it must update.
-            // Skipping the row would lose the request silently. Bots' rows
-            // come only to a bot that asked for them.
-            if !unbounded && rows.iter().any(|m| !m.in_annotation) {
-                return Err(crate::dispatch::UpdateRequired.into());
-            }
-            let rows = fit(rows, |m| {
-                m.signed.len()
-                    + m.meta.len()
-                    + if unbounded {
-                        m.extension.as_ref().map_or(0, Vec::len)
-                    } else {
-                        0
-                    }
-                    + m.ask
-                        .as_ref()
-                        .map_or(0, |a| a.root.len() + a.root_meta.len())
-                    + if files_ok {
-                        m.files.as_ref().map_or(0, Vec::len)
-                    } else {
-                        0
-                    }
-                    + if parts_ok {
-                        m.body.as_ref().map_or(0, Vec::len)
-                    } else {
-                        0
-                    }
-            });
-            // The newest cursor lets a fresh runner skip catch-up mentions.
-            let mut result = vec![(3, Uint(session.mention_head()?))];
-            if let Some(last) = rows.last() {
-                result.push((2, Uint(last.cursor)));
-            }
-            let rows = rows
-                .into_iter()
-                .map(|m| {
-                    let mut row = vec![
-                        (1, Uint(m.cursor)),
-                        (2, bytes(&m.channel)),
-                        (3, Uint(m.seq)),
-                        (4, Uint(m.committed)),
-                        (5, Bytes(m.signed)),
-                        (6, Bytes(m.meta)),
-                    ];
-                    // Only for a client that reads it: older ones refuse unknown fields.
-                    if roles_ok {
-                        row.push((7, Uint(u64::from(m.allowed))));
-                    }
-                    if let (true, Some(extension)) = (unbounded, m.extension) {
-                        row.push((8, Bytes(extension)));
-                    }
-                    // A bot's mention: the person's message it descends from.
-                    if let Some(ask) = m.ask {
-                        row.push((
-                            9,
-                            Map(vec![(1, Bytes(ask.root)), (2, Bytes(ask.root_meta))]),
-                        ));
-                    }
-                    // The file record, as on history rows (`files-v1`).
-                    if let (true, Some(files)) = (files_ok, m.files) {
-                        row.push((10, Bytes(files)));
-                    }
-                    // A long message's body record (`parts-v1`): the bot
-                    // reads the body with `body.read`.
-                    if let (true, Some(body)) = (parts_ok, m.body) {
-                        row.push((11, Bytes(body)));
-                    }
-                    Map(row)
-                })
-                .collect();
-            result.push((1, Array(rows)));
-            pack(result)
+        bots::FEED => session
+            .feed(&bots::Ask::decode(&r.body)?, ROOM, now)?
+            .encode(),
+        bots::CHECK => {
+            let (channel, reply) = bots::decode_check(&r.body)?;
+            session.check(channel, &reply, Some(&mut rights()), now)?;
+            pack(vec![])
         }
         // A bot reads the long bodies of messages it can read (`parts-v1`).
-        "body.read" if parts_ok => {
+        "body.read" if features.parts => {
             crate::body::read(&r.body, |c, m, o| Ok(session.body_read(c, m, o, now)?))?
         }
         // A bot reads the files of a mention of it (`files-v1`), and never uploads.
-        "file.read" if files_ok => {
+        "file.read" if features.files => {
             crate::files::read(
                 &r.body,
                 |c, m, i, o| Ok(session.file_read(c, m, i, o, now)?),
             )?
         }
         "send" => {
-            let (signed, meta, reply_to, authorization, extension) =
-                bot_send_body(&r.body, unbounded)?;
-            // A Group bot in a keeper-named Group: its right counts only as
-            // confirmed at the gate's verified head (D5), asked at commit. A
-            // personal bot: its owner's authorization (D2/D3).
-            crate::gate_config::ensure_bot(&session);
-            let mut answers = crate::gate::GateAnswers {
-                group: session.group(),
+            let mut f = Fields::decode(&r.body)?;
+            let (signed, meta) = (f.bytes(1)?, f.bytes(2)?);
+            let reply = bots::Reply::read(&mut f)?;
+            let extension = optional_bytes(&mut f, 5)?;
+            let context = optional_bytes(&mut f, 8)?;
+            f.finish()?;
+            // The mentions extension, only from a connection that agreed on it.
+            ensure(extension.is_none() || features.unbounded)?;
+            let extra = Extra {
+                extension: extension.as_deref(),
+                context: context.as_deref(),
+                ..Extra::default()
             };
-            let ack = session.send_extended(
-                &signed,
-                &meta.ok_or(wire::Invalid)?,
-                extension.as_deref(),
-                reply_to,
-                Some(&mut answers),
-                authorization.as_deref(),
-                now,
-            )?;
+            let ack = session.send(&signed, &meta, extra, &reply, Some(&mut rights()), now)?;
             ack_body(&ack)
         }
         // Resolve a lost acknowledgement by message ID; never sends. An
@@ -228,34 +127,6 @@ fn ack_fields(ack: &spaces_store::Ack) -> Vec<(u64, wire::Value)> {
 
 pub(crate) fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
     pack(ack_fields(ack))
-}
-
-/// A bot's `send`: the signed message, its annotation, the mention it
-/// answers, the owner's authorization and the mentions extension.
-type BotSend = (
-    Vec<u8>,
-    Option<Vec<u8>>,
-    Option<spaces_core::Id>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-);
-
-fn bot_send_body(body: &[u8], unbounded: bool) -> Result<BotSend> {
-    let mut f = Fields::decode(body)?;
-    let signed = f.bytes(1)?;
-    let meta = wire::optional_bytes(&mut f, 2)?;
-    let reply_to = wire::optional_id(&mut f, 3)?;
-    // A personal bot's owner authorization (`wire::answer`, PENDING REVIEW).
-    let authorization = match f.optional(4) {
-        None => None,
-        Some(Bytes(raw)) if raw.len() <= wire::answer::MAX => Some(raw),
-        Some(_) => return Err(wire::Invalid.into()),
-    };
-    // The mentions extension, only from a connection that agreed on it.
-    let extension = wire::optional_bytes(&mut f, 5)?;
-    ensure(extension.is_none() || unbounded)?;
-    f.finish()?;
-    Ok((signed, meta, reply_to, authorization, extension))
 }
 
 /// The longest prefix of a page's rows whose signed bytes fit one reply

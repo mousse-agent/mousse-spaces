@@ -525,9 +525,8 @@ once per message. Digests are of the signed records, not of their envelopes.
 - `send` field 5 (person or bot) carries the extension, accepted only on a
   connection that declared the feature to a server that echoed it. Clients
   refuse such a draft locally (`update_required`) on any other connection.
-- Declared connections receive it in `history` row field 5, live `message`
-  event field 7 and bot `mentions` row field 8. Others get the annotation only;
-  an undeclared bot named only in the extension gets `update_required`.
+- Declared connections receive it in `history` row field 5 and live `message`
+  event field 7. Others get the annotation only.
 - The server keeps the identity of every message that has a record beside it,
   over all of its records (`message_identity`). A retry that adds, drops or
   changes one is `id_conflict`, also after the message expired or was removed.
@@ -585,6 +584,33 @@ message whose replies were read. Each member has a place in the main list and
 one under each message whose replies count for them: they wrote it, wrote
 there, or were named there. Moves of these places come with the watch, to the
 member's own devices only.
+
+### A bot answers the question as it stands
+
+A bot's connection reads the same pages (`message.list`, `message.get`), and
+three requests of its own (`crates/spaces-core/src/wire/bots.rs`):
+
+| Request | What it does |
+| --- | --- |
+| `mentions` | The questions to this bot after a cursor, each as it stands now: people's, and with key 3 set also other bots', each with the ID of its root, the person's message the chain began with. A question that was removed, or no longer names the bot, is left out. |
+| `send` | Its reply. Key 3 is the question and key 6 the version of the words it read, of the root's words if a bot asked. Key 7 is the first message of the same answer, for the later ones. |
+| `question.check` | Right before the bot does something outside the Group: whether that question and version still stand, and it may answer. |
+
+The server compares the version in the transaction that takes the reply. If
+the words are others by now, it answers `question_changed` and writes nothing;
+the bot reads the question again and starts over. If the question, its root or
+the reply that asked is gone, it answers `question_removed`. A reply goes where
+the question stands, and a question is answered once (`question_answered`),
+apart from the later messages of that answer. They are taken even when the
+question was edited in between.
+
+The server notes the version a check passed with. The answer to it is taken
+even when the words change afterwards, because the act is done. The bot's
+message then says that its question changed.
+
+An edit starts no bot. A bot that an edit takes out of a question stays out.
+Who was asked under a root stays known when the reply that asked is removed,
+so no bot runs twice.
 
 ### One format for every Group file
 

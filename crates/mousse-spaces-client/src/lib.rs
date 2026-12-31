@@ -53,6 +53,9 @@ impl From<Error> for Failure {
             Error::Blocked => Self("blocked_address"),
             Error::Request => INVALID,
             Error::Gone => Self("gone"),
+            Error::QuestionChanged => Self("question_changed"),
+            Error::QuestionRemoved => Self("question_removed"),
+            Error::QuestionAnswered => Self("question_answered"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             // Named refusals reach only `groups.account`, which keeps them
             // (`groups::account`); every other operation answers as before.
@@ -336,6 +339,8 @@ pub enum Operation {
     BotsReply,
     #[serde(rename = "groups.bots.reply.status")]
     BotsReplyStatus,
+    #[serde(rename = "groups.bots.check")]
+    BotsCheck,
     #[serde(rename = "groups.hosted.sync")]
     HostedSync,
     #[serde(rename = "groups.hosted.clear")]

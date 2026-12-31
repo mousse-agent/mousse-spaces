@@ -18,6 +18,8 @@ use spaces_core::{
 use spaces_store::{Ack, Error, Error::Policy, Extra, NewWords, Service, Session, SoftwareKey};
 use std::cell::Cell;
 
+#[path = "changes/bots.rs"]
+mod bots;
 #[path = "changes/stream.rs"]
 mod stream;
 
@@ -188,7 +190,7 @@ impl Atlas {
         };
         let meta = d.meta.as_deref();
         self.person(n)
-            .send_records(&d.raw, meta, extra, None, None, None, self.now.get())
+            .send_records(&d.raw, meta, extra, self.now.get())
     }
     fn says(&self, n: u8, id: u8, text: &str, with: With<'_>) -> u64 {
         self.send(n, &self.draft(n, id, text, with)).unwrap().seq
@@ -212,10 +214,12 @@ impl Atlas {
     }
     /// A signed change by person `n` of a message, as it stands for them.
     fn sign(&self, n: u8, id: u8, state: State) -> Vec<u8> {
-        let target = match self.now(id).content {
+        let current = self.now(id);
+        let target = match current.content {
             Content::Sent { signed, .. } => {
                 let (m, digest) = Message::verify(&signed).unwrap();
-                Target::of(&m, digest, None)
+                let meta = current.meta.map(|raw| Meta::verify(&raw, &m, digest));
+                Target::of(&m, digest, meta.and_then(|meta| meta.unwrap().bot))
             }
             Content::Edited { change, .. } | Content::Removed(change) => {
                 Change::verify(&change.signed).unwrap().0.target

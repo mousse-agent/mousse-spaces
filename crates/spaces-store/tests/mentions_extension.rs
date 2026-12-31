@@ -4,14 +4,16 @@
 //! and older readers still verify the annotation (bot ID, first 32 mentions).
 use spaces_core::{
     wire::{
+        bots::{Ask, Reply},
         mentions::{self, Mentions},
+        messages::ROOM,
         Challenge, Frame, Login, Message, Meta, Proof,
     },
     Command,
     Error::*,
     Id, Selection,
 };
-use spaces_store::{Error::Policy, Service, SoftwareKey};
+use spaces_store::{Error::Policy, Extra, Service, SoftwareKey};
 
 #[path = "old_client.rs"]
 mod old_client;
@@ -142,15 +144,12 @@ impl Group {
             .iter()
             .map(|(_, n)| {
                 let session = self.store.bot(&proof(self.group, &key(*n))).unwrap();
-                let mut count = 0;
-                let mut after = 0;
-                loop {
-                    let page = session.mentions(after, 12).unwrap();
-                    let Some(last) = page.last() else { break };
-                    after = last.cursor;
-                    count += page.len();
-                }
-                count
+                let ask = Ask {
+                    after: 0,
+                    limit: 12,
+                    bots: true,
+                };
+                session.feed(&ask, ROOM, 1).unwrap().rows.len()
             })
             .collect()
     }
@@ -196,15 +195,6 @@ fn a_retry_with_the_same_forty_mentions_commits_once() {
     let ack = g.send(JO, &d).unwrap();
     assert_eq!(g.send(JO, &d).unwrap(), ack);
     assert_eq!(g.inbox(), vec![1; 40]);
-    // Bots named only in the extension see why: older readers can't.
-    let (last, n) = g.bots[39];
-    let session = g.store.bot(&proof(g.group, &key(n))).unwrap();
-    let mention = session.mentions(0, 12).unwrap().remove(0);
-    assert!(!mention.in_annotation && mention.extension.is_some());
-    let (first, n) = g.bots[0];
-    let session = g.store.bot(&proof(g.group, &key(n))).unwrap();
-    assert!(session.mentions(0, 12).unwrap()[0].in_annotation);
-    assert_ne!(first, last);
     // A resend that changes, drops or re-signs the extension never commits.
     let other = g.draft(JO, g.general, 1, g.ids()[..39].to_vec(), None);
     let changed = Draft {
@@ -289,7 +279,7 @@ fn an_extension_needs_an_annotation_disjoint_mentions_and_channel_bots() {
 }
 
 /// A bot's reply with 40 mentions keeps its bot ID for older readers and
-/// invokes no bot.
+/// asks each bot once.
 #[test]
 fn a_bot_reply_with_forty_mentions_keeps_its_bot_id() {
     let g = group(41);
@@ -331,18 +321,21 @@ fn a_bot_reply_with_forty_mentions_keeps_its_bot_id() {
         .signed_with(&k)
         .unwrap();
     let bot = g.store.bot(&proof(g.group, &k)).unwrap();
-    let ack = bot
-        .send_extended(&raw, &meta, Some(&ext), Some([1; 16]), None, None, 1)
-        .unwrap();
-    assert_eq!(
-        bot.send_extended(&raw, &meta, Some(&ext), Some([1; 16]), None, None, 1)
-            .unwrap(),
-        ack
-    );
-    // Only Jo's mention invoked a bot.
-    let mut expected = vec![0; 41];
-    expected[40] = 1;
-    assert_eq!(g.inbox(), expected);
+    let reply = Reply {
+        question: [1; 16],
+        ..Reply::default()
+    };
+    let send = || {
+        let extra = Extra {
+            extension: Some(&ext),
+            ..Extra::default()
+        };
+        bot.send(&raw, &meta, extra, &reply, None, 1).unwrap()
+    };
+    let ack = send();
+    assert_eq!(send(), ack);
+    // Jo's message asks the bot, and its reply each of the others.
+    assert_eq!(g.inbox(), vec![1; 41]);
     let row = mina.history(g.general, None, 12).unwrap().rows.remove(0);
     let (m, digest) = Message::verify(&row.signed).unwrap();
     let old = old_client::old_meta(

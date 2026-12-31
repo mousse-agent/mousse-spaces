@@ -10,8 +10,11 @@ use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use spaces_client::{Outline, ReplyStatus};
-use spaces_core::{wire::Action, PublicKey};
+use spaces_client::{messages::Text, BotClient, Mention, Outline, ReplyStatus};
+use spaces_core::{
+    wire::{self, Action},
+    PublicKey,
+};
 use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
@@ -663,10 +666,15 @@ struct Reply {
     op_id: String,
     channel_id: String,
     text: String,
-    /// The mention this reply answers. A server with roles commits it only
-    /// if that mention's author may ask the bot now.
+    /// The question it answers, and the version of the words the bot read.
+    reply_to: String,
+    version: String,
+    /// The message whose replies it was asked in.
     #[serde(default)]
-    reply_to: Option<String>,
+    parent_id: Option<String>,
+    /// For the second and later messages of one answer: the first of them.
+    #[serde(default)]
+    first: Option<String>,
     /// Other bots this reply invokes (`groups.bots.asks`).
     #[serde(default)]
     mentions: Option<Vec<String>>,
@@ -678,6 +686,28 @@ struct ReplyOp {
     group_id: String,
     bot_id: String,
     op_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Check {
+    group_id: String,
+    bot_id: String,
+    channel_id: String,
+    reply_to: String,
+    version: String,
+}
+
+/// The version of a message's words: `0` for its first ones, else the ID of
+/// the change that made them.
+fn version(of: &str) -> Result<Option<[u8; 16]>> {
+    match of {
+        "0" => Ok(None),
+        id => fixed(id).map(Some),
+    }
+}
+fn version_of(version: Option<[u8; 16]>) -> String {
+    version.map_or_else(|| "0".into(), hex::encode)
 }
 
 /// The key of a bot this profile runs in that Group.
@@ -698,7 +728,7 @@ fn run_key(profile: &Profile, scope: &str, bot: &[u8; 16]) -> Result<SoftwareKey
 /// Hosted sessions are kept across requests and renewed in place with `reauth`
 /// when a fresh `bot` pass is supplied.
 enum BotConn<'a> {
-    Private(Box<spaces_client::BotClient<'static>>),
+    Private(Box<BotClient<'static>>),
     Hosted {
         hosted: &'a Hosted,
         hash: [u8; 32],
@@ -790,15 +820,29 @@ impl<'a> BotConn<'a> {
         })
     }
 
-    fn client(&mut self) -> &mut spaces_client::BotClient<'static> {
+    fn client(&mut self) -> &mut BotClient<'static> {
         match self {
             Self::Private(c) => c,
             Self::Hosted { session, .. } => &mut session.as_mut().expect("session present").client,
         }
     }
 
-    fn is_reused(&self) -> bool {
-        matches!(self, Self::Hosted { reused: true, .. })
+    /// After a failure of something that may be asked twice: a new session to
+    /// ask once more on, in place of a kept one that may be what failed.
+    async fn again(
+        self,
+        groups: &'a [Binding],
+        scope: &str,
+        key: &'a SoftwareKey,
+        error: spaces_client::Error,
+    ) -> Result<Self> {
+        use spaces_client::Error::{Denied, QuestionChanged, QuestionRemoved};
+        let kept = matches!(self, Self::Hosted { reused: true, .. });
+        if !kept || matches!(error, Denied | QuestionChanged | QuestionRemoved) {
+            return Err(self.fail(error));
+        }
+        drop(self);
+        Self::open(groups, scope, key).await
     }
 
     /// Errors after authentication (for example posting in an admins-only
@@ -835,10 +879,10 @@ impl<'a> BotConn<'a> {
     }
 }
 
-/// `groups.bots.mentions`: people's mentions of this bot, oldest first. The
-/// first read records the newest mention as the bot's start and returns none:
-/// earlier mentions are context, never invocations. Later reads never reach
-/// back past the start, whatever `after` says. A bot's message never appears.
+/// `groups.bots.mentions`: who asks this bot, oldest first, with the words of
+/// now. The first read records the newest mention as the bot's start and
+/// returns none: earlier mentions are context, never invocations. Later reads
+/// never reach back past the start, whatever `after` says.
 pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Feed = object(input)?;
     let bot: [u8; 16] = fixed(&req.bot_id)?;
@@ -863,17 +907,11 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         .optional()?;
     let mut conn = BotConn::open(groups, &req.group_id, &key).await?;
     let Some(start) = start else {
-        let head = match conn.client().mention_head().await {
-            Ok(head) => head,
-            Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
-                drop(conn);
-                conn = BotConn::open(groups, &req.group_id, &key).await?;
-                match conn.client().mention_head().await {
-                    Ok(head) => head,
-                    Err(e) => return Err(conn.fail(e)),
-                }
+        let head = loop {
+            match conn.client().mention_head().await {
+                Ok(answer) => break answer,
+                Err(e) => conn = conn.again(groups, &req.group_id, &key, e).await?,
             }
-            Err(e) => return Err(conn.fail(e)),
         };
         conn.finish().await;
         let inserted = db.execute(
@@ -889,91 +927,112 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         );
     };
     let start = u64::try_from(start).map_err(|_| STORAGE)?;
-    let cursor = Some(after.unwrap_or(start).max(start));
-    let page = match conn.client().mentions_with(cursor, req.bots).await {
-        Ok(page) => page,
-        Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
-            drop(conn);
-            conn = BotConn::open(groups, &req.group_id, &key).await?;
-            match conn.client().mentions_with(cursor, req.bots).await {
-                Ok(page) => page,
-                Err(e) => return Err(conn.fail(e)),
-            }
+    let after = after.unwrap_or(start).max(start);
+    let page = loop {
+        match conn.client().mentions(after, req.bots).await {
+            Ok(answer) => break answer,
+            Err(e) => conn = conn.again(groups, &req.group_id, &key, e).await?,
         }
-        Err(e) => return Err(conn.fail(e)),
     };
-    conn.finish().await;
-    // The signed hashes of its mentions' files, for `groups.files.read`, and
-    // the root's author of each bot's mention, for a personal bot's
-    // authorization, both kept from the verified feed.
-    for m in &page.rows {
-        if let Some(record) = &m.row.files {
-            profile
-                .file_checks
-                .remember(&req.group_id, m.row.message.id, record);
-        }
-        if let Some(ask) = &m.ask {
-            keep_ask(
-                &profile.db,
-                &req.group_id,
-                &bot,
-                &m.row.message.id,
-                &ask.root.member,
-            )?;
-        }
-    }
-    let mut rows: Vec<Value> = page
-        .rows
-        .iter()
-        .map(|m| {
-            let mut row = json!({"cursor":m.cursor.to_string(),"channelId":hex::encode(m.row.message.channel),
-                "messageId":hex::encode(m.row.message.id),"memberId":hex::encode(m.row.message.member),
-                "sequence":m.row.seq.to_string(),"text":m.row.message.text});
-            // The files of the message that asked this bot (`files-v1`).
-            super::files::annotate(&mut row, m.row.files.as_ref());
-            // A bot's mention: the calling bot and the root's author.
-            if let Some(ask) = &m.ask {
-                row["botId"] = json!(hex::encode(ask.caller));
-                row["askerId"] = json!(hex::encode(ask.root.member));
-            }
-            // From a server with roles: whether its author may ask this bot
-            // now; for a bot's mention, the root's author and the calling
-            // bot's owner both.
-            match &personal {
-                Some(Some((body, live))) => {
-                    // `allowance` reads only an active bot (`Live::rights`).
-                    let ok = std::iter::once(m.row.message.member)
-                        .chain(m.ask.as_ref().map(|a| a.root.member))
-                        .all(|who| {
-                            super::personal_rights::may_answer(body, live, &hex::encode(who), false)
-                        });
-                    row["allowed"] = json!(ok);
-                }
-                Some(None) => {}
-                None => {
-                    if let Some(allowed) = m.allowed {
-                        row["allowed"] = json!(allowed);
-                    }
-                }
-            }
-            row
-        })
-        .collect();
     let page_of = |rows: &[Value]| {
         json!({"groupId":req.group_id,"botId":req.bot_id,"start":start.to_string(),
             "head":page.head.to_string(),"mentions":rows})
     };
-    // One reply frame holds at most FRAME bytes. Keep the longest oldest-first
-    // prefix that fits; the caller reads on after its last cursor.
-    while rows.len() > 1 && !fits(&page_of(&rows))? {
-        rows.pop();
-    }
-    if let Some(only) = rows.first_mut() {
-        if !fits(&page_of(std::slice::from_ref(only)))? {
-            truncate(only, |row| fits(&page_of(std::slice::from_ref(row))))?;
+    // One reply frame holds at most FRAME bytes: the longest oldest-first
+    // prefix that fits. The caller reads on after its last cursor.
+    let mut rows = Vec::with_capacity(page.rows.len());
+    for m in &page.rows {
+        let mut row = asked(m, &personal);
+        if let Ok(said) = &m.post.said {
+            // The whole words, also of a long message, unless they are too
+            // long for any reply frame.
+            match &said.text {
+                Text::Whole(text) => row["text"] = json!(text),
+                Text::Long { length, lead, .. } if *length >= crate::FRAME as u64 => {
+                    row["text"] = json!(lead.as_deref().unwrap_or_default());
+                    row["truncated"] = json!(true);
+                }
+                Text::Long { .. } => {
+                    let words = loop {
+                        match conn.client().long_words(&m.post).await {
+                            Ok(answer) => break answer,
+                            Err(e) => conn = conn.again(groups, &req.group_id, &key, e).await?,
+                        }
+                    };
+                    row["text"] = json!(words);
+                }
+            }
+            // The signed hashes of its files, for `groups.files.read`.
+            if let Some(record) = &said.files {
+                let id = m.post.id();
+                profile.file_checks.remember(&req.group_id, id, record);
+            }
+        }
+        rows.push(row);
+        if !fits(&page_of(&rows))? {
+            if rows.len() > 1 {
+                rows.pop();
+                break;
+            }
+            truncate(&mut rows[0], |row| {
+                fits(&page_of(std::slice::from_ref(row)))
+            })?;
+        }
+        // The root's author, for a personal bot's authorization.
+        if let Some(root) = &m.root {
+            let (question, asker) = (m.post.id(), root.wrote.member);
+            keep_ask(db, &req.group_id, &bot, &question, &asker)?;
         }
     }
+    conn.finish().await;
     Ok(page_of(&rows))
+}
+
+/// One question of a feed, without its text. `personal`: for a personal bot,
+/// its sealed record and the live roster, if this device could read them.
+fn asked(
+    m: &Mention,
+    personal: &Option<Option<(super::personal::Admission, super::personal::Snapshot)>>,
+) -> Value {
+    let post = &m.post;
+    let mut row = json!({"cursor":m.cursor.to_string(),"channelId":hex::encode(post.channel),
+        "messageId":hex::encode(post.id()),"memberId":hex::encode(post.wrote.member),
+        "sequence":post.seq.to_string(),"version":version_of(m.version()),
+        "created":post.wrote.created,"committed":post.committed});
+    if let Some(parent) = post.parent {
+        row["parentId"] = json!(hex::encode(parent));
+    }
+    if let Ok(said) = &post.said {
+        if !said.people.is_empty() {
+            row["people"] = said.people.iter().map(hex::encode).collect();
+        }
+        super::files::annotate(&mut row, said.files.as_ref());
+    }
+    if m.answered {
+        row["answered"] = json!(true);
+    }
+    // Another bot's question: that bot, and the author of the person's
+    // message the chain began with.
+    if let (Some(caller), Some(root)) = (post.wrote.bot, &m.root) {
+        row["botId"] = json!(hex::encode(caller));
+        row["askerId"] = json!(hex::encode(root.wrote.member));
+    }
+    // Whether everybody who asks may ask this bot now. For a personal bot
+    // that is in its sealed record, the server doesn't know it.
+    let allowed = match personal {
+        None => Some(m.allowed),
+        Some(rights) => rights.as_ref().map(|(body, live)| {
+            // `allowance` reads only an active bot (`Live::rights`).
+            std::iter::once(post)
+                .chain(&m.root)
+                .map(|p| hex::encode(p.wrote.member))
+                .all(|who| super::personal_rights::may_answer(body, live, &who, false))
+        }),
+    };
+    if let Some(allowed) = allowed {
+        row["allowed"] = json!(allowed);
+    }
+    row
 }
 
 /// Room for the reply envelope (`{"re":…,"result":…}`) around a result.
@@ -1018,40 +1077,21 @@ struct Saved {
     purged: bool,
 }
 
-fn digest(text: &str) -> [u8; 32] {
+/// What a retry under the same opId has to repeat: the reply's text, where it
+/// stands, what it answers and the bots it asks.
+fn reply_digest(
+    text: &str,
+    parent: Option<&[u8; 16]>,
+    to: &wire::bots::Reply,
+    mentions: &[[u8; 16]],
+) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    Sha256::digest(text.as_bytes()).into()
-}
-
-/// The digest a reply is kept under: its text, the mention it answers and
-/// the bots it invokes (sorted), so a retry can't name different ones.
-/// Without bots it is as before: with no mention answered, the text alone.
-fn reply_digest(text: &str, reply_to: Option<&[u8; 16]>, mentions: &[[u8; 16]]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    if !mentions.is_empty() {
-        let mut h = Sha256::new().chain_update(b"mousse reply mentions v1");
-        match reply_to {
-            None => h.update([0]),
-            Some(id) => {
-                h.update([1]);
-                h.update(id);
-            }
-        }
-        h.update((mentions.len() as u64).to_be_bytes());
-        for id in mentions {
-            h.update(id);
-        }
-        return h.chain_update(text.as_bytes()).finalize().into();
-    }
-    match reply_to {
-        None => digest(text),
-        Some(id) => Sha256::new()
-            .chain_update(b"mousse reply to v1")
-            .chain_update(id)
-            .chain_update(text.as_bytes())
-            .finalize()
-            .into(),
-    }
+    let mut fields = to.fields();
+    fields.push((1, wire::text(text)));
+    let mentions = mentions.iter().map(|id| wire::bytes(id)).collect();
+    fields.push((2, wire::Value::Array(mentions)));
+    fields.extend(parent.map(|id| (8, wire::bytes(id))));
+    Sha256::digest(wire::pack(fields)).into()
 }
 
 /// A reply's `mentions`: unique bot IDs, never `bot` itself, sorted. Any
@@ -1205,15 +1245,21 @@ fn sent(ack: &spaces_client::Ack) -> Value {
 /// kept before it is first sent, never its text. A retry of a reply with a final outcome
 /// answers from its receipt and sends nothing; a retry of one still in flight
 /// reads its status and sends it again only if it never committed. A reply
-/// invokes the bots in its `mentions` once per root, on a server that has
-/// them; a retry rebuilds it with the same mentions.
+/// asks the bots in its `mentions` once per root; a retry rebuilds it with the
+/// same mentions.
 pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Reply = object(input)?;
     let bot: [u8; 16] = fixed(&req.bot_id)?;
     let channel: [u8; 16] = fixed(&req.channel_id)?;
-    let reply_to: Option<[u8; 16]> = req.reply_to.as_deref().map(fixed).transpose()?;
+    let parent: Option<[u8; 16]> = req.parent_id.as_deref().map(fixed).transpose()?;
     let mentions = reply_mentions(&bot, req.mentions.as_deref())?;
-    let kept = reply_digest(&req.text, reply_to.as_ref(), &mentions);
+    let mut to = wire::bots::Reply {
+        question: fixed(&req.reply_to)?,
+        version: version(&req.version)?,
+        first: req.first.as_deref().map(fixed).transpose()?,
+        authorization: None,
+    };
+    let kept = reply_digest(&req.text, parent.as_ref(), &to, &mentions);
     if !token(&req.op_id) || req.text.trim().is_empty() {
         return Err(INVALID);
     }
@@ -1221,22 +1267,13 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         return Err(crate::FULL);
     }
     let key = run_key(profile, &req.group_id, &bot)?;
-    // A personal bot answers only on its owner's authorization, checked
-    // against the sealed record now and signed by the owner's device. A
-    // retry answered from its kept receipt needs none (and no server).
+    // A retry answered from its kept receipt needs no authorization (and no
+    // server).
     let answered =
         saved(&profile.db, &req.group_id, &bot, &req.op_id)?.is_some_and(|p| p.seq.is_some());
-    let authorization = match reply_to {
-        Some(mention)
-            if !answered && super::personal::admitted(&profile.db, &req.group_id, &bot)? =>
-        {
-            Some(
-                super::personal_io::authorize(profile, &req.group_id, bot, channel, mention)
-                    .await?,
-            )
-        }
-        _ => None,
-    };
+    if !answered {
+        to.authorization = authorization(profile, &req.group_id, bot, channel, to.question).await?;
+    }
     let (db, groups) = (&mut profile.db, &profile.groups);
     let prior = saved(db, &req.group_id, &bot, &req.op_id)?;
     if let Some(p) = &prior {
@@ -1253,17 +1290,11 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             let record = p.draft.ok_or(STORAGE)?;
             let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
             let draft = conn.client().rebuild_reply(outline, channel, &req.text)?;
-            let status = match conn.client().reply_status(&draft).await {
-                Ok(status) => status,
-                Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
-                    drop(conn);
-                    conn = BotConn::open(groups, &req.group_id, &key).await?;
-                    match conn.client().reply_status(&draft).await {
-                        Ok(status) => status,
-                        Err(e) => return Err(conn.fail(e)),
-                    }
+            let status = loop {
+                match conn.client().reply_status(&draft).await {
+                    Ok(answer) => break answer,
+                    Err(e) => conn = conn.again(groups, &req.group_id, &key, e).await?,
                 }
-                Err(e) => return Err(conn.fail(e)),
             };
             match status {
                 ReplyStatus::Committed(ack) => {
@@ -1280,17 +1311,13 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             }
         }
         None => {
-            let draft = conn.client().prepare_reply(channel, &req.text, mentions)?;
-            // Refused before anything is sent (update_required without
-            // unbounded-v1 for a list that needs the extension, limit for a
-            // frame too large): nothing is kept, so the same opId can be
-            // used again with a shorter list.
-            if let Err(e) = conn
+            let draft = conn
                 .client()
-                .ready_reply(&draft, reply_to, authorization.as_deref())
-            {
-                return Err(conn.fail(e));
-            }
+                .prepare_reply(channel, &req.text, mentions, parent)?;
+            // Refused before anything is sent (limit for a frame too large):
+            // nothing is kept, so the same opId can be used again with a
+            // shorter list.
+            conn.client().ready_reply(&draft, &to)?;
             let saved = Saved {
                 channel,
                 digest: kept,
@@ -1303,11 +1330,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             draft
         }
     };
-    let outcome = match conn
-        .client()
-        .transmit_authorized(&draft, reply_to, authorization.as_deref())
-        .await
-    {
+    let outcome = match conn.client().transmit(&draft, &to).await {
         Ok(in_flight) => in_flight.acknowledge().await,
         Err(e) => Err(e),
     };
@@ -1324,7 +1347,13 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             // else may have committed, and keeps its row for a status read.
             if matches!(
                 failure.code(),
-                "access_denied" | "invalid_request" | "update_required" | "limit"
+                "access_denied"
+                    | "invalid_request"
+                    | "update_required"
+                    | "limit"
+                    | "question_changed"
+                    | "question_removed"
+                    | "question_answered"
             ) {
                 db.execute(
                     "DELETE FROM bot_replies WHERE scope=? AND bot=? AND op_id=?",
@@ -1334,6 +1363,48 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             Err(failure)
         }
     }
+}
+
+/// A personal bot answers only on its owner's authorization, checked against
+/// the sealed record now and signed by the owner's device.
+async fn authorization(
+    profile: &mut Profile,
+    scope: &str,
+    bot: [u8; 16],
+    channel: [u8; 16],
+    question: [u8; 16],
+) -> Result<Option<Vec<u8>>> {
+    if !super::personal::admitted(&profile.db, scope, &bot)? {
+        return Ok(None);
+    }
+    super::personal_io::authorize(profile, scope, bot, channel, question)
+        .await
+        .map(Some)
+}
+
+/// `groups.bots.check`: right before an act outside, whether the question
+/// still stands as this bot read it.
+pub(super) async fn check(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Check = object(input)?;
+    let bot: [u8; 16] = fixed(&req.bot_id)?;
+    let channel: [u8; 16] = fixed(&req.channel_id)?;
+    let mut on = wire::bots::Reply {
+        question: fixed(&req.reply_to)?,
+        version: version(&req.version)?,
+        ..Default::default()
+    };
+    let key = run_key(profile, &req.group_id, &bot)?;
+    on.authorization = authorization(profile, &req.group_id, bot, channel, on.question).await?;
+    let groups = &profile.groups;
+    let mut conn = BotConn::open(groups, &req.group_id, &key).await?;
+    loop {
+        match conn.client().check(channel, &on).await {
+            Ok(()) => break,
+            Err(e) => conn = conn.again(groups, &req.group_id, &key, e).await?,
+        }
+    }
+    conn.finish().await;
+    Ok(json!({"current":true}))
 }
 
 /// `groups.bots.reply.status`: whether a reply committed, by its opId. Never
@@ -1351,17 +1422,11 @@ pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<V
         return Ok(json!({"state":state,"messageId":id,"sequence":seq.to_string()}));
     }
     let mut conn = BotConn::open(groups, &req.group_id, &key).await?;
-    let status = match conn.client().status_of(p.message).await {
-        Ok(status) => status,
-        Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
-            drop(conn);
-            conn = BotConn::open(groups, &req.group_id, &key).await?;
-            match conn.client().status_of(p.message).await {
-                Ok(status) => status,
-                Err(e) => return Err(conn.fail(e)),
-            }
+    let status = loop {
+        match conn.client().status_of(p.message).await {
+            Ok(answer) => break answer,
+            Err(e) => conn = conn.again(groups, &req.group_id, &key, e).await?,
         }
-        Err(e) => return Err(conn.fail(e)),
     };
     conn.finish().await;
     Ok(match status {
@@ -1392,25 +1457,15 @@ pub(super) async fn file_read(
     let key = run_key(profile, scope, &bot)?;
     let groups = &profile.groups;
     let mut conn = BotConn::open(groups, scope, &key).await?;
-    let out = match conn
-        .client()
-        .file_read(channel, message, index, offset)
-        .await
-    {
-        Ok(out) => out,
-        Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
-            drop(conn);
-            conn = BotConn::open(groups, scope, &key).await?;
-            match conn
-                .client()
-                .file_read(channel, message, index, offset)
-                .await
-            {
-                Ok(out) => out,
-                Err(e) => return Err(conn.fail(e)),
-            }
+    let out = loop {
+        match conn
+            .client()
+            .file_read(channel, message, index, offset)
+            .await
+        {
+            Ok(answer) => break answer,
+            Err(e) => conn = conn.again(groups, scope, &key, e).await?,
         }
-        Err(e) => return Err(conn.fail(e)),
     };
     conn.finish().await;
     Ok(out)
@@ -1492,23 +1547,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reply_without_mentions_keeps_its_old_digest() {
-        use sha2::{Digest, Sha256};
-        let to = [7u8; 16];
-        assert_eq!(reply_digest("hi", None, &[]), digest("hi"));
-        let old: [u8; 32] = Sha256::new()
-            .chain_update(b"mousse reply to v1")
-            .chain_update(to)
-            .chain_update(b"hi")
-            .finalize()
-            .into();
-        assert_eq!(reply_digest("hi", Some(&to), &[]), old);
-        // Mentions, and which mention is answered, each change it.
-        let one = reply_digest("hi", Some(&to), &[[1; 16]]);
-        assert_ne!(one, old);
-        assert_ne!(one, reply_digest("hi", None, &[[1; 16]]));
-        assert_ne!(one, reply_digest("hi", Some(&to), &[[1; 16], [2; 16]]));
-        assert_ne!(one, reply_digest("hi", Some(&to), &[[2; 16]]));
+    fn a_retry_repeats_everything_a_reply_says() {
+        let to = |question, version, first| wire::bots::Reply {
+            question,
+            version,
+            first,
+            authorization: None,
+        };
+        let (a, b) = ([1; 16], [2; 16]);
+        let said = [
+            reply_digest("hi", None, &to(a, None, None), &[]),
+            reply_digest("ho", None, &to(a, None, None), &[]),
+            reply_digest("hi", Some(&b), &to(a, None, None), &[]),
+            reply_digest("hi", None, &to(b, None, None), &[]),
+            reply_digest("hi", None, &to(a, Some(b), None), &[]),
+            reply_digest("hi", None, &to(a, None, Some(b)), &[]),
+            reply_digest("hi", None, &to(a, None, None), &[b]),
+        ];
+        for (n, one) in said.iter().enumerate() {
+            assert!(!said[n + 1..].contains(one), "{n}");
+        }
     }
 
     #[test]

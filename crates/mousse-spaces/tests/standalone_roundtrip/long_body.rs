@@ -103,10 +103,9 @@ async fn a_long_body_round_trips_once_and_old_readers_get_the_lead_in() {
     server.shutdown().await;
 }
 
-/// A bot mentioned in a long message gets the body record on its mention row
-/// (field 11) and reads the whole body itself; an older bot sees the lead-in.
+/// A bot asked in a long message reads all of its words, not only the lead-in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_bot_mentioned_in_a_long_message_gets_the_body_record() {
+async fn a_bot_asked_in_a_long_message_reads_it_whole() {
     let root = tempfile::tempdir().unwrap();
     let (mina, jo) = (key(3), key(4));
     let mut store = Service::open(root.path()).unwrap();
@@ -155,14 +154,9 @@ async fn a_bot_mentioned_in_a_long_message_gets_the_body_record() {
         .unwrap();
 
     let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
-    let rows = runner.mentions(None).await.unwrap().rows;
+    let rows = runner.mentions(0, false).await.unwrap().rows;
     assert_eq!(rows.len(), 1);
-    let row = &rows[0].row;
-    assert!(
-        row.body.is_some(),
-        "the mention row carries the body record"
-    );
-    assert!(row.message.text.ends_with(CONTINUATION));
-    assert_eq!(runner.long_text(row).await.unwrap(), body);
+    assert_eq!(super::messages::words(&rows[0].post), "(long)");
+    assert_eq!(runner.long_words(&rows[0].post).await.unwrap(), body);
     server.shutdown().await;
 }

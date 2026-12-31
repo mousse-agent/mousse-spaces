@@ -30,7 +30,7 @@ pub enum NewWords<'a> {
 }
 
 /// The change that made the newest state of one class, its version.
-fn version(db: &Connection, message: Id, class: u64) -> Result<Option<Id>> {
+pub(crate) fn version(db: &Connection, message: Id, class: u64) -> Result<Option<Id>> {
     Ok(db
         .query_row(
             "SELECT id FROM message_changes WHERE message=? AND class=? AND signed IS NOT NULL",
@@ -147,17 +147,24 @@ impl Session<'_> {
                     db.execute("UPDATE messages SET signed=x'00' WHERE id=?", [message])?;
                     // A bot the words no longer name is not asked any more. One
                     // they name anew is not started: only a message does that.
-                    let mut asked = db.prepare("SELECT bot FROM mentions WHERE message=?")?;
-                    let asked = asked.query_map([message], |r| r.get::<_, Id>(0))?;
-                    for bot in asked.collect::<rusqlite::Result<Vec<_>>>()? {
-                        if w.bots.binary_search(&bot).is_err() {
-                            db.execute(
-                                "DELETE FROM mentions WHERE message=? AND bot=?",
-                                params![message, bot],
-                            )?;
+                    let mut asked = db.prepare("SELECT seq,bot FROM mentions WHERE message=?")?;
+                    let asked = asked.query_map([message], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    for asked in asked.collect::<rusqlite::Result<Vec<(i64, Id)>>>()? {
+                        if w.bots.binary_search(&asked.1).is_err() {
+                            db.execute("UPDATE mentions SET dropped=1 WHERE seq=?", [asked.0])?;
                         }
                     }
-                    touched = questions(db, message)?;
+                    // What bots answered before this says so from now on.
+                    let mut answers = db.prepare(
+                        "UPDATE message_questions SET changed=1 WHERE root=? AND NOT changed
+                         RETURNING message",
+                    )?;
+                    let answers = answers.query_map([message], |r| r.get(0))?;
+                    let answers = answers.collect::<rusqlite::Result<Vec<Id>>>()?;
+                    for message in std::iter::once(message).chain(answers.iter().copied()) {
+                        touched.extend(questions(db, message)?);
+                    }
+                    touched.extend(answers);
                 }
                 State::Removed => {
                     touched = questions(db, message)?;
@@ -185,7 +192,9 @@ impl Session<'_> {
                         if matches!(reply.content, Content::Removed(_)) {
                             return gone(r.message, true);
                         }
-                        if reply.parent != Some(message) {
+                        // One of its replies, or a bot's answer in the main list.
+                        let to = reply.parent.or(reply.question.map(|q| q.message));
+                        if to != Some(message) {
                             return Err(Error::Request);
                         }
                         if r.version != version(db, r.message, 1)? {
@@ -215,7 +224,10 @@ impl Session<'_> {
                 ],
             )?;
             check_size(db, &actor, c.channel, message)?;
-            for message in std::iter::once(message).chain(touched) {
+            touched.push(message);
+            touched.sort_unstable();
+            touched.dedup();
+            for message in touched {
                 stamp(db, message)?;
             }
             let current = read(db, &actor, c.channel, floor, message, false)?;

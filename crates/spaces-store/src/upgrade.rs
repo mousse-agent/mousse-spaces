@@ -20,9 +20,9 @@ const BESIDE: &str = "
     DELETE FROM message_contexts WHERE message=OLD.id;
     DELETE FROM message_bodies WHERE message=OLD.id;
     DELETE FROM message_files WHERE message=OLD.id;
+    DELETE FROM message_questions WHERE message=OLD.id;
     DELETE FROM file_chunks WHERE upload IN (SELECT id FROM file_uploads WHERE message=OLD.id);
     DELETE FROM file_uploads WHERE message=OLD.id;
-    DELETE FROM mentions WHERE message=OLD.id;
     DELETE FROM reactions WHERE message_id=OLD.id;";
 
 /// Bring a Group file that was just opened to this build's format.
@@ -34,6 +34,7 @@ pub(crate) fn run(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     older(&tx)?;
     install(&tx)?;
+    asked(&tx)?;
     identities(&tx)?;
     stream::start(&tx)?;
     if has_table(&tx, "member_reads")? {
@@ -50,11 +51,9 @@ pub(crate) fn run(db: &mut Connection) -> Result<()> {
 /// The message tables of a file that has none of the newer ones yet.
 pub(crate) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("messages.sql"))?;
-    // A bot that was already asked under a question is not asked again when
-    // the reply that asked it is removed, so `bot_asks` keeps its row.
     db.execute_batch(&format!(
         "CREATE TRIGGER forget_message AFTER DELETE ON messages BEGIN {BESIDE}
-            DELETE FROM bot_asks WHERE message=OLD.id;
+            DELETE FROM mentions WHERE message=OLD.id;
             DELETE FROM reaction_versions WHERE message_id=OLD.id;
             DELETE FROM message_changes WHERE message=OLD.id;
          END;
@@ -102,6 +101,9 @@ fn older(db: &Connection) -> Result<()> {
             db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
         }
     }
+    if has_table(db, "mentions")? {
+        db.execute_batch("ALTER TABLE mentions RENAME TO older_mentions;")?;
+    }
     let triggers: Vec<String> = db
         .prepare(
             "SELECT name FROM sqlite_schema WHERE type='trigger' AND (name GLOB 'usage_v1_*'
@@ -118,6 +120,30 @@ fn older(db: &Connection) -> Result<()> {
     db.execute_batch(
         "DROP TABLE IF EXISTS usage_total;
          DROP TABLE IF EXISTS purged_file_records;",
+    )?;
+    Ok(())
+}
+
+/// Whom messages ask is one table now. The bots' cursors go on in it.
+fn asked(db: &Connection) -> Result<()> {
+    if !has_table(db, "older_mentions")? {
+        return Ok(());
+    }
+    if has_table(db, "bot_asks")? {
+        db.execute_batch(
+            "INSERT OR IGNORE INTO mentions(seq,message,bot,root,caller)
+                SELECT a.seq,a.message,a.bot,a.root,a.caller FROM bot_asks a
+                JOIN messages m ON m.id=a.message JOIN bots b ON b.id=a.bot;
+             DROP TABLE bot_asks;",
+        )?;
+    }
+    db.execute_batch(
+        "INSERT OR IGNORE INTO mentions(seq,message,bot,root)
+            SELECT a.seq,a.message,a.bot,a.message FROM older_mentions a
+            JOIN messages m ON m.id=a.message JOIN bots b ON b.id=a.bot;
+         DELETE FROM sqlite_sequence WHERE name='mentions';
+         UPDATE sqlite_sequence SET name='mentions' WHERE name='older_mentions';
+         DROP TABLE older_mentions;",
     )?;
     Ok(())
 }

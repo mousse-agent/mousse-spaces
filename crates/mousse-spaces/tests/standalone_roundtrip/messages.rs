@@ -14,7 +14,12 @@ use spaces_core::wire::{
 };
 
 /// Send a message, or a reply to `parent`. It as it stands on the server.
-async fn say(client: &mut Client<'_>, channel: Id, text: &str, parent: Option<Id>) -> Post {
+pub(super) async fn say(
+    client: &mut Client<'_>,
+    channel: Id,
+    text: &str,
+    parent: Option<Id>,
+) -> Post {
     let draft = client.prepare(channel, text).unwrap();
     let draft = client.in_context(draft, parent, false, vec![], None);
     let draft = draft.unwrap();
@@ -28,7 +33,7 @@ async fn say(client: &mut Client<'_>, channel: Id, text: &str, parent: Option<Id
         .remove(0)
 }
 
-async fn change(client: &mut Client<'_>, post: &Post, state: State, text: &str) -> Post {
+pub(super) async fn change(client: &mut Client<'_>, post: &Post, state: State, text: &str) -> Post {
     let id = change_id(post, text);
     let (target, now) = (post.wrote.clone(), now().unwrap());
     let outcome = client.change(post.channel, id, now, target, state, text);
@@ -66,7 +71,7 @@ async fn choose(client: &mut Client<'_>, question: &Post, reply: &Post) -> Post 
 }
 
 /// The words of a message, `-` for a removed one.
-fn words(post: &Post) -> &str {
+pub(super) fn words(post: &Post) -> &str {
     match post.said.as_ref().map(|said| &said.text) {
         Ok(Text::Whole(text)) => text,
         Ok(Text::Long { .. }) => "(long)",
@@ -74,7 +79,7 @@ fn words(post: &Post) -> &str {
     }
 }
 
-fn newest(channel: Id) -> List {
+pub(super) fn newest(channel: Id) -> List {
     List {
         channel,
         parent: None,

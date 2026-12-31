@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use spaces_core::{
     wire::{
         body::{lead_in, Body},
+        bots::{Ask, Reply},
         files::{File, MessageFiles},
         mentions::Mentions,
         messages::{At, Content, List, Listing, ROOM},
@@ -218,6 +219,10 @@ fn conflict(r: spaces_store::Result<Ack>) -> bool {
 #[test]
 fn a_group_from_before_the_update_opens_with_everything_in_it() {
     let old = Old::new();
+    let old_head = {
+        let sql = "SELECT seq FROM sqlite_sequence WHERE name='mentions'";
+        old.db().query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap()
+    };
     let g = Group::open(&old);
     let jo = g.person(JO);
 
@@ -269,12 +274,22 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
         long().as_bytes()
     );
 
-    // The bots find the questions they were asked, by people and by a bot.
-    let asked = |n| -> Vec<u64> {
-        let rows = g.bot(n).mentions_with(0, 12, true).unwrap();
-        rows.iter().map(|m| m.seq).collect()
+    // The bots find the questions they were asked, by people and by a bot,
+    // under the cursors they know.
+    let ask = Ask {
+        after: 0,
+        limit: 12,
+        bots: true,
     };
-    assert_eq!((asked(BUILD), asked(NOTES)), (vec![5, 10], vec![6, 10]));
+    let feed = |n| g.bot(n).feed(&ask, ROOM, T).unwrap();
+    let asked = |n| -> Vec<(u64, u64, Option<u8>)> {
+        let rows = feed(n).rows.into_iter();
+        rows.map(|m| (m.cursor, m.question.seq, m.root.map(|id| id[0])))
+            .collect()
+    };
+    assert_eq!(asked(BUILD), [(2, 5, None), (4, 10, None)]);
+    assert_eq!(asked(NOTES), [(3, 6, Some(5)), (5, 10, None)]);
+    assert_eq!(feed(NOTES).head, u64::from(old_head));
 
     // Jo's read place, the file Mina hadn't sent yet, and the private reply.
     assert_eq!(jo.read_positions(&[g.general]).unwrap().1, [7]);
@@ -325,8 +340,7 @@ fn a_message_sent_before_the_update_is_answered_once_more_and_never_doubled() {
         record.signed_with(&key(JO)).unwrap()
     };
     let with = |s: &Session<'_>, raw: &[u8], meta: Option<&[u8]>, extra: Extra<'_>| {
-        s.send_records(raw, meta, extra, None, None, None, T)
-            .map(|ack| ack.seq)
+        s.send_records(raw, meta, extra, T).map(|ack| ack.seq)
     };
 
     // Expired: words, and a file.
@@ -381,7 +395,12 @@ fn a_message_sent_before_the_update_is_answered_once_more_and_never_doubled() {
         let raw = g.says(n, id, created, text);
         let bot = if n == BUILD { g.build } else { g.notes };
         let m = meta(n, &raw, vec![], Some(bot));
-        assert_eq!(g.bot(n).send(&raw, &m, Some([to; 16]), T).unwrap().seq, seq);
+        let reply = Reply {
+            question: [to; 16],
+            ..Reply::default()
+        };
+        let sent = g.bot(n).send(&raw, &m, Extra::default(), &reply, None, T);
+        assert_eq!(sent.unwrap().seq, seq);
     }
     assert_eq!(g.page(g.general).head, 10);
 }
