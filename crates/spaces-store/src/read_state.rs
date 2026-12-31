@@ -7,10 +7,10 @@
 //! were named there. That says nothing about what they read.
 use crate::{
     current::{counter, integer},
-    retention, unread, Connection, Id, Principal, Result, Session,
+    retention, stream, unread, Connection, Id, Principal, Result, Session,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use spaces_core::Error::Denied;
+use spaces_core::{wire::messages::Place, Error::Denied};
 
 /// How a list is stored: the message replied to, empty for the main list.
 pub(crate) fn list(parent: &Option<Id>) -> &[u8] {
@@ -74,6 +74,8 @@ pub struct ReadPlace {
     pub seq: u64,
     /// Still unread there. `None`: replies that don't count for them.
     pub unread: Option<u64>,
+    /// Where the channel is with all of this in it.
+    pub here: Place,
 }
 
 impl Session<'_> {
@@ -108,6 +110,7 @@ impl Session<'_> {
             Ok(ReadPlace {
                 member,
                 seq,
+                here: stream::here(db, channel, 0)?,
                 unread: match parent {
                     None => Some(unread::main(db, member, channel, seq.max(floor))?),
                     Some(parent) => unread::replies(db, member, channel, parent, floor)?,

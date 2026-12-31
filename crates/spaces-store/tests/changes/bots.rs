@@ -82,10 +82,14 @@ impl Bots {
     }
     /// What asks bot `n` after a place, other bots too.
     fn feed(&self, n: u8, after: Place) -> Feed {
+        self.feed_since(n, after, None)
+    }
+    fn feed_since(&self, n: u8, after: Place, start: Option<Place>) -> Feed {
         let ask = Ask {
             after,
             limit: 12,
             bots: true,
+            start,
         };
         let feed = self.as_bot(n, |bot| bot.feed(&ask, ROOM, self.now.get()));
         feed.unwrap()
@@ -459,4 +463,49 @@ fn a_bot_goes_on_from_the_last_question_that_a_copy_has() {
         }
         assert_eq!((told.pop(), told.len()), (Some(100), had), "{id}");
     }
+}
+
+/// Two copies are put back one after the other, and the bot answered other
+/// questions under the same numbers in between. The run that both copies and
+/// its start know went further in the second than in the first.
+#[test]
+fn a_bot_misses_no_question_when_a_second_copy_is_put_back() {
+    let b = bots();
+    let copies = tempfile::tempdir().unwrap();
+    let copy = |b: &Bots, name: &str| {
+        let to = copies.path().join(name);
+        let db = rusqlite::Connection::open(b.file()).unwrap();
+        db.execute("VACUUM INTO ?", [to.to_str()]).unwrap();
+        to
+    };
+    let put_back = |b: Bots, copy: &PathBuf| Bots {
+        a: b.a.restart(|file| {
+            let new = file.with_extension("new");
+            std::fs::copy(copy, &new).unwrap();
+            std::fs::rename(new, file).unwrap();
+        }),
+        ..b
+    };
+    let asked = |feed: Feed| -> Vec<u8> { feed.rows.iter().map(|r| r.question.id[0]).collect() };
+    b.question(1, vec![b.build]);
+    let start = b.feed(BUILD, Place::default()).head;
+    b.question(2, vec![b.build]);
+    let early = copy(&b, "early");
+    b.question(3, vec![b.build]);
+    b.question(4, vec![b.build]);
+    let late = copy(&b, "late");
+
+    let b = put_back(b, &early);
+    b.question(5, vec![b.build]);
+    b.question(6, vec![b.build]);
+    let feed = b.feed(BUILD, start.clone());
+    let place = feed.head.clone();
+    assert_eq!(asked(feed), [2, 5, 6]);
+    let b = put_back(b, &late);
+    let feed = b.feed_since(BUILD, place, Some(start.clone()));
+    assert!(feed.reset);
+    assert_eq!(asked(feed), [3, 4]);
+    // It asks from further back than it began.
+    let feed = b.feed_since(BUILD, Place::default(), Some(start));
+    assert_eq!((feed.reset, asked(feed)), (false, vec![2, 3, 4]));
 }

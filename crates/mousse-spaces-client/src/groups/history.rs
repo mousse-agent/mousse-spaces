@@ -160,7 +160,7 @@ pub(crate) mod tests {
             });
             Ok(Page {
                 parent: None,
-                clock: self.head,
+                place: Default::default(),
                 head: self.head,
                 floor: self.floor,
                 from: low + 1,

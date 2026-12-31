@@ -159,6 +159,7 @@ impl Group {
                     after: Default::default(),
                     limit: 12,
                     bots: true,
+                    start: None,
                 };
                 session.feed(&ask, ROOM, 1).unwrap().rows.len()
             })

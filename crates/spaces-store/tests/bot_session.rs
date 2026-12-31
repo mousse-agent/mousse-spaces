@@ -198,16 +198,20 @@ trait Runs {
 }
 impl Runs for BotSession<'_> {
     fn questions(&self, after: u64, limit: u64, bots: bool) -> Vec<Asked> {
-        let after = after.into();
-        self.feed(&Ask { after, limit, bots }, ROOM, 1)
-            .unwrap()
-            .rows
+        let ask = Ask {
+            after: after.into(),
+            limit,
+            bots,
+            start: None,
+        };
+        self.feed(&ask, ROOM, 1).unwrap().rows
     }
     fn head(&self) -> u64 {
         let ask = Ask {
             after: Default::default(),
             limit: 0,
             bots: true,
+            start: None,
         };
         self.feed(&ask, ROOM, 1).unwrap().head.cursor
     }
@@ -230,6 +234,7 @@ fn every() -> Ask {
         after: Default::default(),
         limit: 12,
         bots: true,
+        start: None,
     }
 }
 trait To {

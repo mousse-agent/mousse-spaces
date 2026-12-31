@@ -2,9 +2,10 @@
 //! and read them whole, as they stand now (`wire::messages`).
 use crate::dispatch::Features;
 use spaces_core::wire::{
+    change::Change,
     ensure,
     files::RECORD,
-    messages::{self, Get, List, Outcome, ROOM},
+    messages::{self, Get, List, Outcome, Place, ROOM},
     optional_bytes, optional_id,
     reactions::React,
     Fields, Invalid,
@@ -43,22 +44,25 @@ pub(crate) fn respond(
                 (Some(text), _) => Some(NewWords::Text(text)),
                 (None, upload) => upload.map(NewWords::Upload),
             };
-            became(session.change(&signed, words, now)?)
+            let outcome = session.change(&signed, words, now)?;
+            let (change, _) = Change::verify(&signed)?;
+            became(outcome, session.place(change.channel)?)
         }
         "react" => {
             let r = React::decode(body)?;
-            became(session.react(r.channel, r.message, &r.emoji, r.on, now)?)
+            let outcome = session.react(r.channel, r.message, &r.emoji, r.on, now)?;
+            became(outcome, session.place(r.channel)?)
         }
         _ => return Ok(None),
     }))
 }
 
 /// The message comes with it, as much of it as there is room for.
-fn became(mut outcome: Outcome) -> Vec<u8> {
+fn became(mut outcome: Outcome, place: Place) -> Vec<u8> {
     if let Outcome::Saved(m) | Outcome::Changed(m) = &mut outcome {
         m.trim(ROOM);
     }
-    outcome.encode()
+    outcome.encode(place)
 }
 
 /// 1 the signed message, 2 its annotation, 3 the signed file record with 4

@@ -1828,7 +1828,7 @@ mod tests {
             id: [3; 16],
             group: Some(created.group),
             kind: wire::messages::WATCH.into(),
-            body: wire::messages::watch(&[(created.general, None)], None, false),
+            body: wire::messages::watch(&[(created.general, None).into()], None, false),
         };
         let (reply, sub) = engine.subscribe(&mut state, sub_req);
         assert_eq!(reply.kind, "ok");

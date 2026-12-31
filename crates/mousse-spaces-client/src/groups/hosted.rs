@@ -728,6 +728,7 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
             "baselines",
             "names",
             "removals",
+            "heard",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
         }

@@ -132,7 +132,7 @@ async fn a_bot_asked_in_a_long_message_reads_it_whole() {
         .unwrap();
 
     let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
-    let rows = runner.mentions(0, false).await.unwrap().rows;
+    let rows = runner.mentions(0, None, false).await.unwrap().rows;
     assert_eq!(rows.len(), 1);
     assert_eq!(messages::words(&rows[0].post), "(long)");
     assert_eq!(runner.long_words(&rows[0].post).await.unwrap(), body);

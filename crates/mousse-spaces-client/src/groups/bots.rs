@@ -940,13 +940,10 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         (_, Some(raw)) => Place::decode(&raw).map_err(|_| STORAGE)?,
         (start, None) => Place::from(u64::try_from(start).map_err(|_| STORAGE)?),
     };
-    // A place with names was given out here, so not before the start.
-    let after = after.filter(|a| !a.runs.is_empty() || a.cursor > start.cursor);
-    let mut after = after.unwrap_or_else(|| start.clone());
-    // A copy that the server was restored from may end between the two.
-    after.runs.extend(&start.runs);
+    let after = after.unwrap_or_else(|| start.clone());
     let page = loop {
-        match conn.client().mentions(after.clone(), req.bots).await {
+        let (after, start) = (after.clone(), Some(start.clone()));
+        match conn.client().mentions(after, start, req.bots).await {
             Ok(answer) => break answer,
             Err(e) => conn = conn.again(groups, &req.group_id, &key, e).await?,
         }

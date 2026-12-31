@@ -4,7 +4,10 @@
 //! lookup reads only what is newer than the last complete scan, and an
 //! interrupted scan goes on from the page where it stopped. Only verified
 //! messages with a transfer prefix, not written by a bot, are kept.
-use super::history::{Back, Pages};
+use super::{
+    history::{Back, Pages},
+    restored,
+};
 use crate::{Result, STORAGE};
 use mousse_net_core::identity::PublicKey;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -213,6 +216,7 @@ pub(super) async fn sync<P: Pages>(
                 low.map(int).transpose()?
             ],
         )?;
+        restored::heard(&tx, scope, channel, page.place)?;
         tx.commit()?;
         if finished {
             if !resumed {

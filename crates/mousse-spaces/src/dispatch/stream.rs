@@ -48,8 +48,8 @@ impl Engine {
             return Err(ResetRequired.into());
         }
         let watched = asked
-            .into_iter()
-            .map(|(channel, place)| Ok(session.watch(channel, place, now)?))
+            .iter()
+            .map(|since| Ok(session.watch(since, now)?))
             .collect::<Result<Vec<_>>>()?;
         let (member_id, private) = (session.person()?, told(&session)?);
         let body = messages::watching(revision, &watched);

@@ -445,7 +445,8 @@ impl List {
 pub struct Listing {
     /// The message whose replies these are.
     pub parent: Option<Id>,
-    pub clock: u64,
+    /// Where the channel is with everything here in it. Its `reads` are 0.
+    pub place: Place,
     pub head: u64,
     pub floor: u64,
     /// Every message of this list with a number in `from..=to` is here. The
@@ -480,7 +481,7 @@ impl Listing {
         });
         let mut fields = vec![
             (1, rows(&self.messages)),
-            (2, Uint(self.clock)),
+            (2, Bytes(self.place.encode())),
             (3, Uint(self.head)),
             (4, Uint(self.floor)),
             (5, Uint(self.from)),
@@ -519,7 +520,7 @@ impl Listing {
             parents: parents.collect::<Result<_>>()?,
             unread,
             messages: from_rows(f.array(1)?)?,
-            clock: count(&mut f, 2)?,
+            place: Place::decode(&f.bytes(2)?)?,
             head: count(&mut f, 3)?,
             floor: count(&mut f, 4)?,
             from: count(&mut f, 5)?,
@@ -571,21 +572,21 @@ impl Get {
 /// for those after the last one here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Got {
-    pub clock: u64,
+    pub place: Place,
     pub messages: Vec<Current>,
     pub more: bool,
 }
 
 impl Got {
     pub fn encode(&self) -> Vec<u8> {
-        let mut fields = vec![(1, rows(&self.messages)), (2, Uint(self.clock))];
+        let mut fields = vec![(1, rows(&self.messages)), (2, Bytes(self.place.encode()))];
         put(&mut fields, 3, self.more);
         pack(fields)
     }
     pub fn decode(mut f: Fields) -> Result<Self> {
         let got = Self {
             messages: from_rows(f.array(1)?)?,
-            clock: count(&mut f, 2)?,
+            place: Place::decode(&f.bytes(2)?)?,
             more: set(&mut f, 3)?,
         };
         f.finish()?;
@@ -698,8 +699,9 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    pub fn encode(&self) -> Vec<u8> {
-        pack(match self {
+    /// With where the channel is since.
+    pub fn encode(&self, place: Place) -> Vec<u8> {
+        let mut fields = match self {
             Self::Saved(m) => vec![(1, Uint(1)), (2, m.value())],
             Self::Changed(m) => vec![(1, Uint(2)), (2, m.value())],
             Self::Gone { message, removed } => {
@@ -707,10 +709,13 @@ impl Outcome {
                 put(&mut fields, 4, *removed);
                 fields
             }
-        })
+        };
+        fields.push((5, Bytes(place.encode())));
+        pack(fields)
     }
-    pub fn decode(mut f: Fields) -> Result<Self> {
+    pub fn decode(mut f: Fields) -> Result<(Self, Place)> {
         let kind = f.uint(1)?;
+        let place = Place::decode(&f.bytes(5)?)?;
         let current = f.optional(2).map(Current::from_value).transpose()?;
         let outcome = match (kind, current) {
             (1, Some(m)) => Self::Saved(Box::new(m)),
@@ -722,7 +727,7 @@ impl Outcome {
             _ => return Err(Invalid),
         };
         f.finish()?;
-        Ok(outcome)
+        Ok((outcome, place))
     }
 }
 
@@ -759,13 +764,42 @@ impl Place {
     }
 }
 
-/// [`WATCH`]: 1 [{1 channel, 2 place}], 2 the Group revision to go on from,
-/// 3 more channels follow in another [`WATCH`]. A channel without a place
-/// starts now. The watch begins with the last part.
-pub fn watch(channels: &[(Id, Option<Place>)], revision: Option<u64>, more: bool) -> Vec<u8> {
-    let channels = channels.iter().map(|(channel, place)| {
-        let mut entry = vec![(1, bytes(channel))];
-        entry.extend(place.map(|place| (2, Bytes(place.encode()))));
+/// One channel of a [`WATCH`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Since {
+    pub channel: Id,
+    /// Where to go on. Without one the channel starts now.
+    pub place: Option<Place>,
+    /// Where the channel was whenever this device kept something of it since
+    /// its last watch, at most [`HAD`]. A server that doesn't know one of them
+    /// was restored from a copy that is older.
+    pub had: Vec<Place>,
+}
+
+/// Most places in [`Since::had`]: a [`WATCH`] of [`WATCH_PART`] channels fits
+/// a frame.
+pub const HAD: usize = 4;
+
+impl From<(Id, Option<Place>)> for Since {
+    fn from((channel, place): (Id, Option<Place>)) -> Self {
+        let had = Vec::new();
+        Self {
+            channel,
+            place,
+            had,
+        }
+    }
+}
+
+/// [`WATCH`]: 1 [{1 channel, 2 place, 3 places had}], 2 the Group revision to
+/// go on from, 3 more channels follow in another [`WATCH`]. The watch begins
+/// with the last part.
+pub fn watch(channels: &[Since], revision: Option<u64>, more: bool) -> Vec<u8> {
+    let raw = |place: &Place| Bytes(place.encode());
+    let channels = channels.iter().map(|since| {
+        let mut entry = vec![(1, bytes(&since.channel))];
+        entry.extend(since.place.as_ref().map(|place| (2, raw(place))));
+        entry.push((3, Array(since.had.iter().map(raw).collect())));
         Map(entry)
     });
     let mut fields = vec![(1, Array(channels.collect()))];
@@ -774,15 +808,24 @@ pub fn watch(channels: &[(Id, Option<Place>)], revision: Option<u64>, more: bool
     pack(fields)
 }
 /// What a [`WATCH`] says.
-pub type Watch = (Vec<(Id, Option<Place>)>, Option<u64>, bool);
+pub type Watch = (Vec<Since>, Option<u64>, bool);
 pub fn decode_watch(body: &[u8]) -> Result<Watch> {
     let mut f = Fields::decode(body)?;
     let channels = f.array(1)?.into_iter().map(|entry| {
         let mut e = Fields::from_value(entry)?;
-        let channel = e.fixed(1)?;
         let place = optional_bytes(&mut e, 2)?.map(|raw| Place::decode(&raw));
+        let had = e.array(3)?.into_iter().map(|raw| match raw {
+            Bytes(raw) => Place::decode(&raw),
+            _ => Err(Invalid),
+        });
+        let since = Since {
+            channel: e.fixed(1)?,
+            place: place.transpose()?,
+            had: had.collect::<Result<_>>()?,
+        };
         e.finish()?;
-        Ok((channel, place.transpose()?))
+        ensure(since.had.len() <= HAD)?;
+        Ok(since)
     });
     let watch = (
         channels.collect::<Result<Vec<_>>>()?,
@@ -798,7 +841,10 @@ pub fn decode_watch(body: &[u8]) -> Result<Watch> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Watched {
     pub channel: Id,
+    /// Where the events go on.
     pub place: Place,
+    /// Where the channel is.
+    pub now: Place,
     pub head: u64,
     pub floor: u64,
     /// The reader's place in the main list.
@@ -816,6 +862,7 @@ pub fn watching(revision: u64, channels: &[Watched]) -> Vec<u8> {
             (2, Bytes(c.place.encode())),
             (3, Uint(c.head)),
             (4, Uint(c.floor)),
+            (7, Bytes(c.now.encode())),
         ];
         entry.extend(c.read.map(|seq| (5, Uint(seq))));
         put(&mut entry, 6, c.reset);
@@ -829,6 +876,7 @@ pub fn decode_watching(mut f: Fields) -> Result<(u64, Vec<Watched>)> {
         let watched = Watched {
             channel: e.fixed(1)?,
             place: Place::decode(&e.bytes(2)?)?,
+            now: Place::decode(&e.bytes(7)?)?,
             head: count(&mut e, 3)?,
             floor: count(&mut e, 4)?,
             read: optional_count(&mut e, 5)?,
@@ -921,7 +969,7 @@ impl Read {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::Frame, *};
 
     fn message(content: Content) -> Current {
         Current {
@@ -1017,5 +1065,42 @@ mod tests {
         assert!(answer.reply.is_none() && answer.change == stated());
         assert_eq!(both.content, whole.content);
         assert_eq!(Current::from_value(both.value()).unwrap(), both);
+    }
+
+    /// The most channels of one request, each with every place as long as it
+    /// can be, and the answer to it.
+    #[test]
+    fn the_longest_part_of_a_watch_fits_a_frame() {
+        let most = i64::MAX as u64;
+        let place = Place {
+            run: Some([1; 16]),
+            clock: most,
+            reads: most,
+        };
+        let since = Since {
+            channel: [2; 16],
+            place: Some(place),
+            had: vec![place; HAD],
+        };
+        let watched = Watched {
+            channel: [2; 16],
+            place,
+            now: place,
+            head: most,
+            floor: most,
+            read: Some(most),
+            reset: true,
+        };
+        let asked = watch(&vec![since; WATCH_PART], Some(most), true);
+        let answer = watching(most, &[watched; WATCH_PART]);
+        for (kind, body) in [(WATCH, asked), ("ok", answer)] {
+            let frame = Frame {
+                kind: kind.into(),
+                id: [3; 16],
+                group: Some([4; 16]),
+                body,
+            };
+            assert!(Frame::decode_with(&frame.encode(), FRAME).is_ok(), "{kind}");
+        }
     }
 }

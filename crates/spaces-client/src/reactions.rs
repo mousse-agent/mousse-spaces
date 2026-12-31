@@ -25,7 +25,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             on,
         };
         let answer = self.ask("react", react.encode()).await?;
-        match self.became(channel, message, answer).await? {
+        match self.became(channel, message, answer).await?.0 {
             Outcome::Saved(post) => Ok(*post),
             Outcome::Gone { .. } => Err(Error::Gone),
             Outcome::Changed(_) => Err(Error::Invalid),

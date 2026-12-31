@@ -11,7 +11,8 @@ use std::path::PathBuf;
 impl Atlas {
     fn watch(&self, n: u8, place: Option<Place>) -> Watched {
         let session = self.person(n);
-        session.watch(self.general, place, self.now.get()).unwrap()
+        let since = (self.general, place).into();
+        session.watch(&since, self.now.get()).unwrap()
     }
     fn news(&self, n: u8, from: Place, room: usize) -> Option<News> {
         let session = self.person(n);
