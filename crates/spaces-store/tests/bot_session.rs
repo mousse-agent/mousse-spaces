@@ -2129,3 +2129,49 @@ fn every_change_of_a_channels_readers_ends_a_guarded_reply_checked_before_it() {
     changed(54, design(vec![a.owner, a.jo], vec![a.build, a.notes]));
     guarded(a.revision()).unwrap();
 }
+
+/// A person's message checked at one revision, such as a summary of other
+/// channels posted as its owner, is refused once Design's readers changed,
+/// commits at the new revision, and a repeat is answered from its receipt.
+#[test]
+fn a_guarded_send_of_a_person_commits_only_at_the_revision_it_names() {
+    let a = atlas();
+    let checked = a.revision();
+    let ann = a
+        .by(
+            MINA,
+            60,
+            Admit {
+                display: "Ann".into(),
+                key: key(12).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    a.by(
+        MINA,
+        61,
+        Update(
+            a.design,
+            Selection {
+                name: "Design".into(),
+                members: vec![a.owner, a.jo, ann],
+                bots: vec![a.build],
+            },
+        ),
+    )
+    .unwrap();
+    let now = a.revision();
+    let (raw, meta) = a.signed(a.message(JO, a.design, 7), JO, vec![], None);
+    let id = Message::verify(&raw).unwrap().0.id;
+    let jo = a.person(JO);
+    let guarded =
+        |rev| jo.send_guarded(&raw, meta.as_deref(), None, None, None, Some(rev), 1);
+    assert!(matches!(guarded(checked), Err(Policy(Stale))));
+    assert_eq!(jo.sent(id).unwrap(), None);
+    assert_eq!(a.revision(), now);
+    let ack = guarded(now).unwrap();
+    assert_eq!(guarded(checked).unwrap(), ack);
+    assert_eq!(a.revision(), now);
+}
