@@ -281,7 +281,8 @@ async fn a_server_without_bot_limits_refuses_a_set_it_is_sent() {
     let s = seed(data.path());
     let build: Id = hex::decode(&s.build).unwrap().try_into().unwrap();
     let (endpoint, stop, task) = common::serve(Service::open(data.path()).unwrap()).await;
-    let newer = endpoint.open(&key(JO), s.group).await.unwrap();
+    let jo_key = key(JO);
+    let newer = endpoint.open(&jo_key, s.group).await.unwrap();
     let action = Action::SetBotLimits {
         expected: 0,
         limits: vec![BotLimit {
@@ -296,7 +297,7 @@ async fn a_server_without_bot_limits_refuses_a_set_it_is_sent() {
 
     let (endpoint, stop, task) =
         common::serve_without_bot_limits(Service::open(data.path()).unwrap()).await;
-    let mut older = endpoint.open(&key(JO), s.group).await.unwrap();
+    let mut older = endpoint.open(&jo_key, s.group).await.unwrap();
     let saved = older.restore_command(&record).unwrap();
     assert_eq!(
         older.set_bot_limits(&saved).await,
