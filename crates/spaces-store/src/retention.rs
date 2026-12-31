@@ -76,6 +76,7 @@ pub(crate) fn purge(db: &Connection, now: u64) -> Result<()> {
              WHERE channel=? AND seq<=?",
             params![channel, upto],
         )?;
+        crate::read_state::expire(db, channel, upto)?;
         db.execute(
             "DELETE FROM messages WHERE channel=? AND seq<=?",
             params![channel, upto],

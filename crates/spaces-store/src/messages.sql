@@ -33,6 +33,15 @@ CREATE TABLE channel_clock (
     channel BLOB PRIMARY KEY REFERENCES channels(id),
     clock INTEGER NOT NULL CHECK(clock>0)
 ) STRICT;
+-- Who gave out the clocks from this one on: the random name of one opening of
+-- the file (`stream.rs`).
+CREATE TABLE channel_runs (
+    channel BLOB NOT NULL REFERENCES channels(id),
+    run BLOB NOT NULL CHECK(length(run)=16),
+    clock INTEGER NOT NULL CHECK(clock>0),
+    PRIMARY KEY(channel,clock),
+    UNIQUE(channel,run)
+) STRICT, WITHOUT ROWID;
 
 -- What retention deleted: the last number, and each message's receipt.
 CREATE TABLE IF NOT EXISTS channel_floor (
@@ -47,12 +56,21 @@ CREATE TABLE IF NOT EXISTS purged_messages (
     digest BLOB NOT NULL CHECK(length(digest)=32),
     committed INTEGER NOT NULL
 ) STRICT;
-CREATE TABLE IF NOT EXISTS member_reads (
-    member_id BLOB NOT NULL REFERENCES members(id),
-    channel_id BLOB NOT NULL REFERENCES channels(id),
-    seq INTEGER NOT NULL CHECK(seq >= 0),
-    PRIMARY KEY(member_id, channel_id)
+
+-- How far a person has read in a list, on all their devices (`read_state.rs`):
+-- a channel's main list (`parent` empty), or the replies to one message. A
+-- place that moves gets a new row, so `moved` tells the newer ones.
+CREATE TABLE read_places (
+    moved INTEGER PRIMARY KEY AUTOINCREMENT,
+    member BLOB NOT NULL REFERENCES members(id),
+    channel BLOB NOT NULL REFERENCES channels(id),
+    parent BLOB NOT NULL CHECK(length(parent) IN (0,16)),
+    seq INTEGER NOT NULL CHECK(seq>=0),
+    -- New replies there count as unread for them.
+    following INTEGER NOT NULL CHECK(following IN (0,1) AND (NOT following OR length(parent)=16)),
+    UNIQUE(channel,parent,member)
 ) STRICT;
+CREATE INDEX read_moves ON read_places(member,channel,moved);
 
 -- The identity of a message with more than its signed record (`identity.rs`).
 -- Stays when the message goes.

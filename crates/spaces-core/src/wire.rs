@@ -13,6 +13,7 @@ pub mod identity;
 pub mod legacy;
 pub mod local;
 pub mod mentions;
+pub mod messages;
 pub mod owner;
 pub mod private;
 pub mod reactions;
@@ -149,6 +150,11 @@ pub const FEATURE_PRIVATE_PAGES: &str = "private-pages";
 /// Echoed by every server that serves `private.keys` ([`private::Keys`]);
 /// clients do not declare it.
 pub const FEATURE_PRIVATE_KEYS: &str = "private-keys";
+/// Whole messages, replies, changes and their stream ([`messages`]). Declared
+/// by every client that reads them, and a server signs in no other: it would
+/// show words that were edited or removed. Echoed by every server that has
+/// them, and a client reads and writes messages on no other.
+pub const FEATURE_CHANGES: &str = "message-changes-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -189,6 +195,13 @@ pub fn pack(mut items: Vec<(u64, Value)>) -> Vec<u8> {
     items.sort_unstable_by_key(|p| p.0);
     encode(&Map(items))
 }
+pub fn optional_bytes(f: &mut Fields, n: u64) -> Result<Option<Vec<u8>>> {
+    match f.optional(n) {
+        None => Ok(None),
+        Some(Bytes(raw)) => Ok(Some(raw)),
+        Some(_) => Err(Invalid),
+    }
+}
 pub fn optional_id(f: &mut Fields, n: u64) -> Result<Option<Id>> {
     match f.optional(n) {
         None => Ok(None),
@@ -224,13 +237,13 @@ fn checked(raw: &[u8], k: PublicKey) -> Result<Vec<u8>> {
     env.verify(&k).map_err(|_| Invalid)?;
     Ok(env.record)
 }
-/// The default most one `send` (or `event`) frame holds, encoded: the message
+/// The default most one `send` frame holds, encoded: the message
 /// (at most `MESSAGE + 512`), its annotation and every other record that rides
 /// inline (the mentions extension). A server refuses a larger frame before
 /// decoding or verifying anything in it (its socket limit and
 /// [`Frame::decode_with`]); a record that can grow past what fits goes by
-/// reference or in parts instead (`docs/groups-wire-caps.md` 7). Events and
-/// every session without a wider bound keep it.
+/// reference or in parts instead (`docs/groups-wire-caps.md` 7). Every
+/// session without a wider bound keeps it.
 pub const SEND: usize = MESSAGE + 2048;
 
 /// The bytes a page of rows (history, bot `mentions`) may take in one reply
@@ -270,6 +283,15 @@ pub fn send_fits(group: Id, body: &[u8], bound: usize) -> bool {
     frame.encode().len() <= bound
 }
 
+/// Requests that take the session's `send` bound: they carry words with their
+/// records, bytes of a file, or a place for each channel.
+pub fn is_large(kind: &str) -> bool {
+    matches!(
+        kind,
+        "send" | "file.part" | messages::CHANGE | messages::WATCH
+    )
+}
+
 pub struct Frame {
     pub kind: String,
     pub id: Id,
@@ -303,8 +325,7 @@ impl Frame {
     }
 
     /// Decode a frame, taking the `send` bound from the caller's session
-    /// ([`send_bound`]), which also bounds a `file.part`; `event` frames always
-    /// keep [`SEND`].
+    /// ([`send_bound`]), which also bounds the others of [`is_large`].
     pub fn decode_with(raw: &[u8], send: usize) -> Result<Self> {
         ensure(raw.len() <= FRAME)?;
         let mut f = Fields::decode(raw)?;
@@ -313,9 +334,8 @@ impl Frame {
         ensure(
             kind.len() <= 32
                 && (raw.len() <= CONTROL
-                    || kind == "ok"
-                    || ((kind == "send" || kind == "file.part") && raw.len() <= send)
-                    || (kind == "event" && raw.len() <= SEND)),
+                    || matches!(kind.as_str(), "ok" | "event")
+                    || (is_large(&kind) && raw.len() <= send)),
         )?;
         let frame = Self {
             kind,
@@ -1634,14 +1654,13 @@ mod tests {
         assert!(!send_fits(group, &frame(n + 1).body, bound));
         assert!(Frame::decode_with(&frame(n + 1).encode(), bound).is_err());
         assert!(Frame::decode(&frame(n + 1).encode()).is_err());
-        // A session's wider bound applies to `send` only; events keep SEND.
+        // A session's wider bound applies to `send`, not to a small request.
         assert!(Frame::decode_with(&frame(n + 1).encode(), send_bound(true)).is_ok());
-        let event = Frame {
-            kind: "event".into(),
-            ..frame(n + 2)
+        let history = Frame {
+            kind: "history".into(),
+            ..frame(n + 1)
         };
-        assert!(event.encode().len() > SEND);
-        assert!(Frame::decode_with(&event.encode(), send_bound(true)).is_err());
+        assert!(Frame::decode_with(&history.encode(), send_bound(true)).is_err());
     }
 
     #[test]

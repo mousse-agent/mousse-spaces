@@ -7,13 +7,15 @@
 //! others the receipt stays, as long as the message does, so the same change
 //! sent twice is answered and never applied over a later one.
 use crate::{
-    current::{read, stamp, Content, Current},
+    current::{check_size, read},
+    stream::stamp,
     Connection, Error, Id, Principal, Result, Session,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior::Immediate};
 use spaces_core::{
     wire::{
         change::{Change, State, Target},
+        messages::{Content, Current, Outcome},
         Hash, Message, Meta, MESSAGE,
     },
     Error::*,
@@ -25,19 +27,6 @@ use spaces_core::{
 pub enum NewWords<'a> {
     Text(&'a [u8]),
     Upload(Id),
-}
-
-/// What became of a change. Each says how things stand, so nobody's words are
-/// lost and nobody writes over what they haven't seen.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// It is in, now or since an earlier try. The message as it stands now.
-    Saved(Box<Current>),
-    /// Somebody was faster. Nothing was written; this is the newest state.
-    Changed(Box<Current>),
-    /// This message, the target or the chosen reply, is removed or no longer
-    /// kept. Nothing was written.
-    Gone { message: Id, removed: bool },
 }
 
 /// The change that made the newest state of one class, its version.
@@ -225,6 +214,7 @@ impl Session<'_> {
                     chosen
                 ],
             )?;
+            check_size(db, &actor, c.channel, message)?;
             for message in std::iter::once(message).chain(touched) {
                 stamp(db, message)?;
             }

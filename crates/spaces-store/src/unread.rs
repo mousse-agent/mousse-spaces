@@ -1,20 +1,85 @@
-//! `channel.unread`: the messages after a position in each channel that the
-//! caller did not write as a person, from any of its devices. A bot's message
-//! is never its owner's own. Counted over the `UNIQUE(channel,seq)` range.
-use crate::{retention, Id, Principal, RemoteSession, Result, Session};
-use rusqlite::{params, TransactionBehavior::Deferred};
+//! What is unread: messages that others wrote and that are not removed. A
+//! bot's message is never its owner's own.
+//!
+//! A reply that stands in the main list too is one message with one number.
+//! It counts there, until it is read in either list. The others count for
+//! those who follow them (`read_state.rs`).
+use crate::{
+    current::{counter, integer},
+    retention, Connection, Id, Principal, RemoteSession, Result, Session,
+};
+use rusqlite::{params, OptionalExtension, TransactionBehavior::Deferred};
 use spaces_core::{
     wire::directory::ID_PAGE,
     Error::{Denied, Limit},
 };
 use std::collections::HashSet;
 
+/// Whether a message named `m` can be unread for the member `?1`.
+const OTHERS: &str = "NOT m.removed AND (m.member!=?1 OR EXISTS(
+    SELECT 1 FROM message_meta a WHERE a.message=m.id AND a.bot IS NOT NULL))";
+
+/// Unread for `member` in the main list of `channel` after the number `after`.
+pub(crate) fn main(db: &Connection, member: Id, channel: Id, after: u64) -> Result<u64> {
+    let n = db
+        .prepare_cached(&format!(
+            "SELECT count(*) FROM messages m WHERE m.channel=?2 AND m.seq>?3 AND {OTHERS}
+             AND (m.parent IS NULL OR (m.also AND m.seq>coalesce((SELECT r.seq FROM read_places r
+                WHERE r.channel=m.channel AND r.parent=m.parent AND r.member=?1),0)))"
+        ))?
+        .query_row(params![member, channel, integer(after)?], |r| r.get(0))?;
+    counter(n)
+}
+
+/// How many replies are unread under a followed message (`r`), above the
+/// number `?3`.
+fn under() -> String {
+    format!(
+        "(SELECT count(*) FROM messages m WHERE m.parent=r.parent AND m.seq>max(r.seq,?3)
+            AND NOT m.also AND {OTHERS})"
+    )
+}
+
+/// Unread for `member` among the replies to `parent`. `None` if they don't
+/// follow them.
+pub(crate) fn replies(
+    db: &Connection,
+    member: Id,
+    channel: Id,
+    parent: Id,
+    floor: u64,
+) -> Result<Option<u64>> {
+    db.prepare_cached(&format!(
+        "SELECT {} FROM read_places r
+         WHERE r.member=?1 AND r.channel=?2 AND r.parent=?4 AND r.following",
+        under()
+    ))?
+    .query_row(params![member, channel, integer(floor)?, parent], |r| {
+        r.get(0)
+    })
+    .optional()?
+    .map(counter)
+    .transpose()
+}
+
+/// Unread for `member` among all replies in `channel` that they follow.
+fn all_replies(db: &Connection, member: Id, channel: Id, floor: u64) -> Result<u64> {
+    let n = db
+        .prepare_cached(&format!(
+            "SELECT coalesce(sum({}),0) FROM read_places r
+             WHERE r.member=?1 AND r.channel=?2 AND r.following",
+            under()
+        ))?
+        .query_row(params![member, channel, integer(floor)?], |r| r.get(0))?;
+    counter(n)
+}
+
 impl Session<'_> {
-    /// For each `(channel, after)`, the messages with a sequence above both
-    /// `after` and the retention floor that the caller member did not write
-    /// as a person. A channel the caller cannot see counts 0, so it reveals
-    /// nothing and never fails the rest. Bots are refused.
-    pub fn unread_counts(&self, asked: &[(Id, u64)]) -> Result<Vec<u64>> {
+    /// For each `(channel, after)`: what is unread for the caller in the main
+    /// list above that number, and among the replies they follow. A channel
+    /// the caller cannot see counts 0, so it reveals nothing and never fails
+    /// the rest. Bots are refused.
+    pub fn unread_counts(&self, asked: &[(Id, u64)]) -> Result<Vec<(u64, u64)>> {
         if asked.is_empty() || asked.len() > ID_PAGE as usize {
             return Err(Limit.into());
         }
@@ -24,24 +89,18 @@ impl Session<'_> {
                 Principal::Bot(_) => return Err(Denied.into()),
             };
             let visible: HashSet<Id> = actor.channels(db)?.into_iter().map(|c| c.id).collect();
-            let mut count = db.prepare(
-                "SELECT count(*) FROM messages m WHERE m.channel=?1 AND m.seq>?2
-                 AND (m.member!=?3 OR EXISTS(
-                    SELECT 1 FROM message_meta a WHERE a.message=m.id AND a.bot IS NOT NULL))",
-            )?;
             let now = retention::now();
             asked
                 .iter()
                 .map(|&(channel, after)| {
-                    if !visible.contains(&channel) {
-                        return Ok(0);
+                    if !visible.contains(&channel) || i64::try_from(after).is_err() {
+                        return Ok((0, 0));
                     }
-                    let from = after.max(retention::floor(db, channel, now)?);
-                    let Ok(from) = i64::try_from(from) else {
-                        return Ok(0);
-                    };
-                    let n: i64 = count.query_row(params![channel, from, member], |r| r.get(0))?;
-                    Ok(u64::try_from(n).unwrap_or(0))
+                    let floor = retention::floor(db, channel, now)?;
+                    Ok((
+                        main(db, member, channel, after.max(floor))?,
+                        all_replies(db, member, channel, floor)?,
+                    ))
                 })
                 .collect()
         })
@@ -50,7 +109,7 @@ impl Session<'_> {
 
 impl RemoteSession<'_> {
     /// See [`Session::unread_counts`].
-    pub fn unread_counts(&self, asked: &[(Id, u64)]) -> Result<Vec<u64>> {
+    pub fn unread_counts(&self, asked: &[(Id, u64)]) -> Result<Vec<(u64, u64)>> {
         self.0.unread_counts(asked)
     }
 }
@@ -150,10 +209,9 @@ mod tests {
                 .unwrap();
         }
         fn unread(&self, n: u8, asked: &[(spaces_core::Id, u64)]) -> crate::Result<Vec<u64>> {
-            self.store
-                .session(self.group, &key(n))
-                .unwrap()
-                .unread_counts(asked)
+            let session = self.store.session(self.group, &key(n)).unwrap();
+            let counts = session.unread_counts(asked)?;
+            Ok(counts.into_iter().map(|(main, _)| main).collect())
         }
     }
 

@@ -100,7 +100,10 @@ impl Fixture {
     /// Mina's device signed in, declaring `private-v0` and `names`.
     fn connect(&self, names: &[&str]) -> State {
         let mut state = State::New;
-        let mut declared: Vec<Value> = vec![Text(wire::FEATURE_PRIVATE.into())];
+        let mut declared: Vec<Value> = vec![
+            Text(wire::FEATURE_CHANGES.into()),
+            Text(wire::FEATURE_PRIVATE.into()),
+        ];
         declared.extend(names.iter().map(|n| Text((*n).into())));
         let hello = pack(vec![
             (1, bytes(&[9; 32])),

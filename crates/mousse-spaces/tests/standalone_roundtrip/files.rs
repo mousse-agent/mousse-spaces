@@ -120,28 +120,13 @@ async fn files_upload_resume_send_retry_and_read_over_the_socket() {
         reader.file_read(g.general, ack.id, 1, 0).await,
         Err(Error::Request)
     ));
-
-    // An older client: no record on its rows (it shows the fallback text),
-    // and file calls answer update_required without reaching the server.
-    let mut old = e.clone();
-    old.declare_features = false;
-    let mut legacy = old.open(&mina, g.group).await.unwrap();
-    assert!(!legacy.supports_files());
-    let page = legacy.history(g.general, None).await.unwrap();
-    assert!(page.rows[0].files.is_none());
-    assert_eq!(page.rows[0].message.text, fallback_text(1));
-    assert_eq!(
-        legacy.file_read(g.general, ack.id, 0, 0).await,
-        Err(Error::UpdateRequired)
-    );
     server.shutdown().await;
 }
 
-/// What a correct client never sends, on the raw request path: file frames
-/// and a send with a file record before `files-v1`, and a record past the
-/// format bound after it.
+/// What a correct client never sends, on the raw request path: a file record
+/// past the format bound.
 #[tokio::test]
-async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record() {
+async fn the_server_refuses_an_oversized_file_record() {
     use spaces_core::wire::{files::RECORD, pack, Value::*};
     let root = tempfile::tempdir().unwrap();
     let mina = key(3);
@@ -150,7 +135,7 @@ async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record(
     drop(store);
     let server = Keys::generate().start(root.path()).await;
     let e = &server.endpoint;
-    // The message bytes are never reached: both checks come first.
+    // The message bytes are never reached: the check comes first.
     let send = |record: Vec<u8>| {
         pack(vec![
             (1, Bytes(vec![0])),
@@ -158,26 +143,6 @@ async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record(
             (4, Array(vec![Bytes(vec![7; 16])])),
         ])
     };
-    let begin = pack(vec![
-        (1, Bytes(g.general.to_vec())),
-        (2, Text("a.png".into())),
-        (3, Text("image/png".into())),
-        (4, Uint(1)),
-        (5, Bytes(vec![0; 32])),
-    ]);
-
-    // Any refusal ends its session, so each case opens its own.
-    let mut old = e.clone();
-    old.declare_features = false;
-    for (kind, body) in [("file.begin", begin.clone()), ("send", send(vec![0; 64]))] {
-        let mut legacy = old.open(&mina, g.group).await.unwrap();
-        assert_eq!(
-            legacy.raw_exchange_for_tests(kind, body).await.err(),
-            Some(Error::Request),
-            "{kind}"
-        );
-    }
-
     let mut client = e.open(&mina, g.group).await.unwrap();
     assert!(client.supports_files());
     assert_eq!(
@@ -187,12 +152,6 @@ async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record(
             .err(),
         Some(Error::Limit)
     );
-    // A connection with files-v1 takes the same file frame.
-    let mut fresh = e.open(&mina, g.group).await.unwrap();
-    assert!(fresh
-        .raw_exchange_for_tests("file.begin", begin)
-        .await
-        .is_ok());
     server.shutdown().await;
 }
 
@@ -216,30 +175,6 @@ async fn only_a_files_session_sends_a_chunk_past_the_old_frame_bound() {
     let over = MESSAGE + 4096;
 
     // A refusal or a close ends its session, so each case opens its own.
-    let mut old = e.clone();
-    old.declare_features = false;
-    for (kind, body) in [
-        ("send", padded(MESSAGE)),
-        ("history", padded(over)),
-        ("send", padded(over)),
-        ("file.part", padded(CHUNK)),
-    ] {
-        let mut legacy = old.open(&mina, g.group).await.unwrap();
-        assert!(!legacy.supports_files());
-        let got = legacy
-            .raw_exchange_for_tests(kind, body.clone())
-            .await
-            .err();
-        if body.len() < MESSAGE + 1024 {
-            assert!(
-                got.is_some() && got != Some(Error::Transport),
-                "{kind}: {got:?}"
-            );
-        } else {
-            assert_eq!(got, Some(Error::Transport), "legacy {kind}");
-        }
-    }
-
     for kind in [
         "history",
         "file.begin",

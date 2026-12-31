@@ -8,14 +8,14 @@ use spaces_core::{
         body::{lead_in, Body},
         files::{File, MessageFiles},
         mentions::Mentions,
+        messages::{At, Content, List, Listing, ROOM},
         Challenge, Frame, Hash, Login, Message, Meta, Proof,
     },
     Error::Conflict,
     Id,
 };
 use spaces_store::{
-    Ack, Authority, BotSession, Content, Error::Policy, Extra, Place, Refused, Service, Session,
-    SoftwareKey,
+    Ack, Authority, BotSession, Error::Policy, Extra, Refused, Service, Session, SoftwareKey,
 };
 use std::path::PathBuf;
 
@@ -142,6 +142,16 @@ struct Group {
 }
 
 impl Group {
+    /// The newest messages of a channel, as Jo reads them.
+    fn page(&self, channel: Id) -> Listing {
+        let ask = List {
+            channel,
+            parent: None,
+            at: At::Newest,
+            limit: 50,
+        };
+        self.person(JO).listing(&ask, ROOM, T).unwrap()
+    }
     fn open(old: &Old) -> Self {
         let db = old.db();
         let id = |sql: &str| -> Id { db.query_row(sql, [], |r| r.get(0)).unwrap() };
@@ -212,7 +222,7 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
     let jo = g.person(JO);
 
     // Every message, with its number, its files and its reactions.
-    let page = jo.listing(g.general, None, Place::Newest, 50, T).unwrap();
+    let page = g.page(g.general);
     assert_eq!((page.head, page.floor, page.from, page.to), (10, 4, 5, 10));
     let texts: Vec<_> = page
         .messages
@@ -268,7 +278,7 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
 
     // Jo's read place, the file Mina hadn't sent yet, and the private reply.
     assert_eq!(jo.read_positions(&[g.general]).unwrap().1, [7]);
-    assert_eq!(jo.unread_counts(&[(g.general, 7)]).unwrap(), [1]);
+    assert_eq!(jo.unread_counts(&[(g.general, 7)]).unwrap(), [(1, 0)]);
     let half = b"not sent yet";
     let again = g
         .person(MINA)
@@ -286,22 +296,15 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
         .private_open_at([50; 16], 0, Some(&mut Cleared), T)
         .unwrap();
     assert_eq!(private.entries.len(), 1);
-    assert_eq!(
-        jo.listing(g.design, None, Place::Newest, 50, T)
-            .unwrap()
-            .messages
-            .len(),
-        1
-    );
+    assert_eq!(g.page(g.design).messages.len(), 1);
 
-    // It goes on where it was.
+    // It goes on where it was, and a device hears only what comes now.
+    let place = jo.watch(g.general, None, T).unwrap().place;
     let raw = g.says(JO, 20, T, "Printed");
     assert_eq!(jo.send(&raw, T).unwrap().seq, 11);
-    assert_eq!(
-        jo.messages(g.general, &[[20; 16]], T).unwrap().0,
-        1,
-        "the clock starts"
-    );
+    let news = jo.news(g.general, place, ROOM, T).unwrap().unwrap();
+    let changes = news.changes.unwrap();
+    assert_eq!((changes.messages.len(), changes.messages[0].seq), (1, 11));
 }
 
 /// A device may still wait for the answer to something it sent before the
@@ -380,12 +383,7 @@ fn a_message_sent_before_the_update_is_answered_once_more_and_never_doubled() {
         let m = meta(n, &raw, vec![], Some(bot));
         assert_eq!(g.bot(n).send(&raw, &m, Some([to; 16]), T).unwrap().seq, seq);
     }
-    assert_eq!(
-        jo.listing(g.general, None, Place::Newest, 50, T)
-            .unwrap()
-            .head,
-        10
-    );
+    assert_eq!(g.page(g.general).head, 10);
 }
 
 #[test]
@@ -405,9 +403,5 @@ fn an_upgrade_that_fails_leaves_the_file_as_it_was() {
         .execute_batch("DROP TABLE message_changes;")
         .unwrap();
     let g = Group::open(&old);
-    let page = g
-        .person(JO)
-        .listing(g.general, None, Place::Newest, 50, T)
-        .unwrap();
-    assert_eq!(page.messages.len(), 6);
+    assert_eq!(g.page(g.general).messages.len(), 6);
 }

@@ -12,7 +12,9 @@ fn summary(db: &Connection, actor: &Principal, channel: Channel) -> Result<Chann
     let head = u64::try_from(crate::retention::head(db, channel.id)?)
         .map_err(|_| crate::Error::Invalid)?;
     let max_read = match actor {
-        Principal::Person { id, .. } => crate::read_state::read_seq(db, *id, channel.id)?,
+        Principal::Person { id, .. } => {
+            crate::read_state::place(db, *id, channel.id, None)?.map(|(seq, _)| seq)
+        }
         Principal::Bot(_) => None,
     };
     Ok(ChannelSummary {

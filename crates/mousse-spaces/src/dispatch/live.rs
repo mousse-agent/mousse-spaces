@@ -5,9 +5,9 @@
 //! after the barrier. Delivery resumes from a per-channel cursor: catch-up and
 //! live events come from the same ascending query, so there are no gaps and
 //! no duplicates.
-use super::{failure, Backend, Engine, Result, State};
+use super::{failure, stream, stream::Watching, Backend, Engine, Result, State};
 use spaces_core::{
-    wire::{self, bytes, ensure, pack, text, Fields, Frame, Login, Value::*},
+    wire::{self, bytes, ensure, messages::Place, pack, text, Fields, Frame, Login, Value::*},
     Id,
 };
 use spaces_store::RemoteSession;
@@ -42,6 +42,10 @@ pub(crate) enum Mark {
     Private(Id, (u64, u64)),
     /// The Group's reaction change sequence this reader was told up to.
     Reaction(u64),
+    /// How far a device that watches a channel got.
+    Place(Id, Place),
+    /// The last expired number it was told.
+    Floor(Id, u64),
 }
 
 /// Visible channel IDs a `watch-resume` subscription keeps to tell changes.
@@ -53,33 +57,47 @@ pub(crate) const TRACKED: usize = 1024;
 pub(crate) type Events = Vec<(Vec<u8>, Mark)>;
 
 pub(crate) struct Subscription {
-    request: Id,
-    group: Id,
-    channels: Vec<(Id, u64)>,
-    revision: u64,
-    member_id: Option<Id>,
-    last_reads: Vec<u64>,
-    read_sync: bool,
-    watch_resume: bool,
+    pub(super) request: Id,
+    pub(super) group: Id,
+    pub(super) channels: Vec<(Id, u64)>,
+    pub(super) revision: u64,
+    pub(super) member_id: Option<Id>,
+    pub(super) last_reads: Vec<u64>,
+    pub(super) read_sync: bool,
+    pub(super) watch_resume: bool,
+    /// The channels of a `message.watch`, each from where its device left it
+    /// (`stream.rs`). `channels` is empty then.
+    pub(super) stream: Vec<Watching>,
     /// Round-robin cursor so a busy channel cannot starve later channels.
-    next_channel: usize,
+    pub(super) next_channel: usize,
     /// Channels visible to this principal at the last acknowledged revision,
     /// for a `watch-resume` subscription to tell what was added or removed.
     /// `None` when there are more than [`TRACKED`]: such a watch is reset on
     /// the next change instead, and the client lists its channels again.
     /// Also `None` for a `watch-changes` watch, which needs no set.
-    visible_channels: Option<BTreeSet<Id>>,
+    pub(super) visible_channels: Option<BTreeSet<Id>>,
     /// For a `watch-changes` subscription: the Group's visibility log tells
     /// what changed, and no channel set is kept. While the changes up to a
     /// revision take more than one page: that revision and the last channel
     /// sent.
-    log: Option<Option<(u64, Id)>>,
+    pub(super) log: Option<Option<(u64, Id)>>,
     /// For a client that reads `private` events: each private conversation
     /// this reader was told of, at (epoch, head). `None` for older clients.
-    private: Option<BTreeMap<Id, (u64, u64)>>,
+    pub(super) private: Option<BTreeMap<Id, (u64, u64)>>,
     /// For a client that declared `reactions-v1`: the reaction change
     /// sequence told up to. Starts at the subscription; a gap is not replayed.
-    reactions: Option<u64>,
+    pub(super) reactions: Option<u64>,
+}
+
+/// The private conversations this reader knows of: those read through their
+/// head. Any with an unread reply, also one sent while this watch was gone, is
+/// told on the first poll, so a resumed watch misses none.
+pub(super) fn told(session: &RemoteSession<'_>) -> Result<BTreeMap<Id, (u64, u64)>> {
+    let marks = session.private_marks()?.into_iter();
+    Ok(marks
+        .filter(|m| m.read >= m.head)
+        .map(|m| (m.conversation, (m.epoch, m.head)))
+        .collect())
 }
 
 impl State {
@@ -99,6 +117,9 @@ impl Subscription {
     pub fn member_id(&self) -> Option<Id> {
         self.read_sync.then_some(self.member_id).flatten()
     }
+    fn watching(&mut self, channel: Id) -> Option<&mut Watching> {
+        self.stream.iter_mut().find(|w| w.channel == channel)
+    }
     /// Channels the client was told it gained or lost sight of.
     fn seen(&mut self, added: Vec<Id>, removed: Vec<Id>) {
         if let Some(visible) = self.visible_channels.as_mut() {
@@ -107,6 +128,7 @@ impl Subscription {
                 visible.remove(id);
             }
         }
+        self.stream.retain(|w| !removed.contains(&w.channel));
         for id in &removed {
             if let Some(pos) = self.channels.iter().position(|(c, _)| c == id) {
                 self.channels.remove(pos);
@@ -162,13 +184,23 @@ impl Subscription {
                     *told = (*told).max(seq);
                 }
             }
+            Mark::Place(channel, place) => {
+                if let Some(w) = self.watching(channel) {
+                    w.place = place;
+                }
+            }
+            Mark::Floor(channel, floor) => {
+                if let Some(w) = self.watching(channel) {
+                    w.floor = floor;
+                }
+            }
         }
     }
 }
 
 impl Engine {
     /// Authorize the session the same way `dispatch` does for every request.
-    fn live_session(&self, state: &State, now: u64) -> Result<RemoteSession<'_>> {
+    pub(super) fn live_session(&self, state: &State, now: u64) -> Result<RemoteSession<'_>> {
         let State::Active { proof, grant, .. } = state else {
             return Err(wire::Invalid.into());
         };
@@ -193,11 +225,16 @@ impl Engine {
         }
     }
 
-    /// Handle `subscribe`. On success the socket carries only events from now on.
+    /// Handle `subscribe` or `message.watch`. On success the socket carries only events from now on.
     pub fn subscribe(&self, state: &mut State, r: Frame) -> (Frame, Option<Subscription>) {
         let established =
             matches!(&*state, State::Active { proof, .. } if proof.group() == r.group);
-        let (kind, body, sub) = match self.try_subscribe(state, &r) {
+        let started = if r.kind == wire::messages::WATCH {
+            self.try_watch(state, &r)
+        } else {
+            self.try_subscribe(state, &r)
+        };
+        let (kind, body, sub) = match started {
             Ok((body, sub)) => ("ok", body, Some(sub)),
             Err(err) => {
                 let (code, retry) = if err.is::<super::ResetRequired>() {
@@ -346,22 +383,7 @@ impl Engine {
                 .visible_channel_ids(TRACKED)?
                 .map(|ids| ids.into_iter().collect())
         };
-        // What this reader already knows of: conversations read through
-        // their head. Any with an unread reply, also one sent while this
-        // watch was gone, is told on the first poll, so a resumed watch
-        // misses none.
-        let private = if private {
-            Some(
-                session
-                    .private_marks()?
-                    .into_iter()
-                    .filter(|m| m.read >= m.head)
-                    .map(|m| (m.conversation, (m.epoch, m.head)))
-                    .collect(),
-            )
-        } else {
-            None
-        };
+        let private = private.then(|| told(&session)).transpose()?;
         let reactions = if reactions {
             Some(session.reaction_head()?)
         } else {
@@ -379,6 +401,7 @@ impl Engine {
                 last_reads,
                 read_sync,
                 watch_resume,
+                stream: Vec::new(),
                 next_channel: 0,
                 visible_channels,
                 log,
@@ -396,11 +419,12 @@ impl Engine {
         let mut out = Vec::new();
         let mut more = false;
         // Encoded event frames: the budget counts what goes on the wire.
+        let (request, group) = (sub.request, sub.group);
         let frame = |body| {
             Frame {
                 kind: "event".into(),
-                id: sub.request,
-                group: Some(sub.group),
+                id: request,
+                group: Some(group),
                 body,
             }
             .encode()
@@ -616,6 +640,9 @@ impl Engine {
                     }
                 }
             }
+        }
+        if !sub.stream.is_empty() {
+            more |= stream::events(&session, sub, &removed_now, &mut out, now)?;
         }
         // Messages in the watched channels whose reactions changed: which
         // message and its version only, never emojis or people.

@@ -98,7 +98,10 @@ impl Fixture {
     /// Mina signed in, declaring `long-names-v1` when `long`.
     fn connect(&self, long: bool) -> State {
         let mut state = State::New;
-        let mut names = vec![Text(wire::FEATURE_ROLES.into())];
+        let mut names = vec![
+            Text(wire::FEATURE_CHANGES.into()),
+            Text(wire::FEATURE_ROLES.into()),
+        ];
         if long {
             names.push(Text(wire::FEATURE_LONG_NAMES.into()));
         }

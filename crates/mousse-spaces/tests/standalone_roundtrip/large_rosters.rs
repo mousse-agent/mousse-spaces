@@ -183,23 +183,3 @@ async fn a_group_of_forty_thousand_is_read_in_time() {
     assert_eq!(second.err(), Some(Error::Denied));
     server.shutdown().await;
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_older_client_is_told_to_update_instead_of_getting_part_of_a_list() {
-    let root = tempfile::tempdir().unwrap();
-    let (server, group, general, _) = crowd(root.path()).await;
-    let mut older = server.endpoint.clone();
-    older.declare_features = false;
-    let mina = key(3);
-    let mut client = older.open(&mina, group).await.unwrap();
-    assert_eq!(
-        client.channel_info(general).await.err(),
-        Some(Error::UpdateRequired)
-    );
-    let mut client = older.open(&mina, group).await.unwrap();
-    assert_eq!(
-        client.pending_bots().await.err(),
-        Some(Error::UpdateRequired)
-    );
-    server.shutdown().await;
-}

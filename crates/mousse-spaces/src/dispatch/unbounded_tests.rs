@@ -87,17 +87,14 @@ impl Fixture {
     fn connect(&self, n: u8, bot: bool, declare: bool) -> (State, Vec<String>) {
         let mut state = State::New;
         let mut hello = vec![(1, bytes(&[9; 32])), (2, Array(vec![Uint(1)]))];
+        let mut declared = vec![
+            Text(wire::FEATURE_CHANGES.into()),
+            Text(wire::FEATURE_LIVE_ANNOTATIONS.into()),
+        ];
         if declare {
-            hello.push((
-                3,
-                Array(vec![
-                    Text(wire::FEATURE_UNBOUNDED.into()),
-                    Text(wire::FEATURE_LIVE_ANNOTATIONS.into()),
-                ]),
-            ));
-        } else {
-            hello.push((3, Array(vec![Text(wire::FEATURE_LIVE_ANNOTATIONS.into())])));
+            declared.push(Text(wire::FEATURE_UNBOUNDED.into()));
         }
+        hello.push((3, Array(declared)));
         let reply = self
             .engine
             .respond(&mut state, frame(1, None, "hello", pack(hello)));

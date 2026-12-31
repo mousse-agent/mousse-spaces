@@ -9,7 +9,7 @@
 //! sign-in: after a removal the next request is refused.
 use crate::{transport::Transport, Address, Client, Endpoint, Error, Result, SpaceSigner};
 use spaces_core::{
-    wire::{count, pack, Fields, Value::Bytes},
+    wire::{self, count, pack, Fields, Value::Bytes},
     Id, PublicKey,
 };
 use std::{
@@ -308,6 +308,8 @@ fn reads(kind: &str) -> bool {
             | "history"
             | "log.head"
             | "log.since"
+            | wire::messages::GET
+            | wire::messages::LIST
             | "owner.current"
             | "owner.load"
             | "owner.lookup"

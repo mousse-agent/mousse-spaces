@@ -1,9 +1,15 @@
 //! Live delivery for an open Group session.
 use crate::{
-    count, random, renew, transport::LiveFrame, Client, Error, Extension, Result, Transport,
+    count, messages::Post, random, renew, transport::LiveFrame, Client, Error, Extension, Result,
+    Transport,
 };
 use spaces_core::{
-    wire::{bytes, pack, Fields, Message, Meta, SpaceSigner, Value::*},
+    wire::{
+        bytes,
+        messages::{self, Place},
+        pack, Fields, Message, Meta, SpaceSigner,
+        Value::*,
+    },
     Id,
 };
 use std::collections::VecDeque;
@@ -119,6 +125,24 @@ pub enum LiveEvent {
         message: Id,
         version: u64,
     },
+    /// Of a [`Client::watch`]: new and changed messages, each once, whole. Keep
+    /// them before `place`. With `more` others are on their way: until an
+    /// event without it, a list can miss a message in between.
+    Messages {
+        channel: Id,
+        place: Place,
+        posts: Vec<Post>,
+        more: bool,
+    },
+    /// Of a [`Client::watch`]: messages up to `floor` expired.
+    Expired {
+        channel: Id,
+        floor: u64,
+        place: Place,
+    },
+    /// Of a [`Client::watch`]: this member's place in a list moved, maybe on
+    /// another device.
+    Moved(messages::Read),
 }
 
 /// The pages of one `changed` event so far: the revision they run up to and
@@ -133,7 +157,7 @@ struct Paged {
 pub struct Subscription {
     transport: Transport,
     request: Id,
-    group: Id,
+    pub(crate) group: Id,
     cursors: Vec<(Id, u64)>,
     read_marks: Vec<(Id, u64)>,
     revision: u64,
@@ -144,6 +168,8 @@ pub struct Subscription {
     /// Channels gained and lost in the pages of a `changed` event so far,
     /// from a server with `watch-changes`. Told as one event after the last.
     paged: Option<Paged>,
+    /// Of a [`Client::watch`]: how far it heard of each channel.
+    places: Option<Vec<(Id, Place)>>,
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
@@ -315,6 +341,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 pass_schedule: self.pass_schedule,
                 buffered: VecDeque::new(),
                 paged: None,
+                places: None,
             },
             // The checkpoint a caller may save: what this watch was told,
             // never further than the changes it has yet to be told.
@@ -328,6 +355,61 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 }
 
 impl Subscription {
+    pub(crate) fn watching(
+        transport: Transport,
+        request: Id,
+        group: Id,
+        places: Vec<(Id, Place)>,
+        revision: u64,
+        pass_schedule: Option<(u64, u64)>,
+    ) -> Self {
+        Self {
+            transport,
+            request,
+            group,
+            cursors: Vec::new(),
+            read_marks: Vec::new(),
+            revision,
+            pass_schedule,
+            buffered: VecDeque::new(),
+            paged: None,
+            places: Some(places),
+        }
+    }
+
+    /// How far this watch heard of a channel.
+    pub(crate) fn place(&mut self, channel: Id) -> Result<&mut Place> {
+        let mut places = self.places.iter_mut().flatten();
+        let found = places.find(|(id, _)| *id == channel);
+        found.map(|(_, place)| place).ok_or(Error::Invalid)
+    }
+
+    /// An event of a [`Client::watch`] about one channel.
+    fn channel_event(&mut self, kind: &str, mut f: Fields) -> Result<LiveEvent> {
+        Ok(match kind {
+            messages::EVENT => return self.messages(f),
+            "read" => {
+                let read = messages::Read::decode(f)?;
+                *self.place(read.channel)? = read.place;
+                LiveEvent::Moved(read)
+            }
+            _ => {
+                let channel = f.fixed(2)?;
+                let floor = count(&mut f, 3)?;
+                let place = Place::decode(&f.bytes(4)?)?;
+                f.finish()?;
+                if *self.place(channel)? != place {
+                    return Err(Error::Invalid);
+                }
+                LiveEvent::Expired {
+                    channel,
+                    floor,
+                    place,
+                }
+            }
+        })
+    }
+
     /// Whether the server negotiated in-place `reauth` on subscribed sockets.
     pub fn can_reauth(&self) -> bool {
         self.transport.server_live_reauth
@@ -417,7 +499,10 @@ impl Subscription {
             match self.next_live().await? {
                 LiveEvent::Floor { .. }
                 | LiveEvent::Private { .. }
-                | LiveEvent::Reaction { .. } => continue,
+                | LiveEvent::Reaction { .. }
+                | LiveEvent::Messages { .. }
+                | LiveEvent::Expired { .. }
+                | LiveEvent::Moved(_) => continue,
                 LiveEvent::Message {
                     channel,
                     seq,
@@ -449,6 +534,9 @@ impl Subscription {
     fn decode_live(&mut self, mut f: Fields) -> Result<Option<LiveEvent>> {
         // Retention purged messages: the next one follows this sequence.
         let kind = f.text(1)?;
+        if self.places.is_some() && matches!(kind.as_str(), "floor" | "read" | messages::EVENT) {
+            return self.channel_event(&kind, f).map(Some);
+        }
         if kind == "floor" {
             let channel: Id = f.fixed(2)?;
             let floor = count(&mut f, 3)?;
@@ -500,6 +588,9 @@ impl Subscription {
         for id in &channels_removed {
             self.cursors.retain(|(c, _)| c != id);
             self.read_marks.retain(|(c, _)| c != id);
+            self.places
+                .iter_mut()
+                .for_each(|p| p.retain(|(c, _)| c != id));
         }
         // Every page of one change runs up to the same revision.
         let mut paged = match self.paged.take() {

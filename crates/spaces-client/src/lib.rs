@@ -26,8 +26,8 @@ pub use kept::{Connections, Kept, SignIn, SigningIn};
 pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
 mod kept;
+pub mod messages;
 mod transport;
-mod unread;
 pub use directory::{
     Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT, ROSTER_PAGE,
 };
@@ -88,6 +88,10 @@ pub enum Error {
     Outbox,
     #[error("update_required")]
     UpdateRequired,
+    /// The Group's server is too old for this app: it doesn't have whole
+    /// messages ([`messages`]).
+    #[error("server_update_required")]
+    ServerUpdateRequired,
     #[error("reset_required")]
     ResetRequired,
     /// A private send named an epoch whose readers changed: nothing was stored.
@@ -940,6 +944,8 @@ pub struct Draft {
     /// The mentions beyond the annotation's (Stage W), signed once. A retry
     /// resends these exact bytes, so the message identity stays the same.
     extension: Option<(Extension, Vec<u8>)>,
+    /// What it replies to and the people it names ([`Client::in_context`]).
+    context: Option<Vec<u8>>,
 }
 impl Draft {
     /// Sign the annotation and, past the old 32 mentions, the extension of
@@ -975,6 +981,7 @@ impl Draft {
             signed,
             meta,
             extension,
+            context: None,
         })
     }
     pub fn id(&self) -> Id {
@@ -1049,17 +1056,19 @@ impl Draft {
             signed,
             meta,
             extension,
+            context: None,
         })
     }
+    /// The fields of its `send` that every message can have.
+    fn send_fields(&self) -> Vec<(u64, wire::Value)> {
+        let mut fields = vec![(1, bytes(&self.signed))];
+        fields.extend(self.annotation().map(|raw| (2, bytes(raw))));
+        fields.extend(self.extension().map(|raw| (5, bytes(raw))));
+        fields.extend(self.context.as_ref().map(|raw| (8, bytes(raw))));
+        fields
+    }
     fn send_body(&self) -> Vec<u8> {
-        let mut body = vec![(1, bytes(&self.signed))];
-        if let Some(raw) = self.annotation() {
-            body.push((2, bytes(raw)));
-        }
-        if let Some(raw) = self.extension() {
-            body.push((5, bytes(raw)));
-        }
-        pack(body)
+        pack(self.send_fields())
     }
 }
 
@@ -1601,24 +1610,6 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         let read = wire::roles::RightRead::decode(f)?;
         self.advance_revision(read.revision)?;
         Ok(read)
-    }
-
-    /// Monotonically advance the member's synced read position in `channel`.
-    /// Returns `Ok(None)` without sending a frame when the server did not
-    /// advertise `read-sync` (falling back safely to local positions).
-    pub async fn advance_read(&mut self, channel: Id, seq: u64) -> Result<Option<u64>> {
-        if !self.supports_read_sync() {
-            return Ok(None);
-        }
-        let mut f = self
-            .ask(
-                "read.advance",
-                pack(vec![(1, bytes(&channel)), (2, Uint(seq))]),
-            )
-            .await?;
-        let max_read = count(&mut f, 1)?;
-        f.finish()?;
-        Ok(Some(max_read))
     }
 
     /// One page of the caller's own active (or revoked) devices after `after`,

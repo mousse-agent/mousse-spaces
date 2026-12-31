@@ -133,8 +133,8 @@ pub struct RowPage {
     pub more: bool,
 }
 
-/// Raise the version of `message`, creating it at 1, and stamp it with the
-/// next change sequence for live delivery.
+/// Raise the version of `message`, creating it at 1, and stamp it for live
+/// delivery.
 fn bump(db: &Connection, message: Id) -> Result<()> {
     db.execute("UPDATE reaction_clock SET seq=seq+1", [])?;
     db.execute(
@@ -143,7 +143,7 @@ fn bump(db: &Connection, message: Id) -> Result<()> {
          ON CONFLICT(message_id) DO UPDATE SET version=version+1,changed=excluded.changed",
         [message],
     )?;
-    Ok(())
+    crate::stream::stamp(db, message)
 }
 
 /// One member's reactions, by the member index.

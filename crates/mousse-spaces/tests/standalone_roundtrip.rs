@@ -46,6 +46,8 @@ mod long_names;
 mod management;
 #[path = "standalone_roundtrip/many_devices.rs"]
 mod many_devices;
+#[path = "standalone_roundtrip/messages.rs"]
+mod messages;
 #[path = "standalone_roundtrip/no_caps.rs"]
 mod no_caps;
 #[path = "standalone_roundtrip/public.rs"]

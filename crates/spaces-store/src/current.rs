@@ -2,138 +2,25 @@
 //! beside it, its reactions, who replied and the answer chosen under it, all
 //! read in one transaction. So a reader never puts a message together from
 //! parts, and [`Current::clock`] says which of two states is the newer.
-use crate::{retention, Connection, Error, Id, Principal, Result, Session};
+use crate::{read_state, retention, stream, Connection, Error, Id, Principal, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior::Deferred};
-use spaces_core::Error::Limit;
+use spaces_core::{
+    wire::messages::{
+        Answer, At, Content, Current, Got, List, Listing, Partial, Replies, Stated, ROOM,
+    },
+    Error::Limit,
+};
 
 /// The last people and bots named beside a message's number of replies.
 const WRITERS: i64 = 5;
+/// Most messages in one page or event.
+pub(crate) const MOST: usize = 100;
 
-/// A signed change with what the server adds to it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Stated {
-    /// The signed header (`wire::change`).
-    pub signed: Vec<u8>,
-    pub committed: u64,
-}
-
-/// What a message says.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Content {
-    /// The message as it was sent, with the signed record of a long body.
-    Sent {
-        signed: Vec<u8>,
-        body: Option<Vec<u8>>,
-    },
-    /// Other words. `None`: they are long, read them as the message's body.
-    Edited {
-        change: Stated,
-        words: Option<Vec<u8>>,
-    },
-    Removed(Stated),
-}
-
-/// The replies that are not removed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Replies {
-    pub count: u64,
-    pub last_seq: u64,
-    pub last_committed: u64,
-    /// The last people, or bots with their owner, newest first.
-    pub writers: Vec<(Id, Option<Id>)>,
-}
-
-/// The last choice of an answer, also one that was taken back.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Answer {
-    pub change: Stated,
-    /// The chosen reply as it stands now, without its own replies and answer.
-    pub reply: Option<Box<Current>>,
-}
-
-/// One message as it stands now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Current {
-    pub id: Id,
-    pub seq: u64,
-    pub committed: u64,
-    /// The channel's clock when anything about it last changed.
-    pub clock: u64,
-    /// The message it replies to, and whether it stands in the main list too.
-    pub parent: Option<Id>,
-    pub also: bool,
-    pub content: Content,
-    pub meta: Option<Vec<u8>>,
-    pub extension: Option<Vec<u8>>,
-    pub context: Option<Vec<u8>>,
-    pub files: Option<Vec<u8>>,
-    pub reactions: Vec<(String, Vec<Id>)>,
-    pub replies: Option<Replies>,
-    pub answer: Option<Answer>,
-}
-
-/// Where a page lies in its list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Place {
-    Newest,
-    /// Before or after a number.
-    Before(u64),
-    After(u64),
-    /// Around a message, in the list it stands in: a reply under its parent.
-    Around(Id),
-}
-
-/// A page of a channel's main list, or of the replies to one message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Listing {
-    /// The message whose replies these are, and how it stands now: `None`
-    /// once it is no longer kept.
-    pub parent: Option<(Id, Option<Box<Current>>)>,
-    pub clock: u64,
-    pub head: u64,
-    pub floor: u64,
-    /// Every message of this list with a number in `from..=to` is here. The
-    /// numbers between them belong to the other lists.
-    pub from: u64,
-    pub to: u64,
-    /// More of this list lies before `from`, or after `to`.
-    pub older: bool,
-    pub newer: bool,
-    pub messages: Vec<Current>,
-}
-
-fn integer(n: u64) -> Result<i64> {
+pub(crate) fn integer(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| Limit.into())
 }
-fn counter(n: i64) -> Result<u64> {
+pub(crate) fn counter(n: i64) -> Result<u64> {
     u64::try_from(n).map_err(|_| Error::Invalid)
-}
-
-/// Note that something about `message` changed, with the next clock of its
-/// channel. Nothing happens for a message that is no longer kept.
-pub(crate) fn stamp(db: &Connection, message: Id) -> Result<()> {
-    db.execute(
-        "INSERT INTO channel_clock SELECT channel,1 FROM messages WHERE id=?
-         ON CONFLICT(channel) DO UPDATE SET clock=clock+1",
-        [message],
-    )?;
-    db.execute(
-        "UPDATE messages SET clock=(SELECT c.clock FROM channel_clock c
-            WHERE c.channel=messages.channel) WHERE id=?",
-        [message],
-    )?;
-    Ok(())
-}
-
-fn clock(db: &Connection, channel: Id) -> Result<u64> {
-    let clock: Option<i64> = db
-        .query_row(
-            "SELECT clock FROM channel_clock WHERE channel=?",
-            [channel],
-            |r| r.get(0),
-        )
-        .optional()?;
-    counter(clock.unwrap_or(0))
 }
 
 /// Refuse a reply to anything but a message of the main list of `channel`.
@@ -213,16 +100,44 @@ pub(crate) fn read(
         context: r.get(8)?,
         files: r.get(9)?,
         reactions: crate::reactions::of(db, message)?,
-        replies: if alone { None } else { replies(db, message)? },
+        replies: if alone {
+            None
+        } else {
+            replies(db, actor, channel, floor, message)?
+        },
         answer: if alone {
             None
         } else {
             answer(db, actor, channel, floor, message)?
         },
+        partial: Partial::default(),
     }))
 }
 
-fn replies(db: &Connection, message: Id) -> Result<Option<Replies>> {
+/// Refuse a message that no reply of the server could hold, before it is in.
+/// Its reactions and the answer under it can be asked for by themselves.
+pub(crate) fn check_size(
+    db: &Connection,
+    actor: &Principal,
+    channel: Id,
+    message: Id,
+) -> Result<()> {
+    let mut current = read(db, actor, channel, 0, message, true)?.ok_or(Error::Invalid)?;
+    current.trim(0);
+    // Room for its number of replies and the choice of an answer.
+    if current.size() > ROOM - 1024 {
+        return Err(Limit.into());
+    }
+    Ok(())
+}
+
+fn replies(
+    db: &Connection,
+    actor: &Principal,
+    channel: Id,
+    floor: u64,
+    message: Id,
+) -> Result<Option<Replies>> {
     let (count, last): (i64, Option<(i64, i64)>) = db
         .prepare_cached(
             "SELECT count(*),max(seq),committed FROM messages WHERE parent=? AND NOT removed",
@@ -251,6 +166,12 @@ fn replies(db: &Connection, message: Id) -> Result<Option<Replies>> {
         last_seq: counter(seq)?,
         last_committed: counter(committed)?,
         writers,
+        unread: match actor {
+            Principal::Person { id, .. } => {
+                crate::unread::replies(db, *id, channel, message, floor)?
+            }
+            Principal::Bot(_) => None,
+        },
     }))
 }
 
@@ -325,17 +246,42 @@ fn side(
     Ok((rows, more))
 }
 
+/// Whole messages for one reply, and the bytes left in it.
+pub(crate) struct Fill {
+    pub messages: Vec<Current>,
+    pub left: usize,
+}
+
+impl Fill {
+    pub fn new(left: usize) -> Self {
+        let messages = Vec::new();
+        Self { messages, left }
+    }
+
+    /// Add a message unless fewer than `keep` bytes would be left. The first
+    /// always goes in, and names what it had to leave out.
+    pub fn add(&mut self, mut message: Current, keep: usize) -> bool {
+        let first = self.messages.is_empty();
+        if first {
+            message.trim(self.left);
+        }
+        let size = message.size();
+        if !first && size.saturating_add(keep) > self.left {
+            return false;
+        }
+        self.left = self.left.saturating_sub(size);
+        self.messages.push(message);
+        true
+    }
+}
+
 impl Session<'_> {
-    /// A page of the main list of `channel`, or of the replies to `parent`,
-    /// with at most `limit` messages in the order of their numbers.
-    pub fn listing(
-        &self,
-        channel: Id,
-        parent: Option<Id>,
-        place: Place,
-        limit: usize,
-        now: u64,
-    ) -> Result<Listing> {
+    /// A page of a list, with its messages in the order of their numbers and
+    /// at most `room` bytes of them. Each reply brings what it answers, in
+    /// the main list too.
+    pub fn listing(&self, ask: &List, room: usize, now: u64) -> Result<Listing> {
+        let limit = usize::try_from(ask.limit).unwrap_or(MOST).min(MOST);
+        let channel = ask.channel;
         if limit == 0 {
             return Err(Limit.into());
         }
@@ -343,77 +289,130 @@ impl Session<'_> {
             actor.channel(db, channel)?;
             let head = counter(retention::head(db, channel)?)?;
             let floor = retention::floor(db, channel, now)?;
-            let around = match place {
-                Place::Around(message) => {
-                    Some(read(db, &actor, channel, floor, message, true)?.ok_or(Error::Gone)?)
-                }
-                _ => None,
-            };
-            let parent = match &around {
-                Some(message) => message.parent,
-                None => parent,
-            };
-            let parent = match parent {
-                None => None,
-                Some(id) => {
-                    check_parent(db, channel, id)?;
-                    let current = read(db, &actor, channel, floor, id, false)?;
-                    Some((id, current.map(Box::new)))
-                }
-            };
             // The page grows from here: so many up to this number, the rest
             // after it.
-            let (at, before) = match (place, &around) {
-                (Place::Before(seq), _) => (seq.saturating_sub(1), limit),
-                (Place::After(seq), _) => (seq, 0),
-                (_, Some(message)) => (message.seq, limit.div_ceil(2)),
-                _ => (head, limit),
+            let (parent, at, before, keep) = match ask.at {
+                At::Newest => (ask.parent, head, limit, 0),
+                At::Before(seq) => (ask.parent, seq.saturating_sub(1), limit, 0),
+                At::After(seq) => (ask.parent, seq, 0, 0),
+                At::Around(message) => {
+                    let m = read(db, &actor, channel, floor, message, true)?.ok_or(Error::Gone)?;
+                    (m.parent, m.seq, limit.div_ceil(2), room / 2)
+                }
             };
             let at = at.clamp(floor, head);
-            let list = parent.as_ref().map(|(id, _)| *id);
-            let (mut ids, older) = side(db, channel, list, floor + 1..at + 1, true, before)?;
-            let from = match ids.last() {
-                _ if !older => floor + 1,
-                Some((_, seq)) => *seq,
-                None => at + 1,
+            let mut page = Fill::new(room);
+            let mut parents: Vec<(Id, Option<Current>)> = Vec::new();
+            let mut add = |page: &mut Fill, message, keep| {
+                let message = read(db, &actor, channel, floor, message, false)?;
+                let message = message.ok_or(Error::Invalid)?;
+                let parent = message.parent;
+                if !page.add(message, keep) {
+                    return Ok(false);
+                }
+                answered(db, &actor, channel, floor, parent, page, &mut parents)?;
+                Ok::<_, Error>(true)
             };
-            ids.reverse();
-            let (after, newer) = side(db, channel, list, at + 1..head + 1, false, limit - before)?;
-            let to = match after.last() {
-                _ if !newer => head,
-                Some((_, seq)) => *seq,
-                None => at,
+            let (ids, mut older) = side(db, channel, parent, floor + 1..at + 1, true, before)?;
+            let mut from = at + 1;
+            for (message, seq) in ids {
+                if !add(&mut page, message, keep)? {
+                    older = true;
+                    break;
+                }
+                from = seq;
+            }
+            page.messages.reverse();
+            let (ids, mut newer) =
+                side(db, channel, parent, at + 1..head + 1, false, limit - before)?;
+            let mut to = at;
+            for (message, seq) in ids {
+                if !add(&mut page, message, 0)? {
+                    newer = true;
+                    break;
+                }
+                to = seq;
+            }
+            if let Some(parent) = parent {
+                check_parent(db, channel, parent)?;
+                // Under a message without replies nothing brought it yet.
+                answered(
+                    db,
+                    &actor,
+                    channel,
+                    floor,
+                    Some(parent),
+                    &mut page,
+                    &mut parents,
+                )?;
+            }
+            parents.retain(|(id, _)| page.messages.iter().all(|m| m.id != *id));
+            let read = match &actor {
+                Principal::Person { id, .. } => read_state::place(db, *id, channel, parent)?,
+                Principal::Bot(_) => None,
             };
-            ids.extend(after);
-            let messages = ids
-                .into_iter()
-                .map(|(id, _)| read(db, &actor, channel, floor, id, false)?.ok_or(Error::Invalid))
-                .collect::<Result<_>>()?;
             Ok(Listing {
                 parent,
-                clock: clock(db, channel)?,
+                clock: stream::clock(db, channel)?,
                 head,
                 floor,
-                from,
-                to,
+                from: if older { from } else { floor + 1 },
+                to: if newer { to } else { head },
                 older,
                 newer,
-                messages,
+                read: read.map(|(seq, _)| seq),
+                messages: page.messages,
+                parents,
             })
         })
     }
 
-    /// Messages of `channel` by their IDs, in the order asked, and its clock.
-    /// Those no longer kept, and any of another channel, are left out.
-    pub fn messages(&self, channel: Id, messages: &[Id], now: u64) -> Result<(u64, Vec<Current>)> {
+    /// Messages of `channel` by their IDs, in the order asked, as many as fit
+    /// `room`. Those no longer kept, and any of another channel, are left out.
+    pub fn messages(&self, channel: Id, messages: &[Id], room: usize, now: u64) -> Result<Got> {
         self.transaction(Deferred, |db, actor| {
             actor.channel(db, channel)?;
             let floor = retention::floor(db, channel, now)?;
-            let mut out = Vec::with_capacity(messages.len());
+            let mut page = Fill::new(room);
+            let mut more = false;
             for &message in messages {
-                out.extend(read(db, &actor, channel, floor, message, false)?);
+                if let Some(m) = read(db, &actor, channel, floor, message, false)? {
+                    more = !page.add(m, 0);
+                    if more {
+                        break;
+                    }
+                }
             }
-            Ok((clock(db, channel)?, out))
+            Ok(Got {
+                clock: stream::clock(db, channel)?,
+                messages: page.messages,
+                more,
+            })
         })
     }
+}
+
+/// Put the message a reply answers beside a page, once, if there is room.
+fn answered(
+    db: &Connection,
+    actor: &Principal,
+    channel: Id,
+    floor: u64,
+    parent: Option<Id>,
+    page: &mut Fill,
+    parents: &mut Vec<(Id, Option<Current>)>,
+) -> Result<()> {
+    let Some(id) = parent.filter(|id| parents.iter().all(|(known, _)| known != id)) else {
+        return Ok(());
+    };
+    let mut parent = read(db, actor, channel, floor, id, false)?;
+    if let Some(parent) = &mut parent {
+        parent.trim(page.left);
+    }
+    let size = 32 + parent.as_ref().map_or(0, Current::size);
+    if size <= page.left {
+        page.left -= size;
+        parents.push((id, parent));
+    }
+    Ok(())
 }

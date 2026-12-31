@@ -280,8 +280,9 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
     5. `files-v1`
     6. `reactions-v1`
     7. `account-devices`
-    8. `sealed-unbounded-v1`
-    9. `sealed-long-v1`
+    8. `message-changes-v1`
+    9. `sealed-unbounded-v1`
+    10. `sealed-long-v1`
   - **Refused:** a server older than `hello-names-v1` refuses that `hello`. The client then sends the first 16 names,
     and to one that refuses these too, none. Which of the two a server took is remembered for a while by its address
     and signing key, only once its signed challenge and the login both verified, and not when it echoed

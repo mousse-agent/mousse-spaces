@@ -226,15 +226,12 @@ fn ack_fields(ack: &spaces_store::Ack) -> Vec<(u64, wire::Value)> {
     ]
 }
 
-fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
+pub(crate) fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
     pack(ack_fields(ack))
 }
 
-/// A `send` body: the signed message and an optional signed annotation.
-/// A bot's `send`: the signed message, its annotation and, as field 3, the
-/// mention it answers.
-/// The signed message, its annotation, the mention it answers, the owner's
-/// authorization and the mentions extension.
+/// A bot's `send`: the signed message, its annotation, the mention it
+/// answers, the owner's authorization and the mentions extension.
 type BotSend = (
     Vec<u8>,
     Option<Vec<u8>>,
@@ -243,87 +240,22 @@ type BotSend = (
     Option<Vec<u8>>,
 );
 
-/// The mentions extension in `send` field 5, only from a connection that
-/// negotiated `unbounded-v1`: any other keeps today's admission and refuses it.
-fn extension(f: &mut Fields, unbounded: bool) -> Result<Option<Vec<u8>>> {
-    match f.optional(5) {
-        None => Ok(None),
-        Some(Bytes(raw)) if unbounded => Ok(Some(raw)),
-        Some(_) => Err(wire::Invalid.into()),
-    }
-}
-
 fn bot_send_body(body: &[u8], unbounded: bool) -> Result<BotSend> {
     let mut f = Fields::decode(body)?;
     let signed = f.bytes(1)?;
-    let meta = match f.optional(2) {
-        None => None,
-        Some(Bytes(raw)) => Some(raw),
-        Some(_) => return Err(wire::Invalid.into()),
-    };
-    let reply_to = match f.optional(3) {
-        None => None,
-        Some(Bytes(raw)) => Some(raw.try_into().map_err(|_| wire::Invalid)?),
-        Some(_) => return Err(wire::Invalid.into()),
-    };
+    let meta = wire::optional_bytes(&mut f, 2)?;
+    let reply_to = wire::optional_id(&mut f, 3)?;
     // A personal bot's owner authorization (`wire::answer`, PENDING REVIEW).
     let authorization = match f.optional(4) {
         None => None,
         Some(Bytes(raw)) if raw.len() <= wire::answer::MAX => Some(raw),
         Some(_) => return Err(wire::Invalid.into()),
     };
-    let extension = extension(&mut f, unbounded)?;
+    // The mentions extension, only from a connection that agreed on it.
+    let extension = wire::optional_bytes(&mut f, 5)?;
+    ensure(extension.is_none() || unbounded)?;
     f.finish()?;
     Ok((signed, meta, reply_to, authorization, extension))
-}
-
-/// A person's `send`: the signed message, its annotation, from an
-/// `unbounded-v1` connection the mentions extension, and with `files-v1` the
-/// signed file record (field 3) with its upload IDs in record order (field
-/// 4). Fields 3 and 4 come together or not at all. With `parts-v1`, a long
-/// body's signed record (field 6) and its upload ID (field 7), together.
-type PersonSend = (
-    Vec<u8>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    Option<(Vec<u8>, Vec<spaces_core::Id>)>,
-    Option<(Vec<u8>, spaces_core::Id)>,
-);
-
-pub(crate) fn send_body(body: &[u8], unbounded: bool, parts: bool) -> Result<PersonSend> {
-    let mut f = Fields::decode(body)?;
-    let signed = f.bytes(1)?;
-    let meta = match f.optional(2) {
-        None => None,
-        Some(Bytes(raw)) => Some(raw),
-        Some(_) => return Err(wire::Invalid.into()),
-    };
-    let files = match (f.optional(3), f.optional(4)) {
-        (None, None) => None,
-        // No count cap: the frame bounds the IDs, and the caller checks the
-        // record against `files::RECORD` once files are negotiated.
-        (Some(Bytes(record)), Some(Array(ids))) => {
-            let uploads = ids
-                .into_iter()
-                .map(|v| match v {
-                    Bytes(raw) => raw.try_into().map_err(|_| wire::Invalid),
-                    _ => Err(wire::Invalid),
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Some((record, uploads))
-        }
-        _ => return Err(wire::Invalid.into()),
-    };
-    let extension = extension(&mut f, unbounded)?;
-    let long = match (f.optional(6), f.optional(7)) {
-        (None, None) => None,
-        (Some(Bytes(record)), Some(Bytes(upload))) if parts => {
-            Some((record, upload.try_into().map_err(|_| wire::Invalid)?))
-        }
-        _ => return Err(wire::Invalid.into()),
-    };
-    f.finish()?;
-    Ok((signed, meta, extension, files, long))
 }
 
 /// The longest prefix of a page's rows whose signed bytes fit one reply

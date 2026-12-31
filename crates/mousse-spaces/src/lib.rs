@@ -11,6 +11,7 @@ pub mod gate_config;
 mod genesis;
 mod hooks;
 mod log_relay;
+mod messages;
 mod owner;
 mod pairing;
 mod private;
@@ -30,7 +31,7 @@ pub use live::{
     seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX_MS, ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
-    wire::{Frame, FRAME, PATH, PROTOCOL},
+    wire::{self, Frame, FRAME, PATH, PROTOCOL},
     PublicKey,
 };
 use spaces_store::{Service, SoftwareKey};
@@ -72,11 +73,11 @@ const SMALL: usize = spaces_core::wire::SEND;
 
 /// The most bytes read for one frame of `kind` (`None`: undecodable) on a
 /// session in `state`. Only a signed-in session that agreed `files-v1` sends
-/// a file chunk or a send with its file record up to a whole `FRAME`; any
-/// other frame, any frame before sign-in and any frame on a subscribed
-/// socket stays within `SMALL`.
+/// one of [`spaces_core::wire::is_large`] up to a whole `FRAME`; any other
+/// frame, any frame before sign-in and any frame on a subscribed socket stays
+/// within `SMALL`.
 fn read_bound(state: &State, kind: Option<&str>, subscribed: bool) -> usize {
-    let large = matches!(kind, Some("file.part" | "send"));
+    let large = kind.is_some_and(spaces_core::wire::is_large);
     if large && state.files() && !subscribed {
         FRAME
     } else {
@@ -870,7 +871,7 @@ async fn session(
             .await;
             return;
         };
-        if frame.kind == "subscribe" {
+        if matches!(frame.kind.as_str(), "subscribe" | wire::messages::WATCH) {
             // Register before the first poll so no commit is missed.
             let group = established(&state, &frame);
             let wake = group.map(|g| changes.subscribe(g));
@@ -943,6 +944,7 @@ async fn session(
             frame.kind.as_str(),
             "send"
                 | "command"
+                | wire::messages::CHANGE
                 | "react"
                 | "account.remove"
                 | "private.start"
@@ -1513,6 +1515,10 @@ fn served(kind: &str) -> bool {
             | "pair.begin"
             | "pair.finish"
             | "subscribe"
+            | wire::messages::LIST
+            | wire::messages::GET
+            | wire::messages::CHANGE
+            | wire::messages::WATCH
             | "pending.find"
             | "reauth"
             | "bot.pending"
@@ -1801,42 +1807,7 @@ mod tests {
             parts: true,
         };
         let mut state = State::New;
-        let client_id = [9u8; 32];
-        let hello = Frame {
-            id: [1; 16],
-            group: None,
-            kind: "hello".into(),
-            body: spaces_core::wire::pack(vec![
-                (1, spaces_core::wire::bytes(&client_id)),
-                (
-                    2,
-                    spaces_core::wire::Value::Array(vec![spaces_core::wire::Value::Uint(1)]),
-                ),
-            ]),
-        };
-        let ch_reply = engine.respond(&mut state, hello);
-        assert_eq!(ch_reply.kind, "challenge");
-        let mut ch_fields = spaces_core::wire::Fields::decode(&ch_reply.body).unwrap();
-        let signed = ch_fields.bytes(1).unwrap();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let ch = spaces_core::wire::Challenge::verify(
-            &signed,
-            engine.signing.public_key(),
-            client_id,
-            now_ms,
-        )
-        .unwrap();
-        let auth = Frame {
-            id: [2; 16],
-            group: Some(created.group),
-            kind: "auth".into(),
-            body: spaces_core::wire::Login::open_body(&ch, created.group, [2; 16], &owner).unwrap(),
-        };
-        let auth_reply = engine.respond(&mut state, auth);
-        assert_eq!(auth_reply.kind, "ok");
+        session_declaring(&engine, &owner, created.group, &[], &mut state, true);
         let sub_req = Frame {
             id: [3; 16],
             group: Some(created.group),
@@ -1910,8 +1881,8 @@ mod tests {
         state
     }
 
-    /// Say hello on `state` declaring `features` (none: no field 3), then
-    /// sign in as `owner` when `sign_in`.
+    /// Say hello on `state` declaring `features` and what every client
+    /// declares, then sign in as `owner` when `sign_in`.
     fn session_declaring(
         engine: &Engine,
         owner: &SoftwareKey,
@@ -1922,14 +1893,16 @@ mod tests {
     ) {
         use spaces_core::wire::{bytes, pack, Value};
         let client_id = [9u8; 32];
-        let mut hello = vec![
+        let names = features
+            .iter()
+            .chain(&[spaces_core::wire::FEATURE_CHANGES])
+            .map(|f| Value::Text((*f).into()))
+            .collect();
+        let hello = vec![
             (1, bytes(&client_id)),
             (2, Value::Array(vec![Value::Uint(1)])),
+            (3, Value::Array(names)),
         ];
-        if !features.is_empty() {
-            let names = features.iter().map(|f| Value::Text((*f).into())).collect();
-            hello.push((3, Value::Array(names)));
-        }
         let reply = engine.respond(
             state,
             Frame {

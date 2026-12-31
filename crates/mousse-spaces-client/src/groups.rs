@@ -724,7 +724,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         params![group_id, id, history.head as i64],
     )?;
     if syncs {
-        if let Ok(Some(max_read)) = client.advance_read(id, history.head).await {
+        if let Ok((max_read, _)) = client.read_to(id, None, history.head).await {
             let max_read = max_read.to_string();
             // Another device may have read past this page meanwhile. Then the
             // number can be longer than `head`. The page is marked as read by
@@ -1492,6 +1492,10 @@ impl Watch {
                         }));
                     }
                 }
+                // Only a `Client::watch` gets these.
+                spaces_client::LiveEvent::Messages { .. }
+                | spaces_client::LiveEvent::Expired { .. }
+                | spaces_client::LiveEvent::Moved(_) => {}
                 spaces_client::LiveEvent::Floor { channel, floor } => {
                     if self.resumable {
                         return Ok(json!({

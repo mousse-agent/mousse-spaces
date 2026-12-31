@@ -188,16 +188,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if files.files.len() != uploads.len() {
             return Err(Error::Invalid);
         }
-        let mut body = vec![(1, bytes(&draft.signed))];
-        if let Some(raw) = draft.annotation() {
-            body.push((2, bytes(raw)));
-        }
+        let mut body = draft.send_fields();
         body.push((3, bytes(record)));
         body.push((4, Array(uploads.iter().map(|id| bytes(id)).collect())));
-        // The mentions extension rides along as on any send (Stage W).
-        if let Some(raw) = draft.extension() {
-            body.push((5, bytes(raw)));
-        }
         let body = pack(body);
         crate::check_send_frame(self.group, &body, true)?;
         let request = random()?;

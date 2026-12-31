@@ -8,17 +8,18 @@ use spaces_core::{
         change::{Change, Reference, State, Target, Words},
         context::{Context, Everyone},
         files::{File, MessageFiles, CHUNK},
+        messages::{At, Content, Current, List, Listing, Outcome, ROOM},
         Hash, Message, Meta,
     },
     Command::*,
     Error::{Conflict, Denied},
     Id, Selection,
 };
-use spaces_store::{
-    Ack, Content, Current, Error, Error::Policy, Extra, NewWords, Outcome, Place, Service, Session,
-    SoftwareKey,
-};
+use spaces_store::{Ack, Error, Error::Policy, Extra, NewWords, Service, Session, SoftwareKey};
 use std::cell::Cell;
+
+#[path = "changes/stream.rs"]
+mod stream;
 
 const MINA: u8 = 1;
 const JO: u8 = 2;
@@ -205,11 +206,9 @@ impl Atlas {
     }
     /// A message as Mina reads it now.
     fn now(&self, id: u8) -> Current {
-        let (_, mut all) = self
-            .person(MINA)
-            .messages(self.general, &[[id; 16]], self.now.get())
-            .unwrap();
-        all.remove(0)
+        let (ids, now) = ([[id; 16]], self.now.get());
+        let got = self.person(MINA).messages(self.general, &ids, ROOM, now);
+        got.unwrap().messages.remove(0)
     }
     /// A signed change by person `n` of a message, as it stands for them.
     fn sign(&self, n: u8, id: u8, state: State) -> Vec<u8> {
@@ -264,19 +263,33 @@ impl Atlas {
         let state = State::Answer { seen, reply };
         self.change(MINA, &self.sign(MINA, question, state), None)
     }
+    fn page(&self, n: u8, parent: Option<u8>, at: At, limit: u64) -> Listing {
+        let ask = List {
+            channel: self.general,
+            parent: parent.map(|id| [id; 16]),
+            at,
+            limit,
+        };
+        let page = self.person(n).listing(&ask, ROOM, self.now.get());
+        page.unwrap()
+    }
+    /// Unread for person `n`: in the main list after a number, and replies.
+    fn unread(&self, n: u8, after: u64) -> (u64, u64) {
+        let asked = [(self.general, after)];
+        self.person(n).unread_counts(&asked).unwrap()[0]
+    }
+    /// Three days later the Group starts to keep messages for one.
+    fn keep_a_day(&self) {
+        let (mina, now) = (self.person(MINA), 3 * DAY);
+        self.now.set(now);
+        let revision = mina.view().unwrap().revision;
+        let one = SetRetention { days: 1, now };
+        mina.apply([90; 16], revision, one).unwrap();
+    }
     /// The IDs of a list, and the numbers it says it covers.
-    fn list(&self, parent: Option<u8>, place: Place, limit: usize) -> (Vec<u8>, u64, u64) {
-        let parent = parent.map(|id| [id; 16]);
-        let now = self.now.get();
-        let page = self
-            .person(MINA)
-            .listing(self.general, parent, place, limit, now)
-            .unwrap();
-        (
-            page.messages.iter().map(|m| m.id[0]).collect(),
-            page.from,
-            page.to,
-        )
+    fn list(&self, parent: Option<u8>, at: At, limit: u64) -> (Vec<u8>, u64, u64) {
+        let page = self.page(MINA, parent, at, limit);
+        (ids(&page.messages), page.from, page.to)
     }
     /// Whether any table of the Group's file still holds `needle`.
     fn holds(&self, needle: &str) -> bool {
@@ -310,6 +323,9 @@ impl Atlas {
     }
 }
 
+fn ids(messages: &[Current]) -> Vec<u8> {
+    messages.iter().map(|m| m.id[0]).collect()
+}
 fn id(signed: &[u8]) -> Id {
     Change::verify(signed).unwrap().0.id
 }
@@ -402,7 +418,7 @@ fn what_an_edit_or_a_removal_takes_out_is_nowhere_afterwards() {
     assert_eq!(a.send(JO, &draft).unwrap(), first);
     assert_eq!(saved(a.change(JO, &last, Some("Ask me"))), removed);
     assert!(!a.holds("1234") && !a.holds("Ask me"));
-    assert_eq!(a.list(None, Place::Newest, 10), (vec![1], 1, 1));
+    assert_eq!(a.list(None, At::Newest, 10), (vec![1], 1, 1));
 }
 
 #[test]
@@ -600,18 +616,7 @@ fn a_change_of_a_message_that_is_gone_is_refused() {
         "already removed is done"
     );
 
-    let mina = a.person(MINA);
-    a.now.set(3 * DAY);
-    let revision = mina.view().unwrap().revision;
-    mina.apply(
-        [90; 16],
-        revision,
-        SetRetention {
-            days: 1,
-            now: 3 * DAY,
-        },
-    )
-    .unwrap();
+    a.keep_a_day();
     // Expired but not swept yet, and after the sweep.
     assert_eq!(gone(a.change(JO, &two, Some("Sunday"))), (2, false));
     a.says(JO, 3, "Later", With::default());
@@ -626,11 +631,8 @@ fn many_edits_are_one_message_and_one_unread() {
     for n in 0..12 {
         saved(a.edit(JO, 1, &format!("Draft {n}")));
     }
-    assert_eq!(a.list(None, Place::Newest, 10), (vec![1], 1, 1));
-    assert_eq!(
-        a.person(MINA).unread_counts(&[(a.general, 0)]).unwrap(),
-        [1]
-    );
+    assert_eq!(a.list(None, At::Newest, 10), (vec![1], 1, 1));
+    assert_eq!(a.unread(MINA, 0), (1, 0));
     assert_eq!(words(&a.now(1)), "Draft 11");
 }
 
@@ -695,29 +697,22 @@ fn a_page_covers_its_numbers_though_replies_take_some() {
     a.says(KIM, 6, "Six", With::default());
     a.replies(JO, 7, 2);
 
-    assert_eq!(a.list(None, Place::Newest, 10), (vec![1, 2, 4, 5, 6], 1, 7));
-    assert_eq!(a.list(None, Place::Newest, 2), (vec![5, 6], 5, 7));
-    assert_eq!(a.list(None, Place::Before(5), 2), (vec![2, 4], 2, 4));
-    assert_eq!(a.list(None, Place::Before(2), 2), (vec![1], 1, 1));
-    assert_eq!(a.list(None, Place::After(2), 2), (vec![4, 5], 3, 5));
-    assert_eq!(a.list(None, Place::After(5), 2), (vec![6], 6, 7));
-    assert_eq!(
-        a.list(None, Place::Around([4; 16]), 3),
-        (vec![2, 4, 5], 2, 5)
-    );
-    assert_eq!(a.list(Some(2), Place::Newest, 10), (vec![3, 5, 7], 1, 7));
-    assert_eq!(a.list(Some(2), Place::Newest, 1), (vec![7], 7, 7));
+    assert_eq!(a.list(None, At::Newest, 10), (vec![1, 2, 4, 5, 6], 1, 7));
+    assert_eq!(a.list(None, At::Newest, 2), (vec![5, 6], 5, 7));
+    assert_eq!(a.list(None, At::Before(5), 2), (vec![2, 4], 2, 4));
+    assert_eq!(a.list(None, At::Before(2), 2), (vec![1], 1, 1));
+    assert_eq!(a.list(None, At::After(2), 2), (vec![4, 5], 3, 5));
+    assert_eq!(a.list(None, At::After(5), 2), (vec![6], 6, 7));
+    assert_eq!(a.list(None, At::Around([4; 16]), 3), (vec![2, 4, 5], 2, 5));
+    assert_eq!(a.list(Some(2), At::Newest, 10), (vec![3, 5, 7], 1, 7));
+    assert_eq!(a.list(Some(2), At::Newest, 1), (vec![7], 7, 7));
     // A link to a reply opens the replies it stands in.
-    assert_eq!(a.list(None, Place::Around([3; 16]), 2), (vec![3, 5], 1, 5));
+    assert_eq!(a.list(None, At::Around([3; 16]), 2), (vec![3, 5], 1, 5));
 
     // The parent comes with its replies, counted without removed ones.
     saved(a.remove(JO, 7));
-    let now = a.now.get();
-    let page = a
-        .person(MINA)
-        .listing(a.general, Some([2; 16]), Place::Newest, 9, now)
-        .unwrap();
-    let parent = *page.parent.unwrap().1.unwrap();
+    let mut page = a.page(MINA, Some(2), At::Newest, 9);
+    let parent = page.parents.remove(0).1.unwrap();
     let replies = parent.replies.unwrap();
     assert_eq!((replies.count, replies.last_seq), (2, 5));
     let writers = [(a.member(MINA), None), (a.member(KIM), None)];
@@ -769,27 +764,14 @@ fn a_reply_needs_a_message_of_the_main_list() {
     // One that waited while its parent was removed, or expired, still gets in.
     saved(a.remove(MINA, 1));
     to(5, 1).unwrap();
-    let mina = a.person(MINA);
-    a.now.set(3 * DAY);
-    let revision = mina.view().unwrap().revision;
-    mina.apply(
-        [90; 16],
-        revision,
-        SetRetention {
-            days: 1,
-            now: 3 * DAY,
-        },
-    )
-    .unwrap();
+    a.keep_a_day();
     to(6, 1).unwrap();
-    let page = mina
-        .listing(a.general, Some([1; 16]), Place::Newest, 9, 3 * DAY)
-        .unwrap();
-    assert_eq!(page.parent, Some(([1; 16], None)));
+    let page = a.page(MINA, Some(1), At::Newest, 9);
     assert_eq!(
-        page.messages.iter().map(|m| m.id[0]).collect::<Vec<_>>(),
-        [6]
+        (page.parent, page.parents),
+        (Some([1; 16]), vec![([1; 16], None)])
     );
+    assert_eq!(ids(&page.messages), [6]);
 }
 
 /// People and `@channel` stay with the words that name them, and the records

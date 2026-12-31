@@ -1,8 +1,8 @@
 //! The listener owns challenges and creator provisioning. No remote path
 //! accepts an acting member id, a local key file, or an arbitrary store command.
 use crate::{
-    apply::new_key, files, random_id, Connection, Created, Error, Id, NameRule, Principal, Receipt,
-    Result, Service, Session,
+    apply::new_key, files, random_id, Connection, Created, Error, Id, NameRule, Principal,
+    ReadPlace, Receipt, Result, Service, Session,
 };
 use rusqlite::{
     params, OptionalExtension,
@@ -10,8 +10,8 @@ use rusqlite::{
 };
 use spaces_core::{
     wire::{
-        directory, identity::Records, Action, Login, Message, Mutation, Pending, PendingState,
-        Proof, MAX,
+        directory, identity::Records, messages, Action, Login, Message, Mutation, Pending,
+        PendingState, Proof, MAX,
     },
     Command,
     Error::*,
@@ -810,6 +810,53 @@ pub struct Page {
 pub struct RemoteSession<'a>(pub(crate) Session<'a>);
 
 impl RemoteSession<'_> {
+    /// See [`Session::listing`].
+    pub fn listing(
+        &self,
+        ask: &messages::List,
+        room: usize,
+        now: u64,
+    ) -> Result<messages::Listing> {
+        self.0.listing(ask, room, now)
+    }
+    /// See [`Session::messages`].
+    pub fn messages(
+        &self,
+        channel: Id,
+        messages: &[Id],
+        room: usize,
+        now: u64,
+    ) -> Result<messages::Got> {
+        self.0.messages(channel, messages, room, now)
+    }
+    /// See [`Session::change`].
+    pub fn change(
+        &self,
+        signed: &[u8],
+        words: Option<crate::NewWords<'_>>,
+        now: u64,
+    ) -> Result<messages::Outcome> {
+        self.0.change(signed, words, now)
+    }
+    /// See [`Session::watch`].
+    pub fn watch(
+        &self,
+        channel: Id,
+        place: Option<messages::Place>,
+        now: u64,
+    ) -> Result<messages::Watched> {
+        self.0.watch(channel, place, now)
+    }
+    /// See [`Session::news`].
+    pub fn news(
+        &self,
+        channel: Id,
+        from: messages::Place,
+        room: usize,
+        now: u64,
+    ) -> Result<Option<crate::News>> {
+        self.0.news(channel, from, room, now)
+    }
     /// Files (`files-v1`): see [`Session::file_begin`].
     pub fn file_begin(
         &self,
@@ -841,42 +888,16 @@ impl RemoteSession<'_> {
     ) -> Result<crate::FileBytes> {
         self.0.file_read(channel, message, index, offset, now)
     }
-    pub fn send_files(
+    /// See [`Session::send_records`].
+    pub fn send_records(
         &self,
         signed: &[u8],
         meta: Option<&[u8]>,
-        record: &[u8],
-        uploads: &[Id],
-        now: u64,
-    ) -> Result<Ack> {
-        self.0.send_files(signed, meta, record, uploads, now)
-    }
-    pub fn send_files_with(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        extension: Option<&[u8]>,
-        record: &[u8],
-        uploads: &[Id],
+        extra: Extra<'_>,
         now: u64,
     ) -> Result<Ack> {
         self.0
-            .send_files_with(signed, meta, extension, record, uploads, now)
-    }
-    /// See [`Session::send_body`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn send_body(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        extension: Option<&[u8]>,
-        files: Option<(&[u8], &[Id])>,
-        record: &[u8],
-        upload: Id,
-        now: u64,
-    ) -> Result<Ack> {
-        self.0
-            .send_body(signed, meta, extension, files, record, upload, now)
+            .send_records(signed, meta, extra, None, None, None, now)
     }
     /// See [`Session::body_read`].
     pub fn body_read(
@@ -1224,17 +1245,6 @@ impl RemoteSession<'_> {
         self.0.send_with(signed, meta, now)
     }
 
-    /// Send with the annotation and the mentions extension (Stage W).
-    pub fn send_extended(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        extension: Option<&[u8]>,
-        now: u64,
-    ) -> Result<Ack> {
-        self.0.send_extended(signed, meta, extension, now)
-    }
-
     /// Look up a message this device already sent, by ID. Never sends.
     pub fn sent(&self, id: Id) -> Result<Option<Ack>> {
         self.0.sent(id)
@@ -1248,8 +1258,8 @@ impl RemoteSession<'_> {
 
     /// Monotonically advance the caller member's synced read position in
     /// `channel`. Returns `(member_id, max_read)`.
-    pub fn advance_read(&self, channel: Id, seq: u64) -> Result<(Id, u64)> {
-        self.0.advance_read(channel, seq)
+    pub fn advance_read(&self, channel: Id, parent: Option<Id>, seq: u64) -> Result<ReadPlace> {
+        self.0.advance_read(channel, parent, seq)
     }
 
     /// Read the caller member's synced read positions for `channels`.
@@ -1704,9 +1714,25 @@ impl Session<'_> {
             if let Some(body) = &body {
                 crate::message_body::attach(db, &actor, &m, body)?;
             }
-            crate::current::stamp(db, m.id)?;
+            crate::current::check_size(db, &actor, m.channel, m.id)?;
+            crate::stream::stamp(db, m.id)?;
             if let Some(parent) = parent {
-                crate::current::stamp(db, parent)?;
+                crate::stream::stamp(db, parent)?;
+                // Who follows the replies from here on: who wrote the
+                // message, who replies, and whom the reply names.
+                let asked: Option<Id> = db
+                    .query_row(
+                        "SELECT member FROM messages m WHERE id=? AND NOT removed AND NOT EXISTS(
+                            SELECT 1 FROM message_meta a WHERE a.message=m.id AND a.bot IS NOT NULL)",
+                        [parent],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let writer = bot.is_none().then_some(m.member);
+                let named = context.iter().flat_map(|c| c.people.iter().copied());
+                for member in asked.into_iter().chain(writer).chain(named) {
+                    crate::read_state::follow(db, member, m.channel, parent, seq)?;
+                }
             }
             Ok(Ack {
                 id: m.id,
@@ -1729,47 +1755,7 @@ impl Session<'_> {
         uploads: &[Id],
         now: u64,
     ) -> Result<Ack> {
-        self.send_files_with(signed, meta, None, record, uploads, now)
-    }
-
-    /// A person's send of a long body (`parts-v1`, Stage L): the lead-in
-    /// message, the signed body record and the upload holding the body's
-    /// bytes, with any annotation, extension and files. The message commits
-    /// only when the upload is complete, matches the record and the lead-in
-    /// is its canonical one; else nothing does. The body record is part of
-    /// the message identity, so a retry with another body is `id_conflict`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn send_body(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        extension: Option<&[u8]>,
-        files: Option<(&[u8], &[Id])>,
-        record: &[u8],
-        upload: Id,
-        now: u64,
-    ) -> Result<Ack> {
         let extra = Extra {
-            extension,
-            files,
-            body: Some((record, upload)),
-            ..Extra::default()
-        };
-        self.send_records(signed, meta, extra, None, None, None, now)
-    }
-
-    /// [`Self::send_files`] with the mentions extension (Stage W) too.
-    pub fn send_files_with(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        extension: Option<&[u8]>,
-        record: &[u8],
-        uploads: &[Id],
-        now: u64,
-    ) -> Result<Ack> {
-        let extra = Extra {
-            extension,
             files: Some((record, uploads)),
             ..Extra::default()
         };
