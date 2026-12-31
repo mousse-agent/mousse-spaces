@@ -77,7 +77,7 @@ impl<'p> Live<'p> {
                 &request,
                 None,
                 Some(action()),
-                key.map(|(name, secret)| commands::BotKey { name, secret }),
+                key.map(|(name, secret)| commands::Beside::Key(commands::BotKey { name, secret })),
             )
             .await;
             match sent {

@@ -4798,6 +4798,43 @@ async fn a_phone_reads_older_history_through_plus() {
     assert!(phone.take_events().is_empty(), "the need was met");
 }
 
+/// Somebody's phone puts their picture into a Group on Mousse Plus and reads
+/// it there, and their computer has it in its list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_sets_and_reads_a_picture_through_plus() {
+    use sha2::{Digest, Sha256};
+    let mut atlas = atlas([1; 16]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let well = phone_plus(atlas.port, |_| Space::Well);
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    discover(&mut phone, &[SPACE]).await;
+    let group = tap_all(&mut phone, well.clone()).await.remove(0).unwrap();
+    // Four by four pixels.
+    let data = "UklGRh4AAABXRUJQVlA4TBEAAAAvA8AAAAdQreIVuf+BiOh/AAA=";
+    let raw = "524946461e000000574542505650384c110000002f03c000000750ade215b9ff8188e87f0000";
+    let picture = json!(hex::encode(Sha256::digest(hex::decode(raw).unwrap())));
+    let set = json!({"groupId":group["groupId"],"opId":"p-1",
+        "expectedRevision":group["revision"],"picture":{"data":data}});
+    let done = phone
+        .plus_request("groups.picture.set", &set.to_string(), well.clone())
+        .await
+        .unwrap();
+    assert_eq!(done["picture"], picture);
+    let read = json!({"groupId":group["groupId"],"memberId":group["myMemberId"],
+        "picture":picture});
+    let got = phone
+        .plus_request("groups.picture.read", &read.to_string(), well)
+        .await
+        .unwrap();
+    assert_eq!(got["data"], data);
+
+    let list = phone_plus(atlas.port, |_| Space::Well);
+    let group = phone_list(&mut atlas.maker, list.clone()).await.unwrap()[0].clone();
+    let input = json!({"groupId":group["groupId"]}).to_string();
+    let info = atlas.maker.plus_request("groups.info", &input, list).await;
+    assert_eq!(info.unwrap()["members"][0]["picture"], picture);
+}
+
 /// A device the node refuses gets `access_denied` from history, as from open,
 /// after at most one renewal. A channel it may not read is denied with no
 /// renewal at all.

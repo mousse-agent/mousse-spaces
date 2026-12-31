@@ -2,9 +2,7 @@ use crate::{locator, now, random, Address, Endpoint, Error, Reach, Result, Softw
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use spaces_core::{
-    wire::{
-        bytes, pack, Challenge, Fields, Frame, Login, Value::*, CONTROL, FRAME, PATH, PROTOCOL,
-    },
+    wire::{bytes, pack, Challenge, Fields, Frame, Login, Value::*, FRAME, PATH, PROTOCOL},
     Id,
 };
 use std::{
@@ -786,7 +784,7 @@ impl Transport {
             body,
         }
         .encode();
-        if raw.len() > FRAME || (matches!(kind, "command" | "status") && raw.len() > CONTROL) {
+        if raw.len() > FRAME {
             return Err(Error::Invalid);
         }
         Ok(Message::Binary(raw.into()))

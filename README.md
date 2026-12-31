@@ -405,6 +405,23 @@ tombstone. A device may make any number of mutes. A device keeps its last
 64 mute receipts and those of the last ten minutes; tombstones last while
 the device can sign, and go when it is revoked or its member removed.
 
+### Pictures of people
+
+`picture.set` puts in the signer's own picture, or takes it away. The signed
+command holds its fingerprint (key 1, SHA-256) and optionally a mark of the
+Mousse ID it follows (key 2, 32 bytes). An empty one takes the picture away. The
+bytes go beside the command, as `command` field 3, and
+[`wire::pictures`](crates/spaces-core/src/wire/pictures.rs) says which files are
+taken. The server compares them with the fingerprint and never decodes them, and
+it loads nothing from any address.
+
+The Group file holds the newest picture of each member alone. The bytes go in the
+same commit when it is replaced or taken away, when its member leaves or is
+removed, and when the Group is deleted. `group.roster` names the fingerprint in
+the member's row (key 4), and the mark (key 5) only to that member's own devices.
+`member.picture` (member ID at key 1, fingerprint at key 2) answers `{1:bytes}` to
+people in the Group, or `gone`. A bot's connection has no such request.
+
 ### Sending messages
 
 Save each `Draft` to a new file in a private profile outbox before calling

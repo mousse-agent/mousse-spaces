@@ -500,6 +500,7 @@ mod tests {
             id,
             name: "n".into(),
             role: role.into(),
+            picture: None,
         }
     }
 
@@ -975,6 +976,7 @@ mod tests {
             id: [n; 16],
             name: "x".into(),
             role: "member".into(),
+            picture: None,
         };
         // Jo left: only Sam is a member now.
         let members = vec![member(3), member(5)];

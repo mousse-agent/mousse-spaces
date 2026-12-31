@@ -18,6 +18,7 @@ pub use owner::OwnerPages;
 mod outline;
 pub mod owner;
 mod pairing;
+mod pictures;
 pub mod private;
 mod reactions;
 mod renew;
@@ -1168,6 +1169,8 @@ fn decode_record(data: &[u8], limit: usize) -> Result<Record> {
 pub struct PreparedCommand {
     server: PublicKey,
     signed: Vec<u8>,
+    /// See [`Self::with_picture`].
+    picture: Option<Vec<u8>>,
 }
 
 impl PreparedCommand {
@@ -1365,6 +1368,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(PreparedCommand {
             server: self.server,
             signed,
+            picture: None,
         })
     }
 
@@ -1394,7 +1398,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if beside != [None, None, None] {
             return Err(Error::Invalid);
         }
-        let saved = PreparedCommand { server, signed };
+        let saved = PreparedCommand {
+            server,
+            signed,
+            picture: None,
+        };
         self.verify_command(&saved)?;
         Ok(saved)
     }
@@ -1428,7 +1436,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         let transport = self.ready().await?;
         // The frame around the record takes less than 256 bytes.
-        let body = if saved.signed.len() + 256 <= wire::CONTROL {
+        let mut body = if saved.signed.len() + 256 <= wire::CONTROL {
             vec![(1, bytes(&saved.signed))]
         } else if transport.large_commands {
             // The same signed record in parts: the server runs all of it or nothing.
@@ -1446,6 +1454,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         } else {
             return Err(Error::Limit);
         };
+        if let Some(picture) = saved.picture.as_ref().filter(|_| kind == "command") {
+            body.push((3, bytes(picture)));
+        }
         transport.write(kind, request, pack(body)).await?;
         Ok(CommandInFlight {
             transport: &mut self.transport,

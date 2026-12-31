@@ -152,6 +152,8 @@ impl Session<'_> {
                     crate::rights::personal(db, *bot)?
                         && crate::rights::may_edit(db, *bot, id, false)?
                 }
+                // Always the signer's own.
+                SetPicture(_) => true,
             };
             if !authorized {
                 return Err(Denied.into());
@@ -377,6 +379,7 @@ impl Session<'_> {
                     crate::approvals::forget_member(db, target)?;
                     crate::owner::forget_member(db, target)?;
                     crate::account::forget_member(db, target)?;
+                    crate::pictures::forget(db, target)?;
                     target
                 }
                 WithdrawPersonalBot(bot) => {
@@ -555,6 +558,7 @@ impl Session<'_> {
                          DELETE FROM channel_members;
                          DELETE FROM channel_bots;
                          DELETE FROM bot_receipts;
+                         DELETE FROM member_pictures;
                          UPDATE invites SET closed=1;
                          UPDATE bots SET enabled=0;
                          UPDATE devices SET revoked=1;
@@ -578,6 +582,10 @@ impl Session<'_> {
                     crate::read_state::clear(db, None)?;
                     crate::account::forget_all(db)?;
                     self.group
+                }
+                SetPicture(picture) => {
+                    crate::pictures::set(db, id, picture)?;
+                    id
                 }
                 SetRetention { days, now } => {
                     crate::retention::set(db, days, now)?;

@@ -340,6 +340,10 @@ pub enum Operation {
     BotsRemove,
     #[serde(rename = "groups.bots.look")]
     BotsLook,
+    #[serde(rename = "groups.picture.read")]
+    PictureRead,
+    #[serde(rename = "groups.picture.set")]
+    PictureSet,
     #[serde(rename = "groups.bots.list")]
     BotsList,
     #[serde(rename = "groups.bots.pending")]
@@ -374,7 +378,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by `hello`.
-pub const CAPABILITIES: [&str; 133] = [
+pub const CAPABILITIES: [&str; 135] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -477,6 +481,8 @@ pub const CAPABILITIES: [&str; 133] = [
     "groups.bots.approve",
     "groups.bots.remove",
     "groups.bots.look",
+    "groups.picture.read",
+    "groups.picture.set",
     "groups.messages.sent",
     "groups.bots.list",
     "groups.bots.pending",

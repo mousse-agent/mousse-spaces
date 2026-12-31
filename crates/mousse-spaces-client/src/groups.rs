@@ -51,6 +51,7 @@ mod owner_stream;
 mod personal;
 mod personal_io;
 mod personal_rights;
+mod pictures;
 mod policy;
 mod policy_local;
 mod policy_source;
@@ -320,9 +321,16 @@ fn directory(
             d.members
                 .into_iter()
                 .map(|m| {
-                    json!({
+                    let mut entry = json!({
                         "memberId":hex::encode(m.id),"name":m.name,"role":m.role
-                    })
+                    });
+                    if let Some(picture) = m.picture {
+                        entry["picture"] = json!(hex::encode(picture.fingerprint));
+                        if let Some(mark) = picture.follows {
+                            entry["follows"] = json!(hex::encode(mark));
+                        }
+                    }
+                    entry
                 })
                 .collect(),
         );
@@ -768,6 +776,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::CommandStatus => boxed(move || commands::status(profile, input)).await,
         Operation::ChannelCreate => boxed(move || commands::channel(profile, input, false)).await,
         Operation::ChannelUpdate => boxed(move || commands::channel(profile, input, true)).await,
+        Operation::PictureRead => boxed(move || pictures::read(profile, input)).await,
+        Operation::PictureSet => boxed(move || pictures::set(profile, input)).await,
         Operation::Permissions => boxed(move || commands::permissions(profile, input)).await,
         Operation::Retention => boxed(move || commands::retention(profile, input)).await,
         Operation::ChannelPosting => boxed(move || commands::posting(profile, input)).await,

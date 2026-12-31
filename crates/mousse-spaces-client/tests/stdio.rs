@@ -10297,3 +10297,111 @@ async fn each_group_keeps_one_connection_until_it_is_left_or_the_client_ends() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A square WebP file of `len` bytes, filled with `n`.
+fn webp(n: u8, len: u32) -> Vec<u8> {
+    let head = [&(len - 8).to_le_bytes()[..], b"WEBPVP8L"].concat();
+    let image = [&(len - 20).to_le_bytes()[..], &[0x2f, 0x3f, 0xc0, 0x0f, 0]].concat();
+    let mut raw = [&b"RIFF"[..], &head, &image].concat();
+    raw.resize(len as usize, n);
+    raw
+}
+
+/// Somebody's picture reaches the others who are connected, at the largest
+/// size too, and the client writes none of it down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_reaches_everybody_connected_and_stays_out_of_the_clients_file() {
+    use sha2::{Digest, Sha256};
+    let data = tempfile::tempdir().unwrap();
+    let g = atlas_with_jo(data.path());
+    let (e, stop, task) = serve(Service::open(data.path()).unwrap()).await;
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let start = |n: usize| {
+        let dir = dirs[n].path();
+        #[cfg(unix)]
+        protect(dir, 0o700);
+        provision(dir, &e, 9 + n as u8, &[(g.group, 3 + n as u8)]);
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+        (p, json!({ "groupId": handle }))
+    };
+    let ((mut mina, hers), (mut jo, his)) = (start(0), start(1));
+    let info = |p: &mut Pipe, group: &Value| answer(p, "groups.info", group).1["result"].clone();
+    let me = info(&mut jo, &his)["myMemberId"].clone();
+    let set = |p: &mut Pipe, op: &str, picture: Value| {
+        let revision = info(p, &his)["revision"].clone();
+        let input = json!({"groupId":his["groupId"],"opId":op,"expectedRevision":revision,
+            "picture":picture});
+        answer(p, "groups.picture.set", &input).1
+    };
+    // Jo's row, as this person's app gets it.
+    let row = |p: &mut Pipe, group: &Value| {
+        let members = info(p, group)["members"].as_array().unwrap().clone();
+        members.into_iter().find(|m| m["memberId"] == me).unwrap()
+    };
+    let read = |p: &mut Pipe, picture: &Value| {
+        let input = json!({"groupId":hers["groupId"],"memberId":me,"picture":picture});
+        answer(p, "groups.picture.read", &input).1
+    };
+    let mut watch = hers.clone();
+    watch["channelIds"] = json!([hex::encode(g.general)]);
+    assert!(answer(&mut mina, "groups.watch", &watch).1["result"].is_object());
+
+    let main = webp(9, 100 * 1024);
+    let fingerprint = json!(hex::encode(Sha256::digest(&main)));
+    let mark = "5a".repeat(32);
+    let done = set(&mut jo, "p-1", json!({"data":b64(&main),"follows":mark}));
+    assert_eq!(done["result"]["picture"], fingerprint, "{done}");
+    events_until(&mut mina, |ev| ev["reason"] == "revision");
+    assert_eq!(row(&mut jo, &his)["follows"], json!(mark));
+    let seen = row(&mut mina, &hers);
+    assert_eq!(
+        (&seen["picture"], seen.get("follows")),
+        (&fingerprint, None)
+    );
+    let got = read(&mut mina, &fingerprint)["result"].clone();
+    assert!(got["data"] == json!(b64(&main)));
+
+    // Refused before anything is sent.
+    let png = b64(b"\x89PNG\r\n\x1a\n");
+    for (op, picture, code) in [
+        (
+            "p-2",
+            json!({"data":b64(&webp(9, 100 * 1024 + 2))}),
+            "limit",
+        ),
+        ("p-3", json!({ "data": png }), "invalid_request"),
+        (
+            "p-4",
+            json!({"data":b64(&main),"follows":"5a"}),
+            "invalid_request",
+        ),
+    ] {
+        assert_eq!(set(&mut jo, op, picture)["error"], code);
+    }
+    assert_eq!(row(&mut jo, &his)["picture"], fingerprint);
+
+    // Another one takes its place, and then none. An answer that was lost is
+    // there to ask for.
+    let done = set(&mut jo, "p-5", json!({"data":b64(&webp(7, 500))}));
+    let status = json!({"groupId":his["groupId"],"opId":"p-5"});
+    let again = answer(&mut jo, "groups.commands.status", &status).1;
+    assert_eq!(again["result"]["result"], done["result"], "{again}");
+    assert_eq!(read(&mut mina, &fingerprint)["error"], "gone");
+    let done = set(&mut jo, "p-6", Value::Null);
+    assert_eq!(done["result"]["picture"], Value::Null, "{done}");
+    let last = row(&mut mina, &hers);
+    assert!(last.get("picture").is_none(), "{last}");
+
+    close(mina);
+    close(jo);
+    for dir in &dirs {
+        for file in fs::read_dir(dir.path()).unwrap() {
+            let raw = fs::read(file.unwrap().path()).unwrap_or_default();
+            assert!(!raw.windows(64).any(|w| w == [9; 64] || w == [7; 64]));
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

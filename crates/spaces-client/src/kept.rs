@@ -310,6 +310,7 @@ fn reads(kind: &str) -> bool {
             | wire::messages::GET
             | wire::messages::LIST
             | wire::messages::REACTIONS
+            | wire::pictures::READ
             | "owner.current"
             | "owner.load"
             | "owner.lookup"

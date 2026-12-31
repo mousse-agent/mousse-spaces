@@ -753,6 +753,7 @@ fn version_one_rejects_open_and_join_before_querying_enrollment_tables() {
          DROP TABLE pending;
          DROP TABLE invites;
          DROP TABLE message_changes;
+         DROP TABLE member_pictures;
          DROP TABLE message_contexts;
          DROP TABLE message_questions;
          DROP TABLE mentions;
