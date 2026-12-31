@@ -345,7 +345,9 @@ async fn one_bots_list_of_66_comes_back_whole_and_a_later_set_leaves_it() {
     let wide = json!({"groupId":handle,"opId":"wide","expectedVersion":"0",
         "bots":[{"botId":s.build,"mayAsk":more}]});
     assert_eq!(
-        call(&mut jo, "groups.bots.limits.set", wide).await.unwrap()["version"],
+        call(&mut jo, "groups.bots.limits.set", wide)
+            .await
+            .unwrap()["version"],
         "1"
     );
     more.sort();
@@ -357,7 +359,9 @@ async fn one_bots_list_of_66_comes_back_whole_and_a_later_set_leaves_it() {
     let notes = json!({"groupId":handle,"opId":"notes","expectedVersion":"1",
         "bots":[{"botId":s.notes,"mayAsk":[s.build]}]});
     assert_eq!(
-        call(&mut jo, "groups.bots.limits.set", notes).await.unwrap()["version"],
+        call(&mut jo, "groups.bots.limits.set", notes)
+            .await
+            .unwrap()["version"],
         "2"
     );
     let mut bots = vec![build, json!({"botId":s.notes,"mayAsk":[s.build]})];
