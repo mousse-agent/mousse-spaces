@@ -10868,3 +10868,63 @@ async fn each_group_keeps_one_connection_until_it_is_left_or_the_client_ends() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A reply checked at one revision (`expectedRevision`) is refused once the
+/// Group has moved on, and nothing is kept: the same opId goes once its
+/// readers are checked again, and a repeat then answers from its receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_reply_commits_only_at_the_revision_it_names() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
+    let general = hex::encode(ids[0]);
+    let asked = mention(&mut p, &handle, &general, &bot, "ask-1");
+    let checked = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    // A bot joins the Group meanwhile: it reads #general.
+    let register = json!({"groupId":handle,"opId":"bot-2","expectedRevision":checked,
+        "name":"Other"});
+    assert!(p.call("groups.bots.register", &register)["result"].is_object());
+    let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    assert_ne!(now, checked);
+
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
+        "text":"On it","replyTo":asked,"expectedRevision":checked});
+    assert_eq!(
+        p.call("groups.bots.reply", &reply)["error"],
+        "stale_revision"
+    );
+    let status = json!({"groupId":handle,"botId":bot,"opId":"reply-1"});
+    assert_eq!(
+        p.call("groups.bots.reply.status", &status)["error"],
+        "unknown_operation"
+    );
+    let mut again = reply.clone();
+    again["expectedRevision"] = now;
+    let sent = p.call("groups.bots.reply", &again)["result"].clone();
+    assert_eq!(sent["messageId"].as_str().unwrap().len(), 32, "{sent}");
+    assert_eq!(p.call("groups.bots.reply", &reply)["result"], sent);
+
+    // Only a plain decimal, and only with the mention it answers.
+    for bad in [json!("01"), json!("-1"), json!(""), json!(7)] {
+        let mut odd = reply.clone();
+        odd["opId"] = json!("reply-2");
+        odd["expectedRevision"] = bad;
+        assert_eq!(
+            p.call("groups.bots.reply", &odd)["error"],
+            "invalid_request"
+        );
+    }
+    let mut unanswered = again.clone();
+    unanswered["opId"] = json!("reply-3");
+    unanswered.as_object_mut().unwrap().remove("replyTo");
+    assert_eq!(
+        p.call("groups.bots.reply", &unanswered)["error"],
+        "invalid_request"
+    );
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
