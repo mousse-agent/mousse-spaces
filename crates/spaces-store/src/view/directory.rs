@@ -68,23 +68,6 @@ impl Session<'_> {
         self.channel_list_at(after, limit, None)
     }
 
-    /// The channel IDs currently visible to this session, sorted, or `None`
-    /// when there are more than `most`. Reads at most `most + 1` of them.
-    pub fn visible_channel_ids(&self, most: usize) -> Result<Option<Vec<Id>>> {
-        self.transaction(Deferred, |db, actor| {
-            let mut ids: Vec<Id> = actor
-                .channels_after(db, None, most.saturating_add(1))?
-                .into_iter()
-                .map(|c| c.id)
-                .collect();
-            if ids.len() > most {
-                return Ok(None);
-            }
-            ids.sort_unstable();
-            Ok(Some(ids))
-        })
-    }
-
     pub(crate) fn channel_list_at(
         &self,
         after: Option<Id>,

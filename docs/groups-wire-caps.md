@@ -197,14 +197,10 @@ Existing, reused:
 - **`challenge` field 2**: the server's echo (`dispatch.rs:856-881`). The client matches only names it knows and
   ignores echoes when it did not declare (`transport.rs:615-637`).
 - **Per-connection degrade precedents**:
-  - live annotations are left out unless declared (`mousse-spaces/src/dispatch/live.rs:371`, `:436-447`);
   - the bot `mentions` rows had fields of their own for each feature (7 to 11). Since `message-changes-v1` a row
     holds the question as a whole message, and a bot that does not declare that name cannot sign in (README, "A
     bot answers the question as it stands");
-  - history rows: 5 the extension, 6 the long body, 7 the files record. A page is cut so its rows fit one reply
-    frame, always keeping its first row (`wire::row_fits`);
   - `max_read` is stripped without `read-sync` (`dispatch.rs:1192`);
-  - a retention floor without `retention-floor` gets `update_required` (`dispatch.rs:1583`);
   - large rosters page, or get `update_required` (`dispatch.rs:1221`).
 - **Parts precedent**: `large-commands` + `command.part` {digest, offset, ≤12 KiB}, then `command` {digest}. The
   server checks offset continuity and SHA-256, and uses an upload once (`dispatch.rs:509-566`; client
@@ -254,8 +250,10 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
   - 10 declared today (`spaces-client/src/transport.rs:573-588`).
   - 4 from this plan: `unbounded-v1`, `parts-v1` (was `long-body-v1`), `sealed-unbounded-v1`, `sealed-long-v1`.
   - `device-request-pages` (store PR #165).
-  - 1 watch-changes feature (being designed).
+  - 1 watch-changes feature.
   - `files-v1` and `reactions-v1` (#166).
+  - `message-changes-v1` replaced five of them: `retention-floor`, `live-annotations`, `watch-resume`, the
+    watch-changes feature and `reactions-v1`. Clients declare 13 names since.
   - `account-devices` (#156, `docs/groups-account-devices.md`).
 - **Rule: one `hello` with every name; 16 only to a server that refused them.**
   - **Relaxed bound ships first.** The first server release that adds any new name also replaces the 16-name
@@ -264,14 +262,12 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
   - **First `hello` of a connection:** every name, today's 10 and then new names in this fixed priority order:
     1. `unbounded-v1`
     2. `device-request-pages`
-    3. the watch-changes feature
-    4. `parts-v1` (the place reserved for `long-body-v1`)
-    5. `files-v1`
-    6. `reactions-v1`
-    7. `account-devices`
-    8. `message-changes-v1`
-    9. `sealed-unbounded-v1`
-    10. `sealed-long-v1`
+    3. `files-v1`
+    4. `account-devices`
+    5. `parts-v1` (the place reserved for `long-body-v1`)
+    6. `message-changes-v1`
+    7. `sealed-unbounded-v1`
+    8. `sealed-long-v1`
   - **Refused:** a server older than `hello-names-v1` refuses that `hello`. The client then sends the first 16 names,
     and to one that refuses these too, none. Which of the two a server took is remembered for a while by its address
     and signing key, only once its signed challenge and the login both verified, and not when it echoed

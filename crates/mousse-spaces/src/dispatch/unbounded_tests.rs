@@ -1,9 +1,12 @@
 //! Stage W mentions on the wire (`docs/groups-wire-caps.md`, sections 3-5):
 //! `unbounded-v1` is echoed only by a server that turns it on, and the mentions
-//! extension is accepted and served only on a connection that negotiated it.
+//! extension is accepted only on a connection that negotiated it.
 use super::*;
 use spaces_core::wire::{
-    bytes, mentions, mentions::Mentions, pack, Challenge, Fields, Login, Message, Meta, Value,
+    bytes, mentions,
+    mentions::Mentions,
+    messages::{List, Listing, LIST},
+    pack, Challenge, Fields, Login, Message, Meta,
 };
 use spaces_store::Service;
 
@@ -73,23 +76,13 @@ fn error(reply: &Frame) -> Option<String> {
     (reply.kind == "error").then(|| Fields::decode(&reply.body).unwrap().text(1).unwrap())
 }
 
-/// Field numbers of a CBOR map.
-fn keys(v: &Value) -> Vec<u64> {
-    let Map(fields) = v else { panic!("not a map") };
-    fields.iter().map(|(k, _)| *k).collect()
-}
-
 impl Fixture {
     /// A signed-in connection of device `n` (a bot when `bot`), declaring
-    /// `unbounded-v1` (and live annotations) when `declare`. Returns it with
-    /// the server's echo.
+    /// `unbounded-v1` when `declare`. Returns it with the server's echo.
     fn connect(&self, n: u8, declare: bool) -> (State, Vec<String>) {
         let mut state = State::New;
         let mut hello = vec![(1, bytes(&[9; 32])), (2, Array(vec![Uint(1)]))];
-        let mut declared = vec![
-            Text(wire::FEATURE_CHANGES.into()),
-            Text(wire::FEATURE_LIVE_ANNOTATIONS.into()),
-        ];
+        let mut declared = vec![Text(wire::FEATURE_CHANGES.into())];
         if declare {
             declared.push(Text(wire::FEATURE_UNBOUNDED.into()));
         }
@@ -162,13 +155,6 @@ impl Fixture {
         ]);
         self.ask(state, "send", body)
     }
-
-    fn history_rows(&self, state: &mut State) -> Vec<Value> {
-        let body = pack(vec![(1, bytes(&self.general)), (3, Uint(12))]);
-        let reply = self.ask(state, "history", body);
-        assert_eq!(reply.kind, "ok", "{:?}", error(&reply));
-        Fields::decode(&reply.body).unwrap().array(1).unwrap()
-    }
 }
 
 #[test]
@@ -191,62 +177,11 @@ fn the_extension_is_refused_without_negotiation() {
         let reply = f.send(&mut state, &f.draft(1));
         assert_eq!(error(&reply).as_deref(), Some("access_denied"));
         let (mut state, _) = f.connect(1, declare);
-        assert!(f.history_rows(&mut state).is_empty());
-    }
-}
-
-/// 40 mentions sent over the wire; each reader gets what its decoder reads:
-/// declared connections the extension (history row field 5), older ones the v1
-/// annotation only.
-#[test]
-fn each_reader_gets_the_extension_only_when_it_declared() {
-    let f = fixture(true, 40);
-    let (mut mina, _) = f.connect(1, true);
-    let d = f.draft(1);
-    let first = f.send(&mut mina, &d);
-    assert_eq!(first.kind, "ok", "{:?}", error(&first));
-    // A retry after a lost reply commits once.
-    let (mut mina, _) = f.connect(1, true);
-    assert_eq!(f.send(&mut mina, &d).body, first.body);
-
-    let rows = f.history_rows(&mut mina);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(keys(&rows[0]), [1, 2, 3, 4, 5]);
-    let (mut old, _) = f.connect(1, false);
-    let rows = f.history_rows(&mut old);
-    assert_eq!(keys(&rows[0]), [1, 2, 3, 4]);
-}
-
-#[test]
-fn live_events_carry_the_extension_only_when_declared() {
-    let f = fixture(true, 40);
-    let (mut mina, _) = f.connect(1, true);
-    assert_eq!(f.send(&mut mina, &f.draft(1)).kind, "ok");
-    for (declare, expected) in [
-        (true, vec![1, 2, 3, 4, 5, 6, 7]),
-        (false, vec![1, 2, 3, 4, 5, 6]),
-    ] {
-        let (mut state, _) = f.connect(1, declare);
-        let body = pack(vec![(
-            1,
-            Array(vec![Map(vec![(1, bytes(&f.general)), (2, Uint(0))])]),
-        )]);
-        let (reply, sub) = f
-            .engine
-            .subscribe(&mut state, frame(4, Some(f.group), "subscribe", body));
-        assert_eq!(reply.kind, "ok", "{:?}", error(&reply));
-        let mut sub = sub.unwrap();
-        let (events, _) = f.engine.events(&state, &mut sub).unwrap();
-        let messages: Vec<Vec<u64>> = events
-            .iter()
-            .filter_map(|(raw, _)| {
-                let event = Frame::decode(raw).unwrap();
-                let fields = mousse_net_core::cbor::decode(&event.body).unwrap();
-                let keys = keys(&fields);
-                let Map(fields) = fields else { unreachable!() };
-                matches!(&fields[0].1, Text(t) if t == "message").then_some(keys)
-            })
-            .collect();
-        assert_eq!(messages, vec![expected], "declared {declare}");
+        let ask = List::newest(f.general, 12).encode();
+        let reply = f.ask(&mut state, LIST, ask);
+        assert!(Listing::decode(Fields::decode(&reply.body).unwrap())
+            .unwrap()
+            .messages
+            .is_empty());
     }
 }

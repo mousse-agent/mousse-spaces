@@ -305,11 +305,11 @@ fn reads(kind: &str) -> bool {
             | "file.read"
             | "group.info"
             | "group.roster"
-            | "history"
             | "log.head"
             | "log.since"
             | wire::messages::GET
             | wire::messages::LIST
+            | wire::messages::REACTIONS
             | "owner.current"
             | "owner.load"
             | "owner.lookup"
@@ -318,7 +318,6 @@ fn reads(kind: &str) -> bool {
             | "private.find"
             | "private.list"
             | "private.open"
-            | "reactions"
             | "right.read"
             | "role.list"
     )
@@ -427,6 +426,6 @@ mod tests {
         ] {
             assert!(!super::reads(kind), "{kind}");
         }
-        assert!(super::reads("history"));
+        assert!(super::reads(spaces_core::wire::messages::LIST));
     }
 }

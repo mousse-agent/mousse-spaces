@@ -2,7 +2,7 @@
 //! a personal bot's rights belong to its owner alone.
 use spaces_core::{
     rights::AnswerRight,
-    wire::{bots::Reply, Action, Mutation},
+    wire::{bots::Reply, messages::List, Action, Mutation, FRAME},
     Command::{Admit, Rename, SaveRole, SetAnswerRight},
     Error::*,
     Id,
@@ -688,7 +688,7 @@ fn a_refused_personal_answer_stores_nothing_and_an_old_version_never_commits() {
         f.store
             .session(f.group, &key(1))
             .unwrap()
-            .history(general, None, 1)
+            .listing(&List::newest(general, 1), FRAME, 1)
             .unwrap()
             .head
     };
@@ -795,7 +795,7 @@ fn a_revoked_owner_device_authorizes_no_more_answers() {
         f.store
             .session(f.group, &key(1))
             .unwrap()
-            .history(general, None, 1)
+            .listing(&List::newest(general, 1), FRAME, 1)
             .unwrap()
             .head
     };

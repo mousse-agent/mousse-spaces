@@ -6,7 +6,8 @@ use spaces_core::{
     wire::{
         body::{lead_in, Body, CONTINUATION},
         files::CHUNK,
-        Hash, Message, MESSAGE,
+        messages::{Content, List},
+        Hash, Message, FRAME, MESSAGE,
     },
     Command,
     Error::*,
@@ -167,12 +168,20 @@ fn a_long_body_round_trips_through_the_store() {
     let ack = g.send(&d, up, t).unwrap();
 
     let owner = g.store.session(g.group, &key(1)).unwrap();
-    let row = owner.history(g.general, None, 12).unwrap().rows.remove(0);
+    let page = owner.listing(&List::newest(g.general, 12), FRAME, now());
+    let row = page.unwrap().messages.remove(0);
     assert_eq!(row.seq, ack.seq);
-    assert_eq!(row.body.as_deref(), Some(d.record.as_slice()));
-    let (m, digest) = Message::verify(&row.signed).unwrap();
+    let Content::Sent {
+        signed,
+        body: record,
+    } = row.content
+    else {
+        panic!("nobody changed it");
+    };
+    assert_eq!(record.as_deref(), Some(d.record.as_slice()));
+    let (m, digest) = Message::verify(&signed).unwrap();
     assert!(m.text.len() <= MESSAGE && m.text.ends_with(CONTINUATION));
-    let rec = Body::verify(row.body.as_ref().unwrap(), &m, digest).unwrap();
+    let rec = Body::verify(&d.record, &m, digest).unwrap();
     let bytes = g.read(&owner, m.id, t).unwrap();
     assert_eq!(rec.check(&m.text, &bytes).unwrap(), body);
 }
@@ -297,7 +306,12 @@ fn a_body_that_does_not_match_commits_nothing() {
         long(&forged, up),
         t
     )));
-    assert!(g.jo().history(g.general, None, 12).unwrap().rows.is_empty());
+    assert!(g
+        .jo()
+        .listing(&List::newest(g.general, 12), FRAME, now())
+        .unwrap()
+        .messages
+        .is_empty());
     // The right upload still works afterwards.
     g.send(&d, up, t).unwrap();
 }

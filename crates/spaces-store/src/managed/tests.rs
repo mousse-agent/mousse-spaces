@@ -1,5 +1,8 @@
 use super::*;
-use spaces_core::Error::{Conflict, Stale};
+use spaces_core::{
+    wire::{messages::List, FRAME},
+    Error::{Conflict, Stale},
+};
 use std::{
     env, fs,
     process::{self, Command},
@@ -1160,7 +1163,7 @@ fn an_opened_file_still_needs_a_current_grant_and_goes_with_its_space() {
     let read = |store: &ManagedStore, grant| -> Result<u64> {
         Ok(store
             .authorized(grant)?
-            .history(created.general, None, 1)?
+            .listing(&List::newest(created.general, 1), FRAME, 1)?
             .head)
     };
     assert_eq!(read(&store, good).unwrap(), 0);

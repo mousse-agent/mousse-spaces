@@ -93,11 +93,8 @@ pub(crate) struct Transport {
     /// The server takes a large signed command in parts.
     pub(crate) large_commands: bool,
     pub(crate) server_live_reauth: bool,
-    pub(crate) server_watch_resume: bool,
     /// The server pages `device.list` requests.
     pub(crate) server_device_request_pages: bool,
-    /// The server tells watches changes from its visibility log.
-    pub(crate) server_watch_changes: bool,
     /// The server keeps roles and answer rights (`roles-v1`).
     pub(crate) server_roles: bool,
     /// The server echoed `unbounded-v1` on this connection: a send may carry
@@ -110,8 +107,6 @@ pub(crate) struct Transport {
     /// PENDING architecture review (D7): the server records a bot's signed
     /// kind (`personal-v0`).
     pub(crate) server_personal: bool,
-    /// The server keeps reactions and sends their live event (`reactions-v1`).
-    pub(crate) server_reactions: bool,
     /// The server keeps files in channel messages (`files-v1`).
     pub(crate) server_files: bool,
     /// The server echoed `parts-v1` (Stage L long bodies).
@@ -628,14 +623,11 @@ impl Transport {
             server_sealed: false,
             server_private_pages: false,
             server_live_reauth: false,
-            server_watch_resume: false,
             server_device_request_pages: false,
-            server_watch_changes: false,
             server_roles: false,
             server_private: false,
             server_owner_stream: false,
             server_personal: false,
-            server_reactions: false,
             server_files: false,
             server_parts: false,
             server_changes: false,
@@ -725,16 +717,13 @@ impl Transport {
         };
         t.server_read_sync = has_feature(spaces_core::wire::FEATURE_READ_SYNC);
         t.server_live_reauth = has_feature(spaces_core::wire::FEATURE_LIVE_REAUTH);
-        t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
         t.server_device_request_pages =
             has_feature(spaces_core::wire::FEATURE_DEVICE_REQUEST_PAGES);
-        t.server_watch_changes = has_feature(spaces_core::wire::FEATURE_WATCH_CHANGES);
         t.server_roles = has_feature(spaces_core::wire::FEATURE_ROLES);
         t.server_private = has_feature(spaces_core::wire::FEATURE_PRIVATE);
         t.server_owner_stream =
             t.server_private && has_feature(spaces_core::wire::owner::FEATURE_OWNER_STREAM);
         t.server_personal = has_feature(spaces_core::wire::FEATURE_PERSONAL);
-        t.server_reactions = has_feature(spaces_core::wire::reactions::FEATURE_REACTIONS);
         t.server_files = has_feature(spaces_core::wire::FEATURE_FILES);
         t.server_parts = has_feature(spaces_core::wire::FEATURE_PARTS);
         t.server_changes = has_feature(spaces_core::wire::FEATURE_CHANGES);
@@ -1212,57 +1201,46 @@ pub(crate) mod names {
     use spaces_core::wire::{self, OLD_HELLO_NAMES};
 
     /// Every name this client declares, in the order the first `hello` of a
-    /// connection carries them. The first ten were declared before
-    /// `hello-names-v1`. A new name joins the end, after these in this order
-    /// (docs/groups-wire-caps.md section 3): `unbounded-v1`,
-    /// `device-request-pages`, the watch-changes feature, `files-v1`,
-    /// `reactions-v1`, `account-devices`, then the names an old server never
-    /// gets ([`ORDER_ALL`]): `parts-v1`, `message-changes-v1`, `long-names-v1` (only for
-    /// a host that opted in, [`ORDER_LONG_NAMES`]), `sealed-unbounded-v1`,
-    /// `sealed-long-v1`. This first list stays within [`OLD_HELLO_NAMES`], so
-    /// today's names reach an old server unchanged.
+    /// connection carries them. A new name joins the end, after these in this
+    /// order (docs/groups-wire-caps.md section 3): `unbounded-v1`,
+    /// `device-request-pages`, `files-v1`, `account-devices`, then the names
+    /// an old server doesn't know ([`ORDER_ALL`]): `parts-v1`,
+    /// `message-changes-v1`, `long-names-v1` (only for a host that opted in,
+    /// [`ORDER_LONG_NAMES`]), `sealed-unbounded-v1`, `sealed-long-v1`. This
+    /// first list stays within [`OLD_HELLO_NAMES`], so today's names reach an
+    /// old server unchanged.
     pub(crate) const ORDER: &[&str] = &[
-        wire::FEATURE_RETENTION_FLOOR,
-        wire::FEATURE_LIVE_ANNOTATIONS,
         wire::FEATURE_DEVICE_ADDED_AT,
         wire::FEATURE_READ_SYNC,
         wire::FEATURE_INACTIVE_BOTS,
         wire::FEATURE_LIVE_REAUTH,
-        wire::FEATURE_WATCH_RESUME,
         wire::FEATURE_ROLES,
         wire::FEATURE_PRIVATE,
         wire::FEATURE_PERSONAL,
         wire::FEATURE_UNBOUNDED,
         wire::FEATURE_DEVICE_REQUEST_PAGES,
-        wire::FEATURE_WATCH_CHANGES,
         wire::FEATURE_FILES,
-        wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
     ];
 
     // A server that takes [`OLD_HELLO_NAMES`] names gets all of [`ORDER`], so
     // none of the first names is ever left out for an old server.
-    const _: () = assert!(ORDER.len() == OLD_HELLO_NAMES && ORDER_ALL.len() == ORDER.len() + 2);
+    const _: () = assert!(ORDER.len() <= OLD_HELLO_NAMES && ORDER_ALL.len() == ORDER.len() + 2);
 
     /// [`ORDER`], `parts-v1` (Stage L long bodies) and `message-changes-v1`:
     /// the names a server with `hello-names-v1` gets. A server older than that
     /// has neither.
     pub(crate) const ORDER_ALL: &[&str] = &[
-        wire::FEATURE_RETENTION_FLOOR,
-        wire::FEATURE_LIVE_ANNOTATIONS,
         wire::FEATURE_DEVICE_ADDED_AT,
         wire::FEATURE_READ_SYNC,
         wire::FEATURE_INACTIVE_BOTS,
         wire::FEATURE_LIVE_REAUTH,
-        wire::FEATURE_WATCH_RESUME,
         wire::FEATURE_ROLES,
         wire::FEATURE_PRIVATE,
         wire::FEATURE_PERSONAL,
         wire::FEATURE_UNBOUNDED,
         wire::FEATURE_DEVICE_REQUEST_PAGES,
-        wire::FEATURE_WATCH_CHANGES,
         wire::FEATURE_FILES,
-        wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
         wire::FEATURE_PARTS,
         wire::FEATURE_CHANGES,
@@ -1270,21 +1248,16 @@ pub(crate) mod names {
 
     /// [`ORDER_ALL`] and `long-names-v1`, for a host that reads long names.
     pub(crate) const ORDER_LONG_NAMES: &[&str] = &[
-        wire::FEATURE_RETENTION_FLOOR,
-        wire::FEATURE_LIVE_ANNOTATIONS,
         wire::FEATURE_DEVICE_ADDED_AT,
         wire::FEATURE_READ_SYNC,
         wire::FEATURE_INACTIVE_BOTS,
         wire::FEATURE_LIVE_REAUTH,
-        wire::FEATURE_WATCH_RESUME,
         wire::FEATURE_ROLES,
         wire::FEATURE_PRIVATE,
         wire::FEATURE_PERSONAL,
         wire::FEATURE_UNBOUNDED,
         wire::FEATURE_DEVICE_REQUEST_PAGES,
-        wire::FEATURE_WATCH_CHANGES,
         wire::FEATURE_FILES,
-        wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
         wire::FEATURE_PARTS,
         wire::FEATURE_CHANGES,
@@ -1294,21 +1267,16 @@ pub(crate) mod names {
     /// [`ORDER_ALL`] and `sealed-unbounded-v1`, for a host that reads sealed
     /// content past the old count caps.
     pub(crate) const ORDER_SEALED: &[&str] = &[
-        wire::FEATURE_RETENTION_FLOOR,
-        wire::FEATURE_LIVE_ANNOTATIONS,
         wire::FEATURE_DEVICE_ADDED_AT,
         wire::FEATURE_READ_SYNC,
         wire::FEATURE_INACTIVE_BOTS,
         wire::FEATURE_LIVE_REAUTH,
-        wire::FEATURE_WATCH_RESUME,
         wire::FEATURE_ROLES,
         wire::FEATURE_PRIVATE,
         wire::FEATURE_PERSONAL,
         wire::FEATURE_UNBOUNDED,
         wire::FEATURE_DEVICE_REQUEST_PAGES,
-        wire::FEATURE_WATCH_CHANGES,
         wire::FEATURE_FILES,
-        wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
         wire::FEATURE_PARTS,
         wire::FEATURE_CHANGES,
@@ -1317,21 +1285,16 @@ pub(crate) mod names {
 
     /// [`ORDER_LONG_NAMES`] and `sealed-unbounded-v1`.
     pub(crate) const ORDER_LONG_SEALED: &[&str] = &[
-        wire::FEATURE_RETENTION_FLOOR,
-        wire::FEATURE_LIVE_ANNOTATIONS,
         wire::FEATURE_DEVICE_ADDED_AT,
         wire::FEATURE_READ_SYNC,
         wire::FEATURE_INACTIVE_BOTS,
         wire::FEATURE_LIVE_REAUTH,
-        wire::FEATURE_WATCH_RESUME,
         wire::FEATURE_ROLES,
         wire::FEATURE_PRIVATE,
         wire::FEATURE_PERSONAL,
         wire::FEATURE_UNBOUNDED,
         wire::FEATURE_DEVICE_REQUEST_PAGES,
-        wire::FEATURE_WATCH_CHANGES,
         wire::FEATURE_FILES,
-        wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
         wire::FEATURE_PARTS,
         wire::FEATURE_CHANGES,
@@ -1716,10 +1679,7 @@ mod tests {
         );
         assert!(!names::ORDER.contains(last));
         assert!(names::ORDER.len() <= spaces_core::wire::OLD_HELLO_NAMES);
-        assert_eq!(
-            &names::ORDER_LONG_NAMES[..spaces_core::wire::OLD_HELLO_NAMES],
-            names::ORDER
-        );
+        assert_eq!(&names::ORDER_LONG_NAMES[..names::ORDER.len()], names::ORDER);
         assert_eq!(names::chosen(false, false), names::ORDER_ALL);
         assert_eq!(names::chosen(true, false), names::ORDER_LONG_NAMES);
     }

@@ -17,7 +17,7 @@ use spaces_core::{
     rights::AnswerRight,
     wire::{
         bots::{Ask, Reply},
-        messages::ROOM,
+        messages::{Content, List, ROOM},
         Challenge, Frame, Login, Message, Meta, Proof,
     },
     Command, Id,
@@ -394,15 +394,17 @@ fn verify(root: &Path, version: i64) -> Result<(), Fail> {
         .ok_or("history")?;
 
     // 2. History.
-    let page = mina.history(general, None, 12).map_err(|_| "history")?;
+    let page = mina
+        .listing(&List::newest(general, 12), ROOM, spaces_client_now())
+        .map_err(|_| "history")?;
     let ids: Vec<(Id, Id)> = page
-        .rows
+        .messages
         .iter()
-        .filter_map(|r| {
-            Message::verify(&r.signed)
-                .ok()
-                .map(|(m, _)| (m.id, m.member))
+        .filter_map(|m| match &m.content {
+            Content::Sent { signed, .. } => Message::verify(signed).ok(),
+            _ => None,
         })
+        .map(|(m, _)| (m.id, m.member))
         .collect();
     for want in [(HISTORY, roster.me), (ASK_JO, jo), (ASK_KIM, kim)] {
         if !ids.contains(&want) {
@@ -487,17 +489,10 @@ fn verify(root: &Path, version: i64) -> Result<(), Fail> {
         return Err("stale");
     }
     // Neither refused reply was kept; the allowed one is there once.
-    let page = mina.history(general, None, 12).map_err(|_| "persist")?;
-    let count = |id: Id| {
-        page.rows
-            .iter()
-            .filter(|r| {
-                Message::verify(&r.signed)
-                    .map(|(m, _)| m.id == id)
-                    .unwrap_or(false)
-            })
-            .count()
-    };
+    let page = mina
+        .listing(&List::newest(general, 12), ROOM, spaces_client_now())
+        .map_err(|_| "persist")?;
+    let count = |id: Id| page.messages.iter().filter(|m| m.id == id).count();
     if count(REPLY_JO) != 1 || count(REPLY_KIM) != 0 || count(PENDING) != 0 {
         return Err("persist");
     }

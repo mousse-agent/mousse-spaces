@@ -328,11 +328,15 @@ fn a_bot_reads_and_posts_only_in_its_channels() {
     let (raw, _) = a.reply(BUILD, a.build, a.design, 6, vec![]);
     assert!(denied(a.person(JO).send(&raw, 1)));
     // A bot's reply is marked as one in the history people read.
-    let page = a.person(MINA).history(a.design, None, 12).unwrap();
-    let (latest, digest) = Message::verify(&page.rows[0].signed).unwrap();
-    let meta = Meta::verify(page.rows[0].meta.as_ref().unwrap(), &latest, digest).unwrap();
-    assert_eq!(meta.bot, Some(a.build));
-    assert!(page.rows[1].meta.is_none());
+    let page = a
+        .person(MINA)
+        .listing(&List::newest(a.design, 12), ROOM, 1)
+        .unwrap();
+    let [.., before, latest] = &page.messages[..] else {
+        panic!("two messages");
+    };
+    assert_eq!(by(latest), Some(a.build));
+    assert!(before.meta.is_none());
 }
 
 #[test]
@@ -385,9 +389,9 @@ fn a_bots_mention_of_another_bot_invokes_it_under_the_persons_message() {
     assert_eq!(a.asks(BUILD), [(1, None, true)]);
     assert_eq!(
         a.person(MINA)
-            .history(a.general, None, 12)
+            .listing(&List::newest(a.general, 12), ROOM, 1)
             .unwrap()
-            .rows
+            .messages
             .len(),
         4
     );
@@ -554,8 +558,11 @@ fn a_send_over_the_old_annotation_bounds_is_refused_as_before() {
         let meta = annotation(&raw, BUILD, &mentions, Some(a.build));
         assert!(denied(build.reply(&raw, &meta, 1)));
     }
-    let page = a.person(MINA).history(a.general, None, 12).unwrap();
-    assert_eq!(page.rows.len(), 1);
+    let page = a
+        .person(MINA)
+        .listing(&List::newest(a.general, 12), ROOM, 1)
+        .unwrap();
+    assert_eq!(page.messages.len(), 1);
     assert_eq!(build.asked().len(), 1);
 }
 
@@ -604,13 +611,15 @@ fn clients_from_before_relaxed_readers_read_every_annotation_a_server_stores() {
     assert!(old_reader(&raw, &over).is_none());
     // Every history row decodes as before, and authorship reaches the old
     // reader.
-    let page = a.person(MINA).history(a.general, None, 12).unwrap();
-    assert_eq!(page.rows.len(), 2);
-    for row in &page.rows {
-        let (seen, bot) = old_reader(&row.signed, row.meta.as_ref().unwrap()).unwrap();
+    let page = a
+        .person(MINA)
+        .listing(&List::newest(a.general, 12), ROOM, 1)
+        .unwrap();
+    assert_eq!(page.messages.len(), 2);
+    for row in &page.messages {
+        let (seen, bot) = old_reader(signed(row), row.meta.as_ref().unwrap()).unwrap();
         assert_eq!(seen, mentions);
-        let by_bot = Message::verify(&row.signed).unwrap().0.id == [2; 16];
-        assert_eq!(bot, by_bot.then_some(a.build));
+        assert_eq!(bot, (row.id == [2; 16]).then_some(a.build));
     }
 }
 
@@ -650,9 +659,9 @@ fn retention_can_delete_messages_with_mentions_and_replies() {
     assert!(build.asked().is_empty());
     assert!(a
         .person(MINA)
-        .history(a.general, None, 12)
+        .listing(&List::newest(a.general, 12), ROOM, 1)
         .unwrap()
-        .rows
+        .messages
         .is_empty());
 }
 
@@ -708,11 +717,18 @@ fn an_annotated_retry_is_judged_the_same_once_the_message_expired() {
         ..a.message(JO, a.general, 2)
     };
     jo.send(&next.signed(&key(JO)).unwrap(), later).unwrap();
-    let page = jo.history_at(a.general, None, 12, later).unwrap();
-    assert_eq!((page.rows.len(), page.floor), (1, 1));
+    let page = jo
+        .listing(&List::newest(a.general, 12), ROOM, later)
+        .unwrap();
+    assert_eq!((page.messages.len(), page.floor), (1, 1));
     assert_eq!(jo.send_with(&raw, meta.as_deref(), later).unwrap(), ack);
     assert!(conflict(jo.send_with(&raw, None, later)));
-    assert_eq!(jo.history_at(a.general, None, 12, later).unwrap().head, 2);
+    assert_eq!(
+        jo.listing(&List::newest(a.general, 12), ROOM, later)
+            .unwrap()
+            .head,
+        2
+    );
 }
 
 #[test]
@@ -769,9 +785,9 @@ fn a_purged_reply_is_still_reported_as_committed() {
     assert_eq!(answer(&build, reply, 9).unwrap(), ack);
     assert!(a
         .person(MINA)
-        .history(a.general, None, 12)
+        .listing(&List::newest(a.general, 12), ROOM, 1)
         .unwrap()
-        .rows
+        .messages
         .is_empty());
 }
 
@@ -1182,12 +1198,17 @@ fn a_non_editor_runner_and_a_demoted_editor_see_no_holders() {
 const CALC: u8 = 12;
 const KAI: u8 = 3;
 
+/// A message as it was sent.
+fn signed(m: &Current) -> &[u8] {
+    match &m.content {
+        Content::Sent { signed, .. } => signed,
+        _ => panic!("nobody changed it"),
+    }
+}
+
 /// The bot that wrote a message.
 fn by(m: &Current) -> Option<Id> {
-    let Content::Sent { signed, .. } = &m.content else {
-        panic!("a bot's words don't change");
-    };
-    let (message, digest) = Message::verify(signed).unwrap();
+    let (message, digest) = Message::verify(signed(m)).unwrap();
     let meta = Meta::verify(m.meta.as_ref()?, &message, digest).unwrap();
     meta.bot
 }
@@ -1273,12 +1294,12 @@ impl Atlas {
     }
     /// The bots a stored message's signed annotation names.
     fn named(&self, channel: Id, id: u8) -> Vec<Id> {
-        let rows = self.person(MINA).history(channel, None, 12).unwrap().rows;
-        let row = rows
-            .iter()
-            .find(|r| Message::verify(&r.signed).unwrap().0.id == [id; 16])
-            .unwrap();
-        let (m, digest) = Message::verify(&row.signed).unwrap();
+        let page = self
+            .person(MINA)
+            .listing(&List::newest(channel, 12), ROOM, 1);
+        let page = page.unwrap().messages.into_iter();
+        let row = page.clone().find(|m| m.id == [id; 16]).unwrap();
+        let (m, digest) = Message::verify(signed(&row)).unwrap();
         Meta::verify(row.meta.as_ref().unwrap(), &m, digest)
             .unwrap()
             .mentions
@@ -1811,8 +1832,8 @@ fn a_bot_reads_the_files_of_the_message_that_mentions_it_and_no_others() {
     let records: Vec<_> = seen.iter().map(|m| m.files.as_deref()).collect();
     assert_eq!(records, [Some(&asked[..]), None]);
     // History rows carry each record; a person reads both files.
-    let page = jo.history(a.design, None, 12).unwrap();
-    assert!(page.rows.iter().all(|r| r.files.is_some()));
+    let page = jo.listing(&List::newest(a.design, 12), ROOM, 1).unwrap();
+    assert!(page.messages.iter().all(|r| r.files.is_some()));
     assert!(jo.file_read(a.design, [21; 16], 0, 0, now).is_ok());
 }
 

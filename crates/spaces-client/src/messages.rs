@@ -391,6 +391,9 @@ pub(crate) async fn by_id(
     }
 }
 
+/// Most parts read of one message's reactions, also when it changes meanwhile.
+const PARTS: usize = 1024;
+
 /// The words of a message, read over `t` if they are long.
 pub(crate) async fn words(t: &mut Transport, post: &Post) -> Result<String> {
     let Ok(said) = &post.said else {
@@ -472,10 +475,35 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         self.read_reactions(post).await
     }
 
+    /// Who reacted to a message, however many. A message that changes between
+    /// two parts is read again from the start.
+    async fn reactions(&mut self, channel: Id, message: Id) -> Result<wire::Reactions> {
+        let (mut all, mut clock) = (wire::Reactions::new(), None);
+        for _ in 0..PARTS {
+            let known = all.iter().map(|(_, who)| who.len() as u64).sum();
+            let ask = wire::reactions(channel, message, known);
+            let part = wire::Reacted::decode(self.ask(wire::REACTIONS, ask).await?)?;
+            if clock.replace(part.clock).is_some_and(|c| c != part.clock) {
+                (all, clock) = (Vec::new(), None);
+                continue;
+            }
+            for (emoji, who) in part.reactions {
+                ensure(valid_emoji(&emoji))?;
+                match all.last_mut() {
+                    Some((last, people)) if *last == emoji => people.extend(who),
+                    _ => all.push((emoji, who)),
+                }
+            }
+            if !part.more {
+                return Ok(all);
+            }
+        }
+        Err(Error::Busy)
+    }
+
     async fn read_reactions(&mut self, post: &mut Post) -> Result<()> {
         if post.partial.reactions {
-            let found = self.reactions(post.channel, &[post.id()]).await?.pop();
-            post.reactions = found.map_or_else(Vec::new, |entry| entry.reactions);
+            post.reactions = self.reactions(post.channel, post.id()).await?;
             post.partial.reactions = false;
         }
         Ok(())

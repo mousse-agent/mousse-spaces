@@ -3,7 +3,7 @@
 use crate::{Error::Policy, Service, Session, SoftwareKey};
 use spaces_core::{
     wire::{
-        messages::{Current, Outcome},
+        messages::{Current, Outcome, Reacted, Reactions, ROOM},
         Message,
     },
     Command::{self, *},
@@ -111,11 +111,6 @@ fn read(s: &Session<'_>, channel: Id, m: Id, t: u64) -> Current {
     got.messages.into_iter().next().expect("it is still kept")
 }
 
-fn version(s: &Session<'_>, channel: Id, m: Id, t: u64) -> u64 {
-    let rows = s.reaction_rows(channel, m, 0, 1, t).unwrap();
-    rows.expect("it is still kept").version
-}
-
 #[test]
 fn a_person_has_several_emojis_and_each_goes_on_and_off_by_itself() {
     let a = atlas();
@@ -133,7 +128,7 @@ fn a_person_has_several_emojis_and_each_goes_on_and_off_by_itself() {
         clock = r.clock;
     }
     let r = read(&mina, a.general, m, t);
-    let all: Vec<(String, Vec<Id>)> = vec![
+    let all: Reactions = vec![
         ("👍".into(), vec![a.jo]),
         ("🎉".into(), vec![a.jo, a.owner]),
         ("👀".into(), vec![a.jo]),
@@ -147,7 +142,7 @@ fn a_person_has_several_emojis_and_each_goes_on_and_off_by_itself() {
 
     let off = react(&jo, "🎉", false);
     assert!(off.clock > r.clock);
-    let left: Vec<(String, Vec<Id>)> = vec![
+    let left: Reactions = vec![
         ("👍".into(), vec![a.jo]),
         ("👀".into(), vec![a.jo]),
         ("🎉".into(), vec![a.owner]),
@@ -170,12 +165,12 @@ fn nobody_reacts_to_what_is_gone_or_in_a_channel_they_cannot_read() {
                 removed: false
             }
         );
-        let rows = mina.reaction_rows(a.general, message, 0, 5, t);
-        assert_eq!(rows.unwrap(), None);
+        let none = mina.reactions(a.general, message, 0, ROOM, t).unwrap();
+        assert_eq!(none, Reacted::default());
     }
     let denied = jo.react(plans, elsewhere, "👍", true, t);
     assert!(matches!(denied, Err(Policy(Denied))));
-    let denied = jo.reaction_rows(plans, elsewhere, 0, 5, t);
+    let denied = jo.reactions(plans, elsewhere, 0, ROOM, t);
     assert!(matches!(denied, Err(Policy(Denied))));
 }
 
@@ -264,20 +259,8 @@ fn an_expired_message_is_gone_with_its_reactions() {
         }
     );
 
-    // The purge deletes its rows and version with it.
+    // The purge deletes its rows with it.
     a.apply(SetRetention { days: 1, now: t });
-    let left: (i64, i64) = a
-        .store
-        .with(a.group, |db| {
-            Ok(db.query_row(
-                "SELECT (SELECT count(*) FROM reactions WHERE message_id=?1),
-                        (SELECT count(*) FROM reaction_versions WHERE message_id=?1)",
-                [old],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(left, (0, 0));
     assert_eq!(a.rows(a.jo), 1);
 }
 
@@ -308,90 +291,6 @@ fn a_full_or_read_only_group_still_takes_reactions() {
     one(jo.react(a.general, m, "👍", false, t).unwrap());
     let r = one(jo.react(a.general, m, "👀", true, t).unwrap());
     assert_eq!(r.reactions.len(), 2);
-}
-
-#[test]
-fn the_version_stays_after_the_last_reaction_goes_and_after_reopening() {
-    let root = tempfile::tempdir().unwrap();
-    let t = now();
-    let (group, general, m) = {
-        let mut store = Service::open(root.path()).unwrap();
-        let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
-        let raw = Message {
-            group: g.group,
-            channel: g.general,
-            member: g.owner,
-            author: key(1).public_key(),
-            id: [10; 16],
-            created: t,
-            text: "Hej".into(),
-        }
-        .signed(&key(1))
-        .unwrap();
-        let mina = store.session(g.group, &key(1)).unwrap();
-        mina.send(&raw, t).unwrap();
-        let m = [10; 16];
-        one(mina.react(g.general, m, "👍", true, t).unwrap());
-        one(mina.react(g.general, m, "👍", false, t).unwrap());
-        assert_eq!(version(&mina, g.general, m, t), 2);
-        (g.group, g.general, m)
-    };
-    let store = Service::open(root.path()).unwrap();
-    let mina = store.session(group, &key(1)).unwrap();
-    assert_eq!(version(&mina, general, m, t), 2);
-}
-
-#[test]
-fn every_change_gets_a_later_sequence_for_live_delivery() {
-    let a = atlas();
-    let t = now();
-    let plans = a.apply(Create(a.room(vec![a.owner, a.jo])));
-    let m = a.post(a.general, 10, t);
-    let p = a.post(plans, 11, t);
-    let (mina, jo) = (a.person(1), a.person(2));
-    assert_eq!(mina.reaction_head().unwrap(), 0);
-    let start = mina.reaction_head().unwrap();
-    one(jo.react(a.general, m, "👍", true, t).unwrap());
-    one(jo.react(plans, p, "👍", true, t).unwrap());
-    // A repeated write is no change.
-    one(jo.react(a.general, m, "👍", true, t).unwrap());
-    let both = [a.general, plans];
-    let seen = mina.reaction_changes(&both, start, 10).unwrap();
-    assert_eq!(seen, vec![(a.general, m, 1, 1), (plans, p, 1, 2)]);
-    // Only the asked channels, only after the cursor, at most `limit`.
-    assert_eq!(mina.reaction_changes(&[plans], start, 10).unwrap().len(), 1);
-    assert_eq!(
-        mina.reaction_changes(&both, 1, 10).unwrap(),
-        vec![(plans, p, 1, 2)]
-    );
-    assert_eq!(mina.reaction_changes(&both, start, 1).unwrap().len(), 1);
-
-    // Jo leaves the channel: the removal is a change too.
-    a.apply(Update(plans, a.room(vec![a.owner])));
-    assert_eq!(
-        mina.reaction_changes(&both, 2, 10).unwrap(),
-        vec![(plans, p, 2, 3)]
-    );
-    // And Jo can no longer ask about it.
-    assert!(matches!(
-        jo.reaction_changes(&both, 0, 10),
-        Err(Policy(Denied))
-    ));
-
-    // A purged message takes its row, but the sequence never goes back.
-    a.apply(SetRetention {
-        days: 1,
-        now: t + 3 * DAY,
-    });
-    assert_eq!(mina.reaction_head().unwrap(), 3);
-    let fresh = a.post(a.general, 12, t + 3 * DAY);
-    one(mina
-        .react(a.general, fresh, "🎉", true, t + 3 * DAY)
-        .unwrap());
-    assert_eq!(
-        mina.reaction_changes(&both, 3, 10).unwrap(),
-        vec![(a.general, fresh, 1, 4)]
-    );
 }
 
 fn cleanups() -> u32 {
@@ -468,24 +367,6 @@ fn cleanup_looks_reactions_up_by_member_never_scans_them() {
     );
 }
 
-#[test]
-fn rows_page_in_the_same_order_as_a_whole_read() {
-    let a = atlas();
-    let t = now();
-    let m = a.post(a.general, 10, t);
-    one(a.person(2).react(a.general, m, "👍", true, t).unwrap());
-    one(a.person(1).react(a.general, m, "🎉", true, t).unwrap());
-    let mina = a.person(1);
-    let first = mina.reaction_rows(a.general, m, 0, 1, t).unwrap().unwrap();
-    assert_eq!((first.version, first.rows.len(), first.more), (2, 1, true));
-    let rest = mina.reaction_rows(a.general, m, 1, 5, t).unwrap().unwrap();
-    assert_eq!((rest.rows.len(), rest.more), (1, false));
-    let mut rows = first.rows;
-    rows.extend(rest.rows);
-    let whole = read(&mina, a.general, m, t);
-    assert_eq!(super::group_rows(rows), whole.reactions);
-}
-
 /// What the store must return, kept the simple way: live rows in the order
 /// they were made. One put on again after it was off counts from then.
 #[derive(Default)]
@@ -502,8 +383,8 @@ impl Model {
     }
 
     /// Emojis by first reaction, people by reaction time.
-    fn expected(&self) -> Vec<(String, Vec<Id>)> {
-        let mut out: Vec<(String, Vec<Id>)> = Vec::new();
+    fn expected(&self) -> Reactions {
+        let mut out: Reactions = Vec::new();
         for (member, emoji) in &self.0 {
             match out.iter_mut().find(|(e, _)| e == emoji) {
                 Some((_, people)) => people.push(*member),
@@ -514,19 +395,26 @@ impl Model {
     }
 }
 
-/// The whole message and the paged rows of `m` both have `expected`.
-fn agrees(s: &Session<'_>, channel: Id, m: Id, t: u64, page: u64, expected: &[(String, Vec<Id>)]) {
-    assert_eq!(read(s, channel, m, t).reactions, expected);
-    let (mut rows, mut skip) = (Vec::new(), 0);
+/// The whole message has `expected`, and so have its parts with about `page`
+/// people each.
+fn agrees(s: &Session<'_>, channel: Id, m: Id, t: u64, page: u64, expected: &Reactions) {
+    assert_eq!(read(s, channel, m, t).reactions, *expected);
+    let (mut all, mut skip) = (Reactions::new(), 0);
     loop {
-        let part = s.reaction_rows(channel, m, skip, page, t).unwrap().unwrap();
-        skip += part.rows.len() as u64;
-        rows.extend(part.rows);
+        let room = 32 + 17 * usize::try_from(page).unwrap();
+        let part = s.reactions(channel, m, skip, room, t).unwrap();
+        for (emoji, who) in part.reactions {
+            skip += who.len() as u64;
+            match all.last_mut() {
+                Some((last, people)) if *last == emoji => people.extend(who),
+                _ => all.push((emoji, who)),
+            }
+        }
         if !part.more {
             break;
         }
     }
-    assert_eq!(super::group_rows(rows), expected);
+    assert_eq!(all, *expected);
 }
 
 #[test]
@@ -633,7 +521,7 @@ fn many_reactors_read_in_one_pass_and_in_order() {
         .store
         .with(a.group, |db| {
             let mut q = db.prepare(&format!("EXPLAIN QUERY PLAN {}", super::ROWS_IN_ORDER))?;
-            let rows = q.query_map(rusqlite::params![m, 0, -1], |r| r.get::<_, String>(3))?;
+            let rows = q.query_map([m], |r| r.get::<_, String>(3))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .unwrap();

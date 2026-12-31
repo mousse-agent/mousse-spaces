@@ -225,6 +225,12 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
     };
     let g = Group::open(&old);
     let jo = g.person(JO);
+    // The tables that others replaced are gone.
+    let replaced = "SELECT count(*) FROM sqlite_schema WHERE type='table'
+        AND (name GLOB 'older_*' OR name IN ('bot_asks','member_reads','purged_file_records',
+            'reaction_clock','reaction_versions','usage_total'))";
+    let left: u32 = old.db().query_row(replaced, [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
 
     // Every message, with its number, its files and its reactions.
     let page = g.page(g.general);
@@ -292,7 +298,10 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
     assert_eq!(feed(NOTES).head, u64::from(old_head));
 
     // Jo's read place, the file Mina hadn't sent yet, and the private reply.
-    assert_eq!(jo.read_positions(&[g.general]).unwrap().1, [7]);
+    assert_eq!(
+        jo.channel_info(g.general).unwrap().summary.max_read,
+        Some(7)
+    );
     assert_eq!(jo.unread_counts(&[(g.general, 7)]).unwrap(), [1]);
     let half = b"not sent yet";
     let again = g

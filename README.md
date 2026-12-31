@@ -410,10 +410,7 @@ the device can sign, and go when it is revoked or its member removed.
 Save each `Draft` to a new file in a private profile outbox before calling
 `transmit`. After an uncertain result, open a fresh session, load the same
 file and retry. Remove the file only after matching the acknowledgement.
-The application owns outbox ordering and cleanup. History returns up to 12
-newest signed messages, newest first. Pass the oldest returned sequence as
-the exclusive boundary for the next page. Only plain text up to 16 KiB is
-supported. No edits, replies, mentions, subscriptions, search or retention.
+The application owns outbox ordering and cleanup.
 
 Requests for one Group take turns in arrival order. A command waits for older
 replies in that Group to go out. A request waiting for its turn occupies no
@@ -484,24 +481,9 @@ contiguous prefix of each channel by sequence, so a later message never
 expires before an earlier one even if the clock stepped back. Expired
 messages are purged on the change and on each send. A purged message keeps a
 tombstone of its ID and digest, so a retried draft returns its original
-receipt, and its sequence number is never reused. `history` field 5 and a
+receipt, and its sequence number is never reused. Every page of messages and a
 channel summary's field 5 carry the floor: the last purged or hidden
-sequence. A client declares support in `hello` field 3 with the feature name
-`retention-floor`; one that does not gets `update_required` for a page that
-starts after a floor. A live subscription whose cursor is before the floor
-first gets a `floor` event `{1:"floor", 2:channelId, 3:seq}`; one that did
-not declare the feature is closed with reason `update_required`. A server
-from before this feature refuses `hello` field 3 with `access_denied`; the
-client then retries once without it. Only when that retry's signed challenge
-and login verify does it skip field 3 for that address and server key, and
-only for ten minutes (`set_feature_probe_interval`), so a server upgraded in
-place regains the feature.
-
-A client that also declares `live-annotations` in `hello` field 3 receives
-optional signed message annotations in field 6 of live `message` events (the
-same signed annotation record carried in `history` row field 4). Clients that
-do not declare `live-annotations` receive the five-field `message` event
-unchanged.
+sequence. A watch tells when it moves.
 
 ### Mentions past 32 (`unbounded-v1`, Stage W)
 
@@ -525,8 +507,7 @@ once per message. Digests are of the signed records, not of their envelopes.
 - `send` field 5 (person or bot) carries the extension, accepted only on a
   connection that declared the feature to a server that echoed it. Clients
   refuse such a draft locally (`update_required`) on any other connection.
-- Declared connections receive it in `history` row field 5 and live `message`
-  event field 7. Others get the annotation only.
+- Readers get one list of everybody a message names (`message.list`, below).
 - The server keeps the identity of every message that has a record beside it,
   over all of its records (`message_identity`). A retry that adds, drops or
   changes one is `id_conflict`, also after the message expired or was removed.
@@ -569,6 +550,7 @@ without it reports `server_update_required`.
 | `message.list` | A page of a channel's main list or of the replies to one message: the newest, before or after a number, or around a message. It says which numbers it covers, so a message missing in between is gone. |
 | `message.get` | Up to 64 messages by their IDs. |
 | `message.change` | Takes a signed change, with the new words. The reply is the message as it stands then: saved, changed by somebody faster, or gone. |
+| `message.reactions` | Who reacted to one message, in parts, when they are too many to come with it. |
 | `react` | Puts one emoji of this member on a message, or takes it off. Their other emojis stay. The reply is the same as to a change. |
 | `message.watch` | New and changed messages of the named channels, from where the device left off or from now. |
 

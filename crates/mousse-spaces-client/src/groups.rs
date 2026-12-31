@@ -1194,8 +1194,6 @@ impl Watch {
                         "place":hex::encode(place.encode())
                     }));
                 }
-                // Only an older subscription gets these.
-                _ => {}
             }
         }
     }

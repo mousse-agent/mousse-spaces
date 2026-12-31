@@ -2,16 +2,12 @@
 //! (owner decision D1 in `docs/groups-files-reactions.md`): no signature,
 //! the server decides who may read and so who may react.
 //!
-//! A trigger drops a message's reactions and version with the message, and
+//! A trigger drops a message's reactions with the message, and
 //! [`forget_member`] and [`forget_left_channel`] drop those of people who can
-//! no longer read the channel, where access changes. Both tables are counted
-//! in usage, for reporting only: no reaction is ever refused for `max_bytes`
-//! or `read_only`.
-//!
-//! A message's version row stays while the message exists, also after its
-//! last reaction goes: it reads back as that version with no reactions.
-//! Version 0 only means nobody ever reacted. It goes with the message.
-use crate::{current, retention, Connection, Id, Principal, Result, Session};
+//! no longer read the channel, where access changes. They are counted in
+//! usage, for reporting only: no reaction is ever refused for `max_bytes` or
+//! `read_only`.
+use crate::{current, retention, stream, Connection, Id, Principal, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use spaces_core::{wire::messages::Outcome, Error::Denied};
 
@@ -48,79 +44,27 @@ fn removed(db: &Connection, channel: Id, message: Id, floor: u64) -> Result<Opti
 /// reactions even if the clock stepped back, and each emoji's rows stay
 /// together. Each emoji's first row is found once, not once per row, so a
 /// message with many reactors reads in one pass: a search by the primary
-/// key, one grouping, one sort. Parameters: message, skip, take.
+/// key, one grouping, one sort.
 pub(crate) const ROWS_IN_ORDER: &str = "WITH firsts(emoji,first) AS (
         SELECT emoji,min(rowid) FROM reactions WHERE message_id=?1 GROUP BY emoji
      )
      SELECT r.emoji,r.member_id FROM reactions r JOIN firsts f ON f.emoji=r.emoji
      WHERE r.message_id=?1
-     ORDER BY f.first,r.rowid
-     LIMIT ?3 OFFSET ?2";
+     ORDER BY f.first,r.rowid";
 
-/// The version of `message` and its reaction rows in order, from row
-/// `skip` on, at most `take` of them (all when `None`).
-fn read_rows(
-    db: &Connection,
-    message: Id,
-    skip: u64,
-    take: Option<u64>,
-) -> Result<(u64, Vec<(String, Id)>)> {
-    let version: Option<i64> = db
-        .query_row(
-            "SELECT version FROM reaction_versions WHERE message_id=?",
-            [message],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let version = version
-        .map_or(Ok(0), u64::try_from)
-        .map_err(|_| crate::Error::Invalid)?;
-    let bound = |n: u64| i64::try_from(n).map_err(|_| crate::Error::Invalid);
-    let (skip, take) = (bound(skip)?, take.map(bound).transpose()?.unwrap_or(-1));
-    let mut q = db.prepare(ROWS_IN_ORDER)?;
-    let rows = q.query_map(rusqlite::params![message, skip, take], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Id>(1)?))
-    })?;
-    Ok((version, rows.collect::<rusqlite::Result<_>>()?))
-}
-
-/// Rows of one message grouped by emoji, in order.
-pub fn group_rows(rows: Vec<(String, Id)>) -> Vec<(String, Vec<Id>)> {
+/// The reactions of `message`, whole.
+pub(crate) fn of(db: &Connection, message: Id) -> Result<Vec<(String, Vec<Id>)>> {
+    let mut q = db.prepare_cached(ROWS_IN_ORDER)?;
+    let mut rows = q.query([message])?;
     let mut out: Vec<(String, Vec<Id>)> = Vec::new();
-    for (emoji, member) in rows {
+    while let Some(row) = rows.next()? {
+        let (emoji, member) = (row.get(0)?, row.get(1)?);
         match out.last_mut() {
             Some((last, members)) if *last == emoji => members.push(member),
             _ => out.push((emoji, vec![member])),
         }
     }
-    out
-}
-
-/// The reactions of `message`, whole.
-pub(crate) fn of(db: &Connection, message: Id) -> Result<Vec<(String, Vec<Id>)>> {
-    Ok(group_rows(read_rows(db, message, 0, None)?.1))
-}
-
-/// Part of one message's reactions, for a reply that pages: its version and
-/// rows `skip..skip+take` in order, with whether more follow.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RowPage {
-    pub version: u64,
-    pub rows: Vec<(String, Id)>,
-    pub more: bool,
-}
-
-/// Raise the version of `message`, creating it at 1, and stamp it for live
-/// delivery.
-fn bump(db: &Connection, message: Id) -> Result<()> {
-    db.execute("UPDATE reaction_clock SET seq=seq+1", [])?;
-    db.execute(
-        "INSERT INTO reaction_versions
-         SELECT ?,1,seq FROM reaction_clock WHERE true
-         ON CONFLICT(message_id) DO UPDATE SET version=version+1,changed=excluded.changed",
-        [message],
-    )?;
-    crate::stream::stamp(db, message)
+    Ok(out)
 }
 
 /// One member's reactions, by the member index.
@@ -136,8 +80,8 @@ thread_local! {
     pub(crate) static CLEANUPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Drop `member`'s reactions on the messages `sql` finds for them and raise
-/// those messages' versions. Indexed by member: never a whole-table scan.
+/// Drop `member`'s reactions on the messages `sql` finds for them, which
+/// changes those messages. Indexed by member: never a whole-table scan.
 fn forget(db: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<()> {
     #[cfg(test)]
     CLEANUPS.with(|c| c.set(c.get() + 1));
@@ -152,7 +96,7 @@ fn forget(db: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<(
             "DELETE FROM reactions WHERE message_id=?1 AND member_id=?2",
             rusqlite::params![message, member],
         )?;
-        bump(db, message)?;
+        stream::stamp(db, message)?;
     }
     Ok(())
 }
@@ -185,90 +129,7 @@ pub(crate) fn forget_left_channel(db: &Connection, channel: Id, before: &[Id]) -
     Ok(())
 }
 
-/// A changed message's channel, message, version and change sequence.
-pub type Change = (Id, Id, u64, u64);
-
 impl Session<'_> {
-    /// The Group's last reaction change sequence: a live cursor starts here.
-    pub fn reaction_head(&self) -> Result<u64> {
-        self.transaction(TransactionBehavior::Deferred, |db, _| {
-            let seq: i64 = db.query_row("SELECT seq FROM reaction_clock", [], |r| r.get(0))?;
-            u64::try_from(seq).map_err(|_| crate::Error::Invalid)
-        })
-    }
-
-    /// Up to `limit` messages in `channels` whose reactions changed after
-    /// change sequence `after`, oldest change first. Access to every
-    /// channel is checked.
-    pub fn reaction_changes(&self, channels: &[Id], after: u64, limit: u64) -> Result<Vec<Change>> {
-        self.transaction(TransactionBehavior::Deferred, |db, actor| {
-            for &channel in channels {
-                actor.channel(db, channel)?;
-            }
-            if channels.is_empty() {
-                return Ok(Vec::new());
-            }
-            let marks = vec!["?"; channels.len()].join(",");
-            let mut q = db.prepare(&format!(
-                "SELECT m.channel,v.message_id,v.version,v.changed
-                 FROM reaction_versions v JOIN messages m ON m.id=v.message_id
-                 WHERE v.changed>? AND m.channel IN ({marks})
-                 ORDER BY v.changed LIMIT ?"
-            ))?;
-            let mut args: Vec<rusqlite::types::Value> = vec![i64::try_from(after)
-                .map_err(|_| crate::Error::Invalid)?
-                .into()];
-            args.extend(channels.iter().map(|c| c.to_vec().into()));
-            args.push(
-                i64::try_from(limit)
-                    .map_err(|_| crate::Error::Invalid)?
-                    .into(),
-            );
-            let rows = q.query_map(rusqlite::params_from_iter(args), |r| {
-                Ok((
-                    r.get::<_, Id>(0)?,
-                    r.get::<_, Id>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (channel, message, version, changed) = row?;
-                let n = |v: i64| u64::try_from(v).map_err(|_| crate::Error::Invalid);
-                out.push((channel, message, n(version)?, n(changed)?));
-            }
-            Ok(out)
-        })
-    }
-
-    /// Rows `skip..skip+take` of `message`'s reactions in `channel`, in the
-    /// order a whole message has them. `None` when it is gone.
-    pub fn reaction_rows(
-        &self,
-        channel: Id,
-        message: Id,
-        skip: u64,
-        take: u64,
-        now: u64,
-    ) -> Result<Option<RowPage>> {
-        self.transaction(TransactionBehavior::Deferred, |db, actor| {
-            actor.channel(db, channel)?;
-            let floor = retention::floor(db, channel, now)?;
-            if removed(db, channel, message, floor)? != Some(false) {
-                return Ok(None);
-            }
-            let (version, mut rows) = read_rows(db, message, skip, Some(take.saturating_add(1)))?;
-            let more = rows.len() as u64 > take;
-            rows.truncate(usize::try_from(take).unwrap_or(usize::MAX));
-            Ok(Some(RowPage {
-                version,
-                rows,
-                more,
-            }))
-        })
-    }
-
     /// Put the caller's `emoji` on `message`, or take it off. Their other
     /// emojis stay. A write that changes nothing leaves the message's clock
     /// alone. The emoji is checked by the caller.
@@ -300,7 +161,7 @@ impl Session<'_> {
                 )?
             };
             if changed > 0 {
-                bump(db, message)?;
+                stream::stamp(db, message)?;
             }
             let current = current::read(db, &actor, channel, floor, message, false)?;
             let current = current.ok_or(crate::Error::Invalid)?;

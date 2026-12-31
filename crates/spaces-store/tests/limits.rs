@@ -1,5 +1,5 @@
 use spaces_core::{
-    wire::Message,
+    wire::{messages::List, Message, FRAME},
     Command::*,
     Error::{Conflict, Denied, Limit, Stale},
     Id, Selection,
@@ -131,7 +131,13 @@ fn a_tiny_budget_and_a_freeze_refuse_no_write() {
             expected.logical_bytes += charge(&raw);
         }
     }
-    assert_eq!(owner.history(g.general, None, 1).unwrap().head, 200);
+    assert_eq!(
+        owner
+            .listing(&List::newest(g.general, 1), FRAME, 4)
+            .unwrap()
+            .head,
+        200
+    );
     assert_eq!(store.usage(g.group).unwrap(), expected);
     assert!(expected.logical_bytes > 50 * 1024);
     assert_eq!(store.limits(g.group).unwrap(), Some(tiny));
@@ -338,7 +344,13 @@ fn a_frozen_group_takes_grants_and_edits_and_still_checks_access() {
         let raw = message(g.group, room, g.owner, 1, 10 + n, "frozen and busy");
         owner.send(&raw, 4).unwrap();
     }
-    assert_eq!(owner.history(room, None, 1).unwrap().head, 12);
+    assert_eq!(
+        owner
+            .listing(&List::newest(room, 1), FRAME, 4)
+            .unwrap()
+            .head,
+        12
+    );
     owner.apply([8; 16], 7, RemoveBot(bot)).unwrap();
 }
 

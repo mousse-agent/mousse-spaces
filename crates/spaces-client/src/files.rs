@@ -76,15 +76,6 @@ pub(crate) fn read_answer(mut f: Fields, offset: u64) -> Result<FileBytes> {
     Ok(out)
 }
 
-/// A history or mention row's file record, checked against its message.
-pub(crate) fn verified_files(signed: &[u8], raw: Option<Vec<u8>>) -> Result<Option<MessageFiles>> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let (message, digest) = Message::verify(signed)?;
-    Ok(Some(MessageFiles::verify(&raw, &message, digest)?))
-}
-
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Whether this Group's server keeps files (`files-v1`).
     pub fn supports_files(&self) -> bool {

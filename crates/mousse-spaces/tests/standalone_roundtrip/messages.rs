@@ -10,7 +10,7 @@ use spaces_client::{
 };
 use spaces_core::wire::{
     change::{Reference, State, Words},
-    messages::{At, Get, Got, List, Listing, Place, GET, LIST, WATCH_PART},
+    messages::{Get, Got, Listing, Place, GET, LIST, WATCH_PART},
 };
 
 /// Send a message, or a reply to `parent`. It as it stands on the server.
@@ -76,15 +76,6 @@ pub(super) fn words(post: &Post) -> &str {
         Ok(Text::Whole(text)) => text,
         Ok(Text::Long { .. }) => "(long)",
         Err(_) => "-",
-    }
-}
-
-pub(super) fn newest(channel: Id) -> List {
-    List {
-        channel,
-        parent: None,
-        at: At::Newest,
-        limit: 100,
     }
 }
 

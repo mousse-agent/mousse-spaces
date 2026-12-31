@@ -6,17 +6,18 @@
 //! reader replaces and never merges. What doesn't fit one reply is named in
 //! [`Partial`], and the reader asks for it by its ID.
 //!
-//! Requests: [`LIST`], [`GET`], [`CHANGE`] and [`WATCH`]. The socket that
-//! watches gets `event` frames of kind [`EVENT`].
+//! Requests: [`LIST`], [`GET`], [`REACTIONS`], [`CHANGE`] and [`WATCH`]. The
+//! socket that watches gets `event` frames of kind [`EVENT`].
 use super::{
     bytes, count, ensure, optional_bytes, optional_count, optional_id, pack, text, Fields, Invalid,
-    Result, Value, ROWS,
+    Result, Value, FRAME,
 };
 use crate::Id;
 use Value::*;
 
 pub const LIST: &str = "message.list";
 pub const GET: &str = "message.get";
+pub const REACTIONS: &str = "message.reactions";
 pub const CHANGE: &str = "message.change";
 pub const WATCH: &str = "message.watch";
 /// Live event kind (field 1) of new and changed messages.
@@ -78,6 +79,36 @@ pub struct Question {
     pub changed: bool,
 }
 
+/// Who reacted: the emojis by their first reaction, the people under one in the
+/// order they came.
+pub type Reactions = Vec<(String, Vec<Id>)>;
+
+/// The bytes one emoji takes, and the bytes of each person under it.
+const EMOJI: usize = 12;
+const REACTOR: usize = 17;
+
+fn groups(reactions: &Reactions) -> Value {
+    let groups = reactions.iter().map(|(emoji, who)| {
+        Array(vec![
+            text(emoji),
+            Array(who.iter().map(|m| bytes(m)).collect()),
+        ])
+    });
+    Array(groups.collect())
+}
+
+fn from_groups(value: Option<Value>) -> Result<Reactions> {
+    let groups = value.map(list).transpose()?.unwrap_or_default();
+    let group = |group| {
+        let [Text(emoji), who] = <[_; 2]>::try_from(list(group)?).map_err(|_| Invalid)? else {
+            return Err(Invalid);
+        };
+        let who = list(who)?.into_iter().map(id).collect::<Result<_>>()?;
+        Ok((emoji, who))
+    };
+    groups.into_iter().map(group).collect()
+}
+
 /// What a reply had no room for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Partial {
@@ -102,7 +133,7 @@ pub struct Current {
     pub extension: Option<Vec<u8>>,
     pub context: Option<Vec<u8>>,
     pub files: Option<Vec<u8>>,
-    pub reactions: Vec<(String, Vec<Id>)>,
+    pub reactions: Reactions,
     pub replies: Option<Replies>,
     pub answer: Option<Answer>,
     pub question: Option<Question>,
@@ -143,7 +174,7 @@ impl Current {
             Content::Removed(change) => change.signed.len(),
         };
         let reactions = self.reactions.iter();
-        let reactions = reactions.map(|(emoji, who)| emoji.len() + 12 + 17 * who.len());
+        let reactions = reactions.map(|(emoji, who)| emoji.len() + EMOJI + REACTOR * who.len());
         let answer = self.answer.as_ref().map_or(0, |a| {
             32 + a.change.signed.len() + a.reply.as_ref().map_or(0, |r| r.size())
         });
@@ -162,7 +193,7 @@ impl Current {
     }
 
     /// Leave out what makes it larger than `room`: first who reacted, then
-    /// the chosen reply. Everything else fits [`ROWS`] by itself.
+    /// the chosen reply. Everything else fits [`ROOM`] by itself.
     pub fn trim(&mut self, room: usize) {
         if self.size() > room && !self.reactions.is_empty() {
             self.reactions.clear();
@@ -205,13 +236,7 @@ impl Current {
         }
         put(&mut fields, 12, matches!(self.content, Content::Removed(_)));
         if !self.reactions.is_empty() {
-            let groups = self.reactions.iter().map(|(emoji, who)| {
-                Array(vec![
-                    text(emoji),
-                    Array(who.iter().map(|m| bytes(m)).collect()),
-                ])
-            });
-            fields.push((17, Array(groups.collect())));
+            fields.push((17, groups(&self.reactions)));
         }
         if let Some(r) = &self.replies {
             let writers = r.writers.iter().map(|(member, bot)| {
@@ -266,17 +291,7 @@ impl Current {
             (None, Some(change), true) => Content::Removed(change),
             _ => return Err(Invalid),
         };
-        let mut reactions = Vec::new();
-        if let Some(groups) = f.optional(17) {
-            for group in list(groups)? {
-                let [Text(emoji), who] = <[_; 2]>::try_from(list(group)?).map_err(|_| Invalid)?
-                else {
-                    return Err(Invalid);
-                };
-                let who = list(who)?.into_iter().map(id).collect::<Result<_>>()?;
-                reactions.push((emoji, who));
-            }
-        }
+        let reactions = from_groups(f.optional(17))?;
         let replies = match f.optional(18) {
             None => None,
             Some(value) => {
@@ -379,6 +394,15 @@ pub struct List {
 }
 
 impl List {
+    /// The newest page of a channel's main list.
+    pub fn newest(channel: Id, limit: u64) -> Self {
+        Self {
+            channel,
+            parent: None,
+            at: At::Newest,
+            limit,
+        }
+    }
     pub fn encode(&self) -> Vec<u8> {
         let mut fields = vec![(1, bytes(&self.channel)), (6, Uint(self.limit))];
         fields.extend(self.parent.map(|parent| (2, bytes(&parent))));
@@ -567,6 +591,74 @@ impl Got {
         f.finish()?;
         ensure(!got.more || !got.messages.is_empty())?;
         Ok(got)
+    }
+}
+
+/// [`REACTIONS`]: 1 channel, 2 message, 3 how many of its reactions came
+/// already. For a message that says they are missing ([`Partial`]).
+pub fn reactions(channel: Id, message: Id, after: u64) -> Vec<u8> {
+    pack(vec![
+        (1, bytes(&channel)),
+        (2, bytes(&message)),
+        (3, Uint(after)),
+    ])
+}
+pub fn decode_reactions(body: &[u8]) -> Result<(Id, Id, u64)> {
+    let mut f = Fields::decode(body)?;
+    let asked = (f.fixed(1)?, f.fixed(2)?, count(&mut f, 3)?);
+    f.finish()?;
+    Ok(asked)
+}
+
+/// A part of who reacted to a message, and the message's clock: with another
+/// clock the parts before it no longer count. A message that is removed or no
+/// longer kept has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reacted {
+    pub clock: u64,
+    pub reactions: Reactions,
+    pub more: bool,
+}
+
+impl Reacted {
+    /// Those of `m` that follow the first `after`, as many as `room` holds.
+    pub fn of(m: Current, after: u64, mut room: usize) -> Self {
+        let mut skip = usize::try_from(after).unwrap_or(usize::MAX);
+        let mut part = Self {
+            clock: m.clock,
+            ..Self::default()
+        };
+        for (emoji, mut who) in m.reactions {
+            let before = skip.min(who.len());
+            who.drain(..before);
+            skip -= before;
+            let fits = room.saturating_sub(emoji.len() + EMOJI) / REACTOR;
+            part.more = who.len() > fits;
+            who.truncate(fits);
+            room = room.saturating_sub(emoji.len() + EMOJI + REACTOR * who.len());
+            if !who.is_empty() {
+                part.reactions.push((emoji, who));
+            }
+            if part.more {
+                break;
+            }
+        }
+        part
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut fields = vec![(1, Uint(self.clock)), (2, groups(&self.reactions))];
+        put(&mut fields, 3, self.more);
+        pack(fields)
+    }
+    pub fn decode(mut f: Fields) -> Result<Self> {
+        let part = Self {
+            clock: count(&mut f, 1)?,
+            reactions: from_groups(f.optional(2))?,
+            more: set(&mut f, 3)?,
+        };
+        f.finish()?;
+        ensure(!part.more || !part.reactions.is_empty())?;
+        Ok(part)
     }
 }
 
@@ -771,8 +863,9 @@ pub struct Read {
     pub place: Place,
 }
 
-/// Most bytes of messages in one reply or event.
-pub const ROOM: usize = ROWS;
+/// Most bytes of messages in one reply or event: a frame, less room for what
+/// is around them.
+pub const ROOM: usize = FRAME - 8 * 1024;
 
 impl Changes {
     /// 1 [`EVENT`], 2 channel, 3 place, 4 messages, 5 more.

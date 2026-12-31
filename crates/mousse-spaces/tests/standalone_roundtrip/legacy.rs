@@ -194,19 +194,18 @@ async fn a_new_client_opens_an_old_server_and_reprobes_after_an_upgrade() {
     let (endpoint, server) = old_server(&keys).await;
     let device = key(3);
     endpoint.open(&device, [5; 16]).await.unwrap();
-    // Every name was refused, then the first sixteen, then the plain hello
-    // was used.
-    assert_eq!(server.hellos(), [NEW.to_vec(), NEW.to_vec(), OLD.to_vec()]);
+    // The names were refused, then the plain hello was used.
+    assert_eq!(server.hellos(), [NEW.to_vec(), OLD.to_vec()]);
     // A verified fallback is remembered: no second attempt right away.
     endpoint.open(&device, [5; 16]).await.unwrap();
-    assert_eq!(server.hellos()[3], OLD);
+    assert_eq!(server.hellos()[2], OLD);
     // The server is upgraded in place, same address and key. After the
     // interval the client declares the feature again and keeps it.
     server.modern.store(true, SeqCst);
     tokio::time::sleep(Duration::from_millis(400)).await;
     endpoint.open(&device, [5; 16]).await.unwrap();
-    assert_eq!(server.hellos()[4], NEW);
-    assert_eq!(server.hellos().len(), 5);
+    assert_eq!(server.hellos()[3], NEW);
+    assert_eq!(server.hellos().len(), 4);
 }
 
 #[tokio::test]
@@ -220,26 +219,10 @@ async fn an_unverified_fallback_is_not_remembered() {
         endpoint.open(&device, [5; 16]).await,
         Err(Error::Trust)
     ));
-    assert_eq!(server.hellos(), [NEW.to_vec(), NEW.to_vec(), OLD.to_vec()]);
+    assert_eq!(server.hellos(), [NEW.to_vec(), OLD.to_vec()]);
     // Nothing was cached: the next session declares the feature again.
     assert!(endpoint.open(&device, [5; 16]).await.is_err());
-    assert_eq!(server.hellos()[3], NEW);
-}
-
-#[tokio::test]
-async fn todays_client_opens_a_server_that_takes_sixteen_names() {
-    let keys = Keys::generate();
-    let (endpoint, server) = old_server(&keys).await;
-    server.capped.store(true, SeqCst);
-    let device = key(3);
-    endpoint.open(&device, [5; 16]).await.unwrap();
-    // It refuses every name at once and then takes the first sixteen, which
-    // leave out `parts-v1` and
-    // `message-changes-v1`. The next session asks with those.
-    endpoint.open(&device, [5; 16]).await.unwrap();
-    let every = spaces_client::hello_names().len();
-    assert_eq!(every, 18);
-    assert_eq!(*server.names.lock().unwrap(), [every, 16, 16]);
+    assert_eq!(server.hellos()[2], NEW);
 }
 
 /// A server from before changes answers as itself, but has no whole messages.

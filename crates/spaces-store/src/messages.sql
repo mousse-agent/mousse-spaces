@@ -178,17 +178,6 @@ CREATE TABLE reactions (
     PRIMARY KEY(message_id,member_id,emoji)
 ) STRICT;
 CREATE INDEX reactions_by_member ON reactions(member_id);
-CREATE TABLE IF NOT EXISTS reaction_versions (
-    message_id BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-    version INTEGER NOT NULL CHECK(version>0),
-    changed INTEGER NOT NULL CHECK(changed>0)
-) STRICT;
-CREATE INDEX IF NOT EXISTS reaction_changes ON reaction_versions(changed);
-CREATE TABLE IF NOT EXISTS reaction_clock (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    seq INTEGER NOT NULL CHECK(seq>=0)
-) STRICT;
-INSERT OR IGNORE INTO reaction_clock VALUES(1,0);
 
 -- Every change of a message (`changes.rs`): its receipt, which stays as long
 -- as the message, and for the newest of its class what it says.

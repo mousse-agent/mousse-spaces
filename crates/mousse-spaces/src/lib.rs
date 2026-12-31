@@ -871,7 +871,7 @@ async fn session(
             .await;
             return;
         };
-        if matches!(frame.kind.as_str(), "subscribe" | wire::messages::WATCH) {
+        if frame.kind == wire::messages::WATCH {
             // Register before the first poll so no commit is missed.
             let group = established(&state, &frame);
             let wake = group.map(|g| changes.subscribe(g));
@@ -907,7 +907,7 @@ async fn session(
                 expired(&mut socket).await;
                 return;
             };
-            pause_reply(&limits, "subscribe").await;
+            pause_reply(&limits, wire::messages::WATCH).await;
             // No ack for a session whose endpoint was denied meanwhile; a
             // denial waits until this ack is written.
             let held = hold(&denials).await;
@@ -1498,7 +1498,6 @@ fn served(kind: &str) -> bool {
             | "command.part"
             | "status"
             | "send"
-            | "history"
             | "group.info"
             | "group.roster"
             | "channel.list"
@@ -1519,9 +1518,9 @@ fn served(kind: &str) -> bool {
             | "pair.hello"
             | "pair.begin"
             | "pair.finish"
-            | "subscribe"
             | wire::messages::LIST
             | wire::messages::GET
+            | wire::messages::REACTIONS
             | wire::messages::CHANGE
             | wire::messages::WATCH
             | "pending.find"
@@ -1531,7 +1530,6 @@ fn served(kind: &str) -> bool {
             | wire::bots::CHECK
             | "send.status"
             | "read.advance"
-            | "reactions"
             | "react"
             // Files (`files-v1`).
             | "file.begin"
@@ -1817,14 +1815,8 @@ mod tests {
         let sub_req = Frame {
             id: [3; 16],
             group: Some(created.group),
-            kind: "subscribe".into(),
-            body: spaces_core::wire::pack(vec![(
-                1,
-                spaces_core::wire::Value::Array(vec![spaces_core::wire::Value::Map(vec![
-                    (1, spaces_core::wire::bytes(&created.general)),
-                    (2, spaces_core::wire::Value::Uint(0)),
-                ])]),
-            )]),
+            kind: wire::messages::WATCH.into(),
+            body: wire::messages::watch(&[(created.general, None)], None, false),
         };
         let (reply, sub) = engine.subscribe(&mut state, sub_req);
         assert_eq!(reply.kind, "ok");
@@ -1980,7 +1972,7 @@ mod tests {
             "send",
             "file.begin",
             "file.read",
-            "history",
+            wire::messages::LIST,
             "command",
             "hello",
             "auth",

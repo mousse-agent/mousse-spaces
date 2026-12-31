@@ -1,5 +1,5 @@
 use super::{
-    messages::{change, newest, say, words},
+    messages::{change, say, words},
     *,
 };
 use spaces_client::{messages::Post, BotClient, Client, ReplyStatus};
@@ -155,8 +155,8 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
     let again = other.mentions(0, true).await.unwrap().rows;
     assert_eq!(again[0].cursor, asked[0].cursor);
 
-    let history = person.history(g.general, None).await.unwrap();
-    assert_eq!(history.rows[0].meta.as_ref().unwrap().bot, Some(build));
+    let page = person.list(&newest(g.general)).await.unwrap();
+    assert_eq!(page.posts.last().unwrap().wrote.bot, Some(build));
     let after = bot.mentions(seen[0].cursor, false).await.unwrap();
     assert!(after.rows.is_empty());
     // The head counts Notes's invocation too.
@@ -495,7 +495,8 @@ async fn a_purged_bot_reply_retried_exactly_returns_its_receipt() {
     // A later message purges the bot's reply, its annotation and the ask.
     let (fresh, _) = signed_at(&mina, (group, general, owner), 12, now, (vec![], None));
     local.send_with(&fresh, None, now).unwrap();
-    assert_eq!(local.history(general, None, 12).unwrap().floor, 2);
+    let page = local.listing(&newest(general), ROOM, now).unwrap();
+    assert_eq!(page.floor, 2);
     // The exact retry is answered from the preserved receipt.
     let again = reply(now).unwrap();
     assert_eq!((again.seq, again.committed), (first.seq, first.committed));
@@ -593,7 +594,7 @@ async fn a_saved_draft_over_32_mentions_is_refused_before_sending() {
     let file = root.path().join("outbox-draft");
     std::fs::write(&file, &record).unwrap();
     assert!(matches!(Draft::load(&file), Err(Error::Invalid)));
-    assert_eq!(person.history(g.general, None).await.unwrap().head, 1);
+    assert_eq!(person.list(&newest(g.general)).await.unwrap().head, 1);
     server.shutdown().await;
 }
 

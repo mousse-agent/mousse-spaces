@@ -13,7 +13,7 @@ use rusqlite::{
 use spaces_core::{
     wire::{
         bots::Reply, directory, identity::Records, messages, Action, Login, Message, Mutation,
-        Pending, PendingState, Proof, MAX,
+        Pending, PendingState, Proof,
     },
     Command,
     Error::*,
@@ -787,26 +787,6 @@ pub struct Ack {
     pub seq: u64,
     pub committed: u64,
 }
-pub struct Entry {
-    pub seq: u64,
-    pub committed: u64,
-    pub signed: Vec<u8>,
-    /// The signed mentions and bot annotation, if the author sent one.
-    pub meta: Option<Vec<u8>>,
-    /// The signed mentions extension (`wire::mentions`), if the author sent one.
-    pub extension: Option<Vec<u8>>,
-    /// The signed file record (`files-v1`), if the message has files.
-    pub files: Option<Vec<u8>>,
-    /// The signed body record (`parts-v1`), if the message has a long body.
-    pub body: Option<Vec<u8>>,
-}
-pub struct Page {
-    /// Sequences up to this one are purged or hidden by retention.
-    pub floor: u64,
-    pub head: u64,
-    pub rows: Vec<Entry>,
-}
-
 /// Only the operations exposed to an authenticated member socket. Keep the
 /// local session private, including when adding new administration methods.
 pub struct RemoteSession<'a>(pub(crate) Session<'a>);
@@ -830,6 +810,17 @@ impl RemoteSession<'_> {
         now: u64,
     ) -> Result<messages::Got> {
         self.0.messages(channel, messages, room, now)
+    }
+    /// See [`Session::reactions`].
+    pub fn reactions(
+        &self,
+        channel: Id,
+        message: Id,
+        skip: u64,
+        room: usize,
+        now: u64,
+    ) -> Result<messages::Reacted> {
+        self.0.reactions(channel, message, skip, room, now)
     }
     /// See [`Session::change`].
     pub fn change(
@@ -1104,10 +1095,6 @@ impl RemoteSession<'_> {
         self.0.pending_bots_after(after, take)
     }
 
-    pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
-        self.0.history(channel, before, limit)
-    }
-
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
         self.0.signed_command(signed, Some(now), NameRule::Whole)
     }
@@ -1162,48 +1149,10 @@ impl RemoteSession<'_> {
         self.0.react(channel, message, emoji, on, now)
     }
 
-    /// See [`Session::reaction_rows`].
-    pub fn reaction_rows(
-        &self,
-        channel: Id,
-        message: Id,
-        skip: u64,
-        take: u64,
-        now: u64,
-    ) -> Result<Option<crate::ReactionRows>> {
-        self.0.reaction_rows(channel, message, skip, take, now)
-    }
-
-    /// See [`Session::reaction_head`].
-    pub fn reaction_head(&self) -> Result<u64> {
-        self.0.reaction_head()
-    }
-
-    /// See [`Session::reaction_changes`].
-    pub fn reaction_changes(
-        &self,
-        channels: &[Id],
-        after: u64,
-        limit: u64,
-    ) -> Result<Vec<crate::ReactionChange>> {
-        self.0.reaction_changes(channels, after, limit)
-    }
-
-    /// Messages after `after` in ascending order, for live delivery. Access
-    /// to the channel is checked on every call.
-    pub fn since(&self, channel: Id, after: u64, limit: u64) -> Result<Page> {
-        self.0.since(channel, after, limit)
-    }
-
     /// The Group revision, checking that this session still has access.
     pub fn revision(&self) -> Result<u64> {
         self.0
             .transaction(Deferred, |db, _| crate::view::revision(db))
-    }
-
-    /// The channel IDs visible to this session, sorted, or `None` past `most`.
-    pub fn visible_channel_ids(&self, most: usize) -> Result<Option<Vec<Id>>> {
-        self.0.visible_channel_ids(most)
     }
 
     /// See [`Session::visibility_floor`].
@@ -1243,9 +1192,9 @@ impl RemoteSession<'_> {
         self.0.advance_read(channel, parent, seq)
     }
 
-    /// Read the caller member's synced read positions for `channels`.
-    pub fn read_positions(&self, channels: &[Id]) -> Result<(Option<Id>, Vec<u64>)> {
-        self.0.read_positions(channels)
+    /// See [`Session::person`].
+    pub fn person(&self) -> Result<Option<Id>> {
+        self.0.person()
     }
 }
 
@@ -1699,94 +1648,6 @@ impl Session<'_> {
         })
     }
 
-    pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
-        self.history_at(channel, before, limit, crate::retention::now())
-    }
-
-    /// A history page with its floor and rows taken at one clock reading.
-    pub fn history_at(
-        &self,
-        channel: Id,
-        before: Option<u64>,
-        limit: u64,
-        now: u64,
-    ) -> Result<Page> {
-        if !(1..=12).contains(&limit) {
-            return Err(Limit.into());
-        }
-        self.transaction(Deferred, |db, actor| {
-            actor.channel(db, channel)?;
-            let head = crate::retention::head(db, channel)?;
-            // Expired messages are hidden even before the next write purges
-            // them. The floor is a prefix, shared with live delivery.
-            let floor = crate::retention::floor(db, channel, now)?;
-            let before = integer(before.unwrap_or(MAX))?;
-            Ok(Page {
-                floor,
-                head: counter(head)?,
-                rows: entries(db, &actor, channel, floor, before, "DESC", limit)?,
-            })
-        })
-    }
-
-    pub fn since(&self, channel: Id, after: u64, limit: u64) -> Result<Page> {
-        if !(1..=12).contains(&limit) {
-            return Err(Limit.into());
-        }
-        let now = crate::retention::now();
-        self.transaction(Deferred, |db, actor| {
-            actor.channel(db, channel)?;
-            let head = crate::retention::head(db, channel)?;
-            // Never deliver a message that retention purged or hides.
-            let floor = crate::retention::floor(db, channel, now)?;
-            let before = integer(MAX)?;
-            Ok(Page {
-                floor,
-                head: counter(head)?,
-                rows: entries(db, &actor, channel, after.max(floor), before, "ASC", limit)?,
-            })
-        })
-    }
-}
-
-/// Up to `limit` messages of `channel` between two numbers, in the order
-/// asked, each with the records beside it.
-fn entries(
-    db: &Connection,
-    actor: &Principal,
-    channel: Id,
-    after: u64,
-    before: i64,
-    order: &str,
-    limit: u64,
-) -> Result<Vec<Entry>> {
-    let files = crate::message_files::readable("m", actor);
-    let mut q = db.prepare(&format!(
-        "SELECT m.seq,m.committed,m.signed,a.signed,e.signed,
-                CASE WHEN {files} THEN f.signed END,b.signed
-         FROM messages m LEFT JOIN message_meta a ON a.message=m.id
-         LEFT JOIN message_mentions e ON e.message=m.id
-         LEFT JOIN message_files f ON f.message=m.id
-         LEFT JOIN message_bodies b ON b.message=m.id
-         WHERE m.channel=? AND m.seq>? AND m.seq<? ORDER BY m.seq {order} LIMIT ?"
-    ))?;
-    let mut rows = q.query(params![channel, integer(after)?, before, integer(limit)?])?;
-    let mut out = Vec::new();
-    while let Some(r) = rows.next()? {
-        out.push(Entry {
-            seq: counter(r.get(0)?)?,
-            committed: counter(r.get(1)?)?,
-            signed: r.get(2)?,
-            meta: r.get(3)?,
-            extension: r.get(4)?,
-            files: r.get(5)?,
-            body: r.get(6)?,
-        });
-    }
-    Ok(out)
-}
-
-impl Session<'_> {
     /// The outcome of a message this principal already sent, by its ID. It
     /// needs only the active principal, not current channel access, so a lost
     /// acknowledgement can be resolved even after access changed.

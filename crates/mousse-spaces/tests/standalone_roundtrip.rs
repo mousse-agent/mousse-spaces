@@ -5,7 +5,10 @@ use rcgen::{
 };
 use spaces_client::{now, pin, Draft, Endpoint, Error, PendingState, Trust};
 use spaces_core::{
-    wire::{Action, Owner},
+    wire::{
+        messages::{List, ROOM},
+        Action, Owner,
+    },
     Command, Id,
 };
 use spaces_store::{Service, SoftwareKey};
@@ -169,6 +172,11 @@ impl Keys {
         }
     }
 }
+/// The newest messages of a channel.
+fn newest(channel: Id) -> List {
+    List::newest(channel, 100)
+}
+
 struct Running {
     endpoint: Endpoint,
     stop: oneshot::Sender<()>,
@@ -184,7 +192,7 @@ impl Running {
 async fn denied_history(e: &Endpoint, key: &SoftwareKey, group: Id, channel: Id) {
     let mut client = e.open(key, group).await.unwrap();
     assert!(matches!(
-        client.history(channel, None).await,
+        client.list(&newest(channel)).await,
         Err(Error::Denied)
     ));
 }
@@ -332,7 +340,7 @@ async fn standalone_roundtrip() {
             .await,
         Err(Error::Denied)
     );
-    assert!(admin.history(private, None).await.unwrap().rows.is_empty());
+    assert!(admin.list(&newest(private)).await.unwrap().posts.is_empty());
 
     let mut sender = e.open(&guest, a.group).await.unwrap();
     let draft = sender.prepare(a.general, "First message").unwrap();
@@ -354,9 +362,9 @@ async fn standalone_roundtrip() {
         let _unread = sender.transmit(&draft).await.unwrap();
         timeout(Duration::from_secs(10), async {
             loop {
-                let page = admin.history(a.general, None).await.unwrap();
+                let page = admin.list(&newest(a.general)).await.unwrap();
                 if page.head == 1 {
-                    assert_eq!(page.rows[0].message.id, id);
+                    assert_eq!(page.posts[0].id(), id);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -389,21 +397,21 @@ async fn standalone_roundtrip() {
     let restarted = keys.start(root.path()).await;
     let e = &restarted.endpoint;
     let mut reader = e.open(&guest, a.group).await.unwrap();
-    let page = reader.history(a.general, None).await.unwrap();
-    assert_eq!((page.head, page.rows.len()), (1, 1));
-    let row = &page.rows[0];
-    assert_eq!((row.seq, row.committed), (1, ack.committed));
-    assert_eq!(row.message.id, id);
-    assert_eq!(row.message.author, guest.public_key());
-    assert_eq!(row.message.text, "First message");
+    let page = reader.list(&newest(a.general)).await.unwrap();
+    assert_eq!((page.head, page.posts.len()), (1, 1));
+    let post = &page.posts[0];
+    assert_eq!((post.seq, post.committed), (1, ack.committed));
+    assert_eq!(post.id(), id);
+    assert_eq!(post.wrote.author, guest.public_key());
+    assert_eq!(messages::words(post), "First message");
     assert!(e
         .open(&other, b.group)
         .await
         .unwrap()
-        .history(b.general, None)
+        .list(&newest(b.general))
         .await
         .unwrap()
-        .rows
+        .posts
         .is_empty());
     let mut admin = e.open(&owner, a.group).await.unwrap();
     let mut replay = e.open(&guest, a.group).await.unwrap();
@@ -435,7 +443,7 @@ async fn standalone_roundtrip() {
         .await
         .unwrap();
     assert!(matches!(
-        reader.history(a.general, None).await,
+        reader.list(&newest(a.general)).await,
         Err(Error::Denied)
     ));
     assert_eq!(
@@ -443,7 +451,7 @@ async fn standalone_roundtrip() {
         Err(Error::Denied)
     );
     assert!(matches!(e.open(&guest, a.group).await, Err(Error::Denied)));
-    assert_eq!(admin.history(a.general, None).await.unwrap().head, 1);
+    assert_eq!(admin.list(&newest(a.general)).await.unwrap().head, 1);
     restarted.shutdown().await;
 }
 
@@ -901,7 +909,7 @@ async fn storage_failure_is_private_until_group_access_is_established() {
         .unwrap();
     let server = Keys::generate().start(root.path()).await;
     let mut client = server.endpoint.open(&owner, group.group).await.unwrap();
-    assert_eq!(client.history(group.general, None).await.unwrap().head, 0);
+    assert_eq!(client.list(&newest(group.general)).await.unwrap().head, 0);
     denied_before_access(&server.endpoint, group.group).await;
     // Simulate the Group volume becoming unavailable after authentication.
     let directory = root.path().join("spaces").join(hex::encode(group.group));
@@ -926,7 +934,7 @@ async fn storage_failure_is_private_until_group_access_is_established() {
         server.endpoint.open(&owner, group.group).await,
         Err(Error::Denied)
     ));
-    let result = client.history(group.general, None).await;
+    let result = client.list(&newest(group.general)).await;
     std::fs::rename(offline, directory).unwrap();
     assert!(matches!(result, Err(Error::StorageUnavailable)));
     assert!(server.endpoint.open(&owner, group.group).await.is_ok());

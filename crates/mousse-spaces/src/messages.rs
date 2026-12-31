@@ -32,6 +32,11 @@ pub(crate) fn respond(
             let got = session.messages(ask.channel, &ask.messages, ROOM, now)?;
             got.encode()
         }
+        messages::REACTIONS => {
+            let (channel, message, after) = messages::decode_reactions(body)?;
+            let part = session.reactions(channel, message, after, ROOM, now)?;
+            part.encode()
+        }
         messages::CHANGE => {
             let (signed, words, upload) = messages::decode_change(body)?;
             let words = match (&words, upload) {

@@ -39,12 +39,6 @@ pub const FRAME: usize = 256 * 1024;
 pub const CONTROL: usize = 16 * 1024;
 pub const MESSAGE: usize = 16 * 1024;
 pub const MAX: u64 = i64::MAX as u64;
-/// Declared in `hello` field 3 by clients that accept history pages
-/// starting after a retention floor (history field 5).
-pub const FEATURE_RETENTION_FLOOR: &str = "retention-floor";
-/// Declared in `hello` field 3 by clients that accept optional signed
-/// message annotations on live `message` events (event field 6).
-pub const FEATURE_LIVE_ANNOTATIONS: &str = "live-annotations";
 /// Declared in `hello` field 3 by clients that accept optional `addedAt`
 /// timestamps on `device.list` items (field 4).
 pub const FEATURE_DEVICE_ADDED_AT: &str = "device-added-at";
@@ -81,17 +75,6 @@ pub const COMMAND_PART: usize = 12 * 1024;
 /// servers) to allow `reauth` frames on a subscribed socket so managed live
 /// connections stay open across pass renewals.
 pub const FEATURE_LIVE_REAUTH: &str = "live-reauth";
-/// Declared in `hello` field 3 (and echoed in `challenge` field 2 by capable
-/// servers) to negotiate resumable watches (optional start cursors, revision
-/// and read-mark baselines, floor and visibility diffs, and `reset_required`).
-pub const FEATURE_WATCH_RESUME: &str = "watch-resume";
-/// Declared in `hello` field 3 with `watch-resume`, and echoed in `challenge`
-/// field 2 by servers that keep a channel visibility log. A `changed` event
-/// then names only the channels whose visibility changed since the watch's
-/// last revision, in pages: every page but the last carries field 9 = 1 and
-/// the revision it runs up to, which the client takes only from the last.
-/// A watch is reset only when it is behind what the log keeps.
-pub const FEATURE_WATCH_CHANGES: &str = "watch-changes";
 /// The server keeps roles and bots' `answer` rights, serves `role.list` and
 /// `right.read`, and checks a bot's reply against the right of the person it
 /// answers (`send` field 3). Echoed by every server that has it.
@@ -112,8 +95,7 @@ pub const FEATURE_HELLO_NAMES: &str = "hello-names-v1";
 /// [`FEATURE_HELLO_NAMES`] takes.
 pub const OLD_HELLO_NAMES: usize = 16;
 /// Stage W (`docs/groups-wire-caps.md`, section 3). Declared by clients that
-/// read the mentions extension (history row field 5, live event field 7, bot
-/// `mentions` row field 8). A server's echo means it enforces no count caps:
+/// send the mentions extension. A server's echo means it enforces no count caps:
 /// mentions past 32 in the extension, no store count caps, and rosters and
 /// device requests read by page. Records still fit one `send` frame
 /// ([`SEND`]); larger ones need parts, a separate future feature (`parts-v1`).
@@ -122,8 +104,7 @@ pub const FEATURE_UNBOUNDED: &str = "unbounded-v1";
 /// Files in Group channel messages (`wire::files`): declared in `hello`
 /// field 3 and echoed in `challenge` field 2 by servers that keep them. Only
 /// with the echo may a client send `file.begin`, `file.part`, `file.read` or
-/// a `send` with files, and only a declared connection gets file records on
-/// history and mention rows.
+/// a `send` with files.
 pub const FEATURE_FILES: &str = "files-v1";
 /// Stage L (`docs/groups-wire-caps.md`, section 3; #208): content larger than
 /// one frame, first message bodies over [`MESSAGE`] ([`body`]), carried by
@@ -254,18 +235,6 @@ fn checked(raw: &[u8], k: PublicKey) -> Result<Vec<u8>> {
 /// reference or in parts instead (`docs/groups-wire-caps.md` 7). Every
 /// session without a wider bound keeps it.
 pub const SEND: usize = MESSAGE + 2048;
-
-/// The bytes a page of rows (history, bot `mentions`) may take in one reply
-/// frame: [`FRAME`] less room for the reply's own envelope.
-pub const ROWS: usize = FRAME - 8 * 1024;
-/// The encoding bytes counted for each row besides the records it carries.
-pub const ROW_OVERHEAD: usize = 64;
-
-/// Whether one row carrying `bytes` of records fits a reply page on its
-/// own: what a server's page cut and a bot reply's admission both use.
-pub fn row_fits(bytes: usize) -> bool {
-    bytes.saturating_add(ROW_OVERHEAD) <= ROWS
-}
 
 /// The `send` bound of a session: [`SEND`], or [`FRAME`] once the session
 /// negotiated files (`files-v1`), whose `send` carries the files record.
@@ -1665,11 +1634,11 @@ mod tests {
         assert!(Frame::decode(&frame(n + 1).encode()).is_err());
         // A session's wider bound applies to `send`, not to a small request.
         assert!(Frame::decode_with(&frame(n + 1).encode(), send_bound(true)).is_ok());
-        let history = Frame {
-            kind: "history".into(),
+        let list = Frame {
+            kind: messages::LIST.into(),
             ..frame(n + 1)
         };
-        assert!(Frame::decode_with(&history.encode(), send_bound(true)).is_err());
+        assert!(Frame::decode_with(&list.encode(), send_bound(true)).is_err());
     }
 
     #[test]
