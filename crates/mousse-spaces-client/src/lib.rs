@@ -420,6 +420,9 @@ pub const CAPABILITIES: [&str; 131] = [
     "groups.roles",
     "groups.rights.answer",
     "groups.bots.reply.checked",
+    // `groups.bots.reply` takes `expectedRevision`; a Group whose server
+    // did not echo `guarded-send-v1` answers it `unsupported`.
+    "groups.bots.reply.guarded",
     "groups.open",
     "groups.send",
     "groups.send.mentions",
