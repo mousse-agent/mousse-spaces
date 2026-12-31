@@ -249,6 +249,13 @@ pub enum Command {
         bot: Id,
         version: u64,
     },
+    /// The caller's own bots' limits (`bot.limits.set`), replacing those it
+    /// names at the owner's limits version `expected`. Personal: it never
+    /// changes the Group revision.
+    SetBotLimits {
+        expected: u64,
+        limits: Vec<rights::BotLimit>,
+    },
 }
 
 fn bytes(data: &[u8]) -> Value {
@@ -442,6 +449,19 @@ impl Command {
                 bytes(channel),
                 Uint(u64::from(*muted)),
             ],
+            Self::SetBotLimits { expected, limits } => {
+                rights::normalize_limits(limits)?;
+                vec![
+                    Text("bot.limits.set".into()),
+                    Uint(*expected),
+                    Array(
+                        limits
+                            .iter()
+                            .map(|l| Array(vec![bytes(&l.bot), ids(&l.may_ask)]))
+                            .collect(),
+                    ),
+                ]
+            }
             Self::SaveRole {
                 role,
                 name,

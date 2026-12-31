@@ -141,8 +141,8 @@ impl Session<'_> {
                 DeleteGroup => owner,
                 // A moderator needs the channel itself, never a bypass.
                 SetPosting { channel, .. } => moderator && actor.channel(db, *channel).is_ok(),
-                // Mutes are personal and never use Group receipts.
-                Mute { .. } => false,
+                // Mutes and bot limits are personal and never use Group receipts.
+                Mute { .. } | SetBotLimits { .. } => false,
                 // Roles and Group bots' rights: the owner and admins.
                 SaveRole { .. } | RemoveRole(_) => moderator,
                 // A personal bot's rights: its owner alone.
@@ -589,7 +589,7 @@ impl Session<'_> {
                     crate::channel_prefs::set_admins_only(db, channel, admins_only)?;
                     channel
                 }
-                Mute { .. } => return Err(Denied.into()),
+                Mute { .. } | SetBotLimits { .. } => return Err(Denied.into()),
                 SaveRole {
                     role,
                     name,
