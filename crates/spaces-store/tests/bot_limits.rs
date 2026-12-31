@@ -525,7 +525,10 @@ fn a_set_checks_the_owners_version_and_answers_a_retry_from_its_receipt() {
     // The first set's answer was lost: resent, and read by status, it
     // answers its own version, not the current one.
     assert_eq!(jo.apply_signed(&first, AT).unwrap().0.revision, 1);
-    let remote = a.store.remote(&proof(a.group, &key(JO), Login::Open)).unwrap();
+    let remote = a
+        .store
+        .remote(&proof(a.group, &key(JO), Login::Open))
+        .unwrap();
     assert_eq!(remote.command_status(&first).unwrap().0.revision, 1);
     // The same operation with other content conflicts.
     assert!(matches!(
