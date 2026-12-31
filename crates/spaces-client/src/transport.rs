@@ -307,6 +307,16 @@ fn handshake_error(error: &io::Error) -> Error {
     }
 }
 
+/// A TCP connection that sends each small frame at once. Signing in is a row of
+/// them, and each would otherwise wait for the server to confirm the one before.
+async fn dial(addr: SocketAddr) -> Result<TcpStream> {
+    let stream = TcpStream::connect(addr)
+        .await
+        .map_err(|_| Error::Transport)?;
+    stream.set_nodelay(true).map_err(|_| Error::Transport)?;
+    Ok(stream)
+}
+
 /// TCP, pinned TLS and the WebSocket upgrade to one address of `endpoint`.
 async fn setup(
     addr: SocketAddr,
@@ -315,9 +325,7 @@ async fn setup(
     connector: TlsConnector,
     pinned: Option<[u8; 32]>,
 ) -> Result<Socket> {
-    let stream = TcpStream::connect(addr)
-        .await
-        .map_err(|_| Error::Transport)?;
+    let stream = dial(addr).await?;
     let tls = connector
         .connect(name, stream)
         .await
@@ -1574,6 +1582,13 @@ mod tests {
         assert!(!names::ORDER.contains(&sealed));
         assert_eq!(names::chosen(false, true), names::ORDER_SEALED);
         assert_eq!(names::chosen(true, true), names::ORDER_LONG_SEALED);
+    }
+
+    #[tokio::test]
+    async fn small_frames_are_sent_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = dial(listener.local_addr().unwrap()).await.unwrap();
+        assert!(stream.nodelay().unwrap());
     }
 
     #[tokio::test]
