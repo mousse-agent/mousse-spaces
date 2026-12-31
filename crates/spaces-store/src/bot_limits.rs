@@ -126,25 +126,49 @@ fn known(db: &Connection, bot: Id) -> Result<bool> {
     )?)
 }
 
-/// A bot was removed: its limit goes with it. Other bots' limits that list
-/// it keep the ID, which then starts nothing.
+/// Raise `owner`'s limits version by one, inside the change that calls for
+/// it, and return the new version. The tables exist: only a write made
+/// them, and a version is raised only after one.
+fn raise(db: &Connection, owner: Id) -> Result<u64> {
+    let next = version(db, owner)?.checked_add(1).ok_or(Limit)?;
+    db.execute(
+        "INSERT INTO bot_limit_versions VALUES(?,?)
+         ON CONFLICT(owner) DO UPDATE SET version=excluded.version",
+        params![owner, i64::try_from(next).map_err(|_| Limit)?],
+    )?;
+    Ok(next)
+}
+
+/// A bot was removed: its limit goes with it, and its owner's version goes
+/// up, so a reader holding the old one sees the change. Other bots' limits
+/// that list it keep the ID, which then starts nothing.
 pub(crate) fn forget_bot(db: &Connection, bot: Id) -> Result<()> {
-    if has_table(db, "bot_limits")? {
-        db.execute("DELETE FROM bot_limits WHERE bot=?", [bot])?;
+    if !has_table(db, "bot_limits")? {
+        return Ok(());
+    }
+    let owner: Option<Id> = db
+        .query_row("SELECT owner FROM bots WHERE id=?", [bot], |r| r.get(0))
+        .optional()?;
+    if db.execute("DELETE FROM bot_limits WHERE bot=?", [bot])? > 0 {
+        if let Some(owner) = owner {
+            raise(db, owner)?;
+        }
     }
     Ok(())
 }
 
-/// A member left: the limits of all their bots, and their version, go.
+/// A member left: the limits of all their bots go, and their version goes
+/// up (it is kept, so it never goes back to a number already used).
 pub(crate) fn forget_owner(db: &Connection, member: Id) -> Result<()> {
-    if has_table(db, "bot_limits")? {
-        db.execute(
-            "DELETE FROM bot_limits WHERE bot IN (SELECT id FROM bots WHERE owner=?)",
-            [member],
-        )?;
+    if !has_table(db, "bot_limits")? {
+        return Ok(());
     }
-    if has_table(db, "bot_limit_versions")? {
-        db.execute("DELETE FROM bot_limit_versions WHERE owner=?", [member])?;
+    let gone = db.execute(
+        "DELETE FROM bot_limits WHERE bot IN (SELECT id FROM bots WHERE owner=?)",
+        [member],
+    )?;
+    if gone > 0 {
+        raise(db, member)?;
     }
     Ok(())
 }
@@ -303,17 +327,7 @@ impl Session<'_> {
                 )?;
                 changed = true;
             }
-            let version = if changed {
-                let next = current.checked_add(1).ok_or(Limit)?;
-                db.execute(
-                    "INSERT INTO bot_limit_versions VALUES(?,?)
-                     ON CONFLICT(owner) DO UPDATE SET version=excluded.version",
-                    params![id, i64::try_from(next).map_err(|_| Limit)?],
-                )?;
-                next
-            } else {
-                current
-            };
+            let version = if changed { raise(db, id)? } else { current };
             db.execute(
                 "INSERT INTO bot_limit_receipts VALUES(?,?,?,?,?)",
                 params![

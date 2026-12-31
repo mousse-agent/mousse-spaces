@@ -630,10 +630,11 @@ fn a_limit_goes_with_its_bot_or_its_owner_and_survives_a_restart() {
         .unwrap();
     a.set_limits(MINA, a.owner, 51, 0, &[(calc, vec![a.build])])
         .unwrap();
-    // Removing Build drops its limit; Calc's limit keeps naming it, which
-    // starts nothing.
+    // Removing Build drops its limit and raises Jo's version, so a reader
+    // holding version 1 sees the change; Calc's limit keeps naming Build,
+    // which starts nothing, and Mina's version stays.
     a.by(JO, 52, RemoveBot(a.build)).unwrap();
-    assert_eq!(a.limits(JO), (1, vec![limit(a.notes, &[])]));
+    assert_eq!(a.limits(JO), (2, vec![limit(a.notes, &[])]));
     assert_eq!(a.limits(MINA), (1, vec![limit(calc, &[a.build])]));
     // Jo is removed: Notes's limit and Jo's limits receipts go too.
     a.by(MINA, 53, RemoveMember(a.jo)).unwrap();
@@ -645,6 +646,9 @@ fn a_limit_goes_with_its_bot_or_its_owner_and_survives_a_restart() {
     let receipts = "SELECT count(*) FROM bot_limit_receipts WHERE actor=?";
     assert_eq!(count(receipts, key(JO).public_key().as_bytes()), 0);
     assert_eq!(count(receipts, key(MINA).public_key().as_bytes()), 1);
+    // Jo's version is kept and went up again, never back to a used number.
+    let versions = "SELECT version FROM bot_limit_versions WHERE owner=?";
+    assert_eq!(count(versions, &a.jo), 3);
     // Reopened, the store keeps the rest and enforces it.
     let Atlas {
         root, store, group, ..
