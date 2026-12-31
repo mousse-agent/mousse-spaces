@@ -343,8 +343,9 @@ pub(crate) fn revoke_endpoint_in(
         let disabled_bots = bots_before.saturating_sub(bots_after) as u64;
         // A revoked device no longer runs its bots, which no longer read
         // their channels: as a device revoke does, the Group takes a new
-        // revision, so nothing checked against the old readers commits.
-        if !to_revoke.is_empty() {
+        // revision, so nothing checked against the old readers commits. So
+        // does a bot disabled here that an earlier revoke left running.
+        if !to_revoke.is_empty() || disabled_bots > 0 {
             crate::account::bump(&tx)?;
         }
 
