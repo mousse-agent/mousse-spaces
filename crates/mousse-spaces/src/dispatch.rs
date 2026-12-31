@@ -301,8 +301,10 @@ impl Managed {
 pub(crate) enum EffectiveDeadline {
     None,
     Until(Instant),
+    /// The pass or the lease ran out, or the Space has other terms or is not
+    /// this node's now. None of it says that access ended: a new sign-in
+    /// tells how it stands.
     Expired,
-    Denied,
 }
 /// A managed session's grant and the policy it was admitted under.
 #[derive(Clone, Copy)]
@@ -568,18 +570,15 @@ impl State {
             let map = assignments.lock();
             map.get(&g.grant.receipt.space_id).copied()
         };
-        let Some(assigned) = assigned else {
-            return EffectiveDeadline::Denied;
-        };
-        if assigned.epoch != g.grant.receipt.epoch
-            || assigned.limits != g.grant.limits
-            || assigned.history_days != g.history_days
-        {
-            return EffectiveDeadline::Denied;
-        }
-        if now_ms >= assigned.lease_until || now >= g.pass_deadline {
+        let Some(assigned) = assigned.filter(|a| {
+            a.epoch == g.grant.receipt.epoch
+                && a.limits == g.grant.limits
+                && a.history_days == g.history_days
+                && now_ms < a.lease_until
+                && now < g.pass_deadline
+        }) else {
             return EffectiveDeadline::Expired;
-        }
+        };
         let effective = g.effective_grant(&assigned, now_ms, now).deadline;
         if now >= effective {
             EffectiveDeadline::Expired
@@ -749,6 +748,22 @@ fn failure(error: Option<&spaces_store::Error>) -> (&'static str, u64) {
     }
 }
 
+/// What ends a watch for good. `None` for the rest, a fault of the server
+/// for example: the app signs in again and hears how it stands. Told as a
+/// refusal it would throw away the messages it keeps.
+pub(crate) fn refusal(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Option<&'static str> {
+    if error.is::<UpdateRequired>() {
+        return Some("update_required");
+    }
+    if error.is::<ResetRequired>() {
+        return Some("reset_required");
+    }
+    let (code, _) = failure(Some(error.downcast_ref()?));
+    matches!(code, "access_denied" | "update_required").then_some(code)
+}
+
 impl Backend {
     pub fn standalone(store: Service, creator: Option<PublicKey>) -> Self {
         Self::Standalone {
@@ -894,6 +909,9 @@ impl Engine {
                     ("reset_required", 0)
                 } else if err.is::<crate::private::InvalidRecord>() {
                     ("invalid_record", 0)
+                } else if request.kind == "reauth" && !err.is::<spaces_store::Error>() {
+                    // The pass doesn't fit. That is no refusal of the person.
+                    ("pass_invalid", 0)
                 } else {
                     failure(err.downcast_ref::<spaces_store::Error>())
                 };

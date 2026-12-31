@@ -973,10 +973,11 @@ the store opens them; their earlier members have no person reference.
 `ISSUER_KEYS` and `ASSIGNMENTS` are read at startup and again on `reload`,
 never by themselves: send it after replacing either. `reloaded` means that
 both are in use, for the next login on. A Space that was left out or whose
-terms changed ends its open sessions and subscriptions at once. When a file is
-refused the reply is `invalid_files`; the other one still applies. Without an
-answer the server may hold the old files: no session outlives the lease in
-`ASSIGNMENTS`, so access ends then.
+terms changed ends its open sessions and subscriptions at once, with close code
+1013 as for a pass that ran out: the app signs in again and hears how it
+stands. When a file is refused the reply is `invalid_files`; the other one
+still applies. Without an answer the server may hold the old files: no session
+outlives the lease in `ASSIGNMENTS`, so access ends then.
 
 Both files are sealed, so a torn or altered copy is never read as a smaller
 set (an empty `ASSIGNMENTS` would revoke every Space):
