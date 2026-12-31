@@ -4,7 +4,7 @@
 //! the file again ([`crate::version`]).
 use crate::{
     bots::{has_column, has_table},
-    version, Connection, Id, Result,
+    stream, version, Connection, Id, Result,
 };
 use rusqlite::{params, TransactionBehavior::Immediate};
 use spaces_core::wire::{
@@ -27,6 +27,7 @@ const BESIDE: &str = "
 
 /// Bring a Group file that was just opened to this build's format.
 pub(crate) fn run(db: &mut Connection) -> Result<()> {
+    stream::name_run(db)?;
     if version::current(db)? {
         return Ok(());
     }
@@ -34,6 +35,14 @@ pub(crate) fn run(db: &mut Connection) -> Result<()> {
     older(&tx)?;
     install(&tx)?;
     identities(&tx)?;
+    stream::start(&tx)?;
+    if has_table(&tx, "member_reads")? {
+        tx.execute_batch(
+            "INSERT INTO read_places(member,channel,parent,seq,following)
+                SELECT member_id,channel_id,x'',seq,0 FROM member_reads WHERE seq>0;
+             DROP TABLE member_reads;",
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }

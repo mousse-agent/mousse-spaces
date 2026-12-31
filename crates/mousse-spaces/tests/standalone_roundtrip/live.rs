@@ -1,10 +1,14 @@
 use super::*;
 use spaces_client::{Client, Event, Subscription};
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(super) const WAIT: Duration = Duration::from_secs(20);
 
 /// A Group with owner Mina and member Jo, served by a fresh listener.
-async fn group(root: &Path, mina: &SoftwareKey, jo: &SoftwareKey) -> (Running, Id, Id, Id) {
+pub(super) async fn group(
+    root: &Path,
+    mina: &SoftwareKey,
+    jo: &SoftwareKey,
+) -> (Running, Id, Id, Id) {
     group_with(root, mina, jo, Default::default()).await
 }
 
@@ -508,7 +512,7 @@ async fn a_command_ack_is_sent_before_a_later_removal_commits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_annotations_reach_declared_clients_and_leave_older_clients_unchanged() {
+async fn live_messages_carry_their_annotations() {
     let root = tempfile::tempdir().unwrap();
     let (mina, jo, bot_key) = (key(3), key(4), key(20));
     let (server, group, general, jo_id) = group(root.path(), &mina, &jo).await;
@@ -549,7 +553,6 @@ async fn live_annotations_reach_declared_clients_and_leave_older_clients_unchang
         .await
         .unwrap();
 
-    // New client declares live-annotations; older client declares no features.
     let (mut current, _) = e
         .open(&jo, group)
         .await
@@ -557,19 +560,9 @@ async fn live_annotations_reach_declared_clients_and_leave_older_clients_unchang
         .subscribe(&[(general, 0)])
         .await
         .unwrap();
-    let mut older_endpoint = e.clone();
-    older_endpoint.declare_features = false;
-    let (mut older, _) = older_endpoint
-        .open(&jo, group)
-        .await
-        .unwrap()
-        .subscribe(&[(general, 0)])
-        .await
-        .unwrap();
-
-    // 1. Plain message: no annotation for either client.
+    // 1. Plain message: no annotation.
     post(&mut owner, general, "plain").await;
-    // 2. Mention message: annotation with mentions reaches only the declaring client.
+    // 2. Mention message: annotation with its mentions.
     let ask = person
         .prepare_mentioning(general, "Build, please check", vec![bot])
         .unwrap();
@@ -580,7 +573,7 @@ async fn live_annotations_reach_declared_clients_and_leave_older_clients_unchang
         .acknowledge()
         .await
         .unwrap();
-    // 3. Bot reply: annotation with bot ID reaches only the declaring client.
+    // 3. Bot reply: annotation with the bot's ID.
     let mut runner = e.open_bot(&bot_key, group).await.unwrap();
     let reply = runner.prepare_reply(general, "Checked", vec![]).unwrap();
     runner
@@ -607,22 +600,14 @@ async fn live_annotations_reach_declared_clients_and_leave_older_clients_unchang
     assert!(meta1.is_none());
     let (seq2, text2, meta2) = next_msg(&mut current).await;
     assert_eq!((seq2, text2.as_str()), (2, "Build, please check"));
-    let meta2 = meta2.expect("declaring client must receive mention annotation");
+    let meta2 = meta2.expect("the mention annotation");
     assert_eq!(meta2.mentions, vec![bot]);
     assert_eq!(meta2.bot, None);
     let (seq3, text3, meta3) = next_msg(&mut current).await;
     assert_eq!((seq3, text3.as_str()), (3, "Checked"));
-    let meta3 = meta3.expect("declaring client must receive bot-reply annotation");
+    let meta3 = meta3.expect("the bot reply annotation");
     assert!(meta3.mentions.is_empty());
     assert_eq!(meta3.bot, Some(bot));
-
-    // Older client receives all three messages with no annotations (unchanged frames).
-    for (expected_seq, expected_text) in [(1, "plain"), (2, "Build, please check"), (3, "Checked")]
-    {
-        let (seq, text, meta) = next_msg(&mut older).await;
-        assert_eq!((seq, text.as_str()), (expected_seq, expected_text));
-        assert!(meta.is_none(), "older client must not receive annotations");
-    }
 
     server.shutdown().await;
 }
@@ -665,7 +650,7 @@ async fn watch_resume_handles_cursors_revision_read_marks_and_resets() {
         .await
         .unwrap();
     let mut jo_client = e.open(&jo, group).await.unwrap();
-    let read_now = jo_client.advance_read(general, 2).await.unwrap().unwrap();
+    let read_now = jo_client.read_to(general, None, 2).await.unwrap().0;
     assert_eq!(read_now, 2);
 
     // 3. Resume from saved cursors, revision, and read marks: reply carries
@@ -730,18 +715,6 @@ async fn watch_resume_handles_cursors_revision_read_marks_and_resets() {
         })
         .await;
     assert_eq!(res.err(), Some(Error::ResetRequired));
-
-    // 5. Legacy client (`declare_features = false`) with cursor ahead of head
-    // keeps the old `Error::Denied` behaviour.
-    let mut older = e.clone();
-    older.declare_features = false;
-    let res = older
-        .open(&jo, group)
-        .await
-        .unwrap()
-        .subscribe(&[(general, 99)])
-        .await;
-    assert_eq!(res.err(), Some(Error::Denied));
     server.shutdown().await;
 }
 

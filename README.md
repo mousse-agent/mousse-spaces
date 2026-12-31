@@ -325,10 +325,12 @@ reads. A list is never cut short.
 
 A server that names `unread-own` in `challenge` key 2 answers
 `channel.unread` `{1: [[channelId, after], ...]}` (1–512 entries) with
-`{1: [count, ...]}` in the same order: the messages above both `after` and
-the retention floor that the caller's member did not write as a person, from
-any of its devices. A bot's message is never its owner's own. A channel the
-caller cannot see counts 0; bots are refused. Clients never declare the name.
+`{1: [count, ...], 2: [count, ...]}` in the same order: the messages of the
+main list above `after`, and the unread replies that count for the caller.
+Neither has what the caller's member wrote as a person, from any of its
+devices, what is removed, or what expired. A bot's message is never its
+owner's own. A channel the caller cannot see counts 0; bots are refused.
+Clients never declare the name.
 
 A summary is `(channelId, name, isGeneral, head)`. The head is the latest
 channel sequence, zero when empty. It advances independently of the Group
@@ -533,7 +535,7 @@ once per message. Digests are of the signed records, not of their envelopes.
 ### Replies and changes
 
 Two more signed records (`crates/spaces-core/src/wire/context.rs` and
-`change.rs`). The store keeps and checks them; no frame carries them yet.
+`change.rs`).
 
 - `mousse-spaces-message-context-v1` stands beside a message like its
   annotation: the message it replies to, whether the reply stands in the main
@@ -554,6 +556,35 @@ Removing takes the words, files, names, reactions and other changes at once.
 The number, the signed removal and the receipts stay, so a retry is still
 answered and brings nothing back. The bytes on disk go when SQLite reuses
 them.
+
+A server that names `message-changes-v1` in `challenge` key 2 hands out
+messages as they stand now, whole: the words, who is named, the files, the
+reactions, how many replies there are, and the chosen answer
+(`crates/spaces-core/src/wire/messages.rs` has every field). It lets no client
+sign in that does not declare the name (`update_required`), because an older
+app would go on showing words that are gone. A client that reaches a server
+without it reports `server_update_required`.
+
+| Request | What it does |
+| --- | --- |
+| `message.list` | A page of a channel's main list or of the replies to one message: the newest, before or after a number, or around a message. It says which numbers it covers, so a message missing in between is gone. |
+| `message.get` | Up to 64 messages by their IDs. |
+| `message.change` | Takes a signed change, with the new words. The reply is the message as it stands then: saved, changed by somebody faster, or gone. |
+| `message.watch` | New and changed messages of the named channels, from where the device left off or from now. |
+
+A watch is one stream for catching up and for what is new. Every change moves
+its channel's clock by one, and the message carries that number. A device keeps
+the last `place` it got and gives it back when it returns; it then gets every
+message with a higher clock, once, in its newest state. A place also names the
+run of the server that gave it out. If the server was restored from a copy, it
+doesn't know that run or never got as far, and answers `reset`: the device
+reads its lists again.
+
+`send` key 8 carries the context of a message, and `read.advance` key 3 the
+message whose replies were read. Each member has a place in the main list and
+one under each message whose replies count for them: they wrote it, wrote
+there, or were named there. Moves of these places come with the watch, to the
+member's own devices only.
 
 ### One format for every Group file
 

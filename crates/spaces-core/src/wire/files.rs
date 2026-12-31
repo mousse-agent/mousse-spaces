@@ -173,6 +173,13 @@ impl MessageFiles {
     /// record whose `fallback` is set must come with the fallback line as
     /// the message text.
     pub fn verify(raw: &[u8], message: &Message, digest: Hash) -> Result<Self> {
+        let record = Self::of(raw, message, digest)?;
+        ensure(!record.fallback || message.text == fallback_text(record.files.len()))?;
+        Ok(record)
+    }
+    /// The same for a message whose words were changed since: its first text,
+    /// which the fallback line would have to be, is gone.
+    pub fn of(raw: &[u8], message: &Message, digest: Hash) -> Result<Self> {
         ensure(raw.len() <= RECORD)?;
         let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
         let mut f = Fields::decode(&env.record)?;
@@ -196,7 +203,6 @@ impl MessageFiles {
                 && id == message.id
                 && record_digest == digest
                 && author == message.author
-                && (!fallback || message.text == fallback_text(files.len()))
                 && env.verify(&author).is_ok(),
         )?;
         Ok(Self {
@@ -374,7 +380,7 @@ mod tests {
         assert!(Frame::decode(&frame("file.part", CHUNK + 1024)).is_err());
         assert!(Frame::decode(&frame("send", super::super::FRAME - 64)).is_err());
         assert!(Frame::decode(&frame("file.read", CONTROL)).is_err());
-        assert!(Frame::decode(&frame("event", MESSAGE + 4096)).is_err());
+        assert!(Frame::decode(&frame("info", MESSAGE + 4096)).is_err());
     }
 
     #[test]

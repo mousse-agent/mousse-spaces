@@ -145,7 +145,7 @@ async fn retention_is_set_by_moderators_and_reported_in_group_info() {
 }
 
 #[tokio::test]
-async fn only_clients_that_declare_the_floor_get_a_page_with_a_gap() {
+async fn a_page_and_a_watch_start_where_messages_were_deleted() {
     let root = tempfile::tempdir().unwrap();
     let mina = key(3);
     let mut store = Service::open(root.path()).unwrap();
@@ -174,13 +174,6 @@ async fn only_clients_that_declare_the_floor_get_a_page_with_a_gap() {
     let mut current = server.endpoint.open(&mina, g.group).await.unwrap();
     let page = current.history(g.general, None).await.unwrap();
     assert_eq!((page.head, page.floor, page.rows.len()), (2, 2, 0));
-    let mut older = server.endpoint.clone();
-    older.declare_features = false;
-    let mut legacy = older.open(&mina, g.group).await.unwrap();
-    assert!(matches!(
-        legacy.history(g.general, None).await,
-        Err(Error::UpdateRequired)
-    ));
     // Live delivery from before the floor skips the purged messages.
     let (mut sub, heads) = server
         .endpoint
@@ -209,22 +202,5 @@ async fn only_clients_that_declare_the_floor_get_a_page_with_a_gap() {
         spaces_client::Event::Message { seq: 3, .. }
     ));
     assert_eq!(sub.cursors(), [(g.general, 3)]);
-    // A subscriber that did not declare the feature is closed with
-    // update_required when the floor overtakes its cursor.
-    let mut older = server.endpoint.clone();
-    older.declare_features = false;
-    let (mut legacy, _) = older
-        .open(&mina, g.group)
-        .await
-        .unwrap()
-        .subscribe(&[(g.general, 0)])
-        .await
-        .unwrap();
-    assert!(matches!(
-        timeout(Duration::from_secs(20), legacy.next())
-            .await
-            .unwrap(),
-        Err(Error::UpdateRequired)
-    ));
     server.shutdown().await;
 }

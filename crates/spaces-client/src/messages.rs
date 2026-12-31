@@ -1,0 +1,686 @@
+//! Messages as they stand now, whole: a page of a list, messages by their
+//! IDs, changes, and the watch that tells of new and changed ones
+//! (`wire::messages`). Each is checked against what its writer signed.
+use crate::{
+    body, check_send_frame, count, live::Subscription, pack, random, Client, Draft, Error, Result,
+};
+use spaces_core::{
+    wire::{
+        bytes,
+        change::{Change, Reference, State, Target},
+        context::{Context, Everyone},
+        directory::ID_PAGE,
+        ensure,
+        files::MessageFiles,
+        mentions,
+        messages::{
+            self as wire, At, Content, Current, Get, Got, List, Listing, Partial, Place, Replies,
+            Watched, MAX_IDS,
+        },
+        reactions::valid_emoji,
+        Hash, SpaceSigner,
+        Value::Uint,
+        MESSAGE,
+    },
+    Id,
+};
+
+/// The words of a message.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Text {
+    Whole(String),
+    /// They are long: read them with [`Client::long_words`]. `lead` is how
+    /// they begin, for a message that was sent with them.
+    Long {
+        lead: Option<String>,
+        length: u64,
+        sha256: Hash,
+    },
+}
+
+/// What a message says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Said {
+    pub text: Text,
+    /// The change that made these words, and when the server took it. `None`:
+    /// they are the first.
+    pub edited: Option<(Id, u64)>,
+    /// The bots, people and groups of people the words name.
+    pub bots: Vec<Id>,
+    pub people: Vec<Id>,
+    pub everyone: Option<Everyone>,
+    pub files: Option<MessageFiles>,
+}
+
+/// The last choice of an answer under a question.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    /// Which choice this is, who made it, and when.
+    pub version: Id,
+    pub by: Id,
+    pub at: u64,
+    /// The reply chosen, with the version of its words. `None`: the choice
+    /// was taken back.
+    pub chosen: Option<Reference>,
+    /// That reply as it stands now, without its own replies and answer.
+    pub reply: Option<Box<Post>>,
+}
+
+/// A message as it stands now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Post {
+    pub channel: Id,
+    /// Who wrote it, and when. A change of it names all of this.
+    pub wrote: Target,
+    pub seq: u64,
+    pub committed: u64,
+    pub clock: u64,
+    /// The message it replies to, and whether it stands in the main list too.
+    pub parent: Option<Id>,
+    pub also: bool,
+    /// `Err`: the member who removed it, and when.
+    pub said: std::result::Result<Said, (Id, u64)>,
+    pub reactions: Vec<(String, Vec<Id>)>,
+    pub replies: Option<Replies>,
+    pub answer: Option<Answer>,
+    /// What a live event had no room for. [`Client::posts`] has it.
+    pub partial: Partial,
+}
+
+impl Post {
+    pub fn id(&self) -> Id {
+        self.wrote.message
+    }
+
+    /// The version of its words.
+    pub fn version(&self) -> Option<Id> {
+        self.said.as_ref().ok()?.edited.map(|(version, _)| version)
+    }
+
+    fn verify(group: Id, channel: Id, m: Current) -> Result<Self> {
+        let place = |raw: Option<Vec<u8>>, message: &_, digest| -> Result<_> {
+            let context = raw.map(|raw| Context::verify(&raw, message, digest));
+            let context = context.transpose()?;
+            // What it replies to is the writer's word, not the server's.
+            let said = context
+                .as_ref()
+                .map_or((None, false), |c| (c.parent, c.also));
+            ensure(said == (m.parent, m.also))?;
+            Ok(context)
+        };
+        let change = |signed: &[u8]| -> Result<Change> {
+            let (c, _) = Change::verify(signed)?;
+            ensure(c.group == group && c.channel == channel)?;
+            Ok(c)
+        };
+        let (wrote, said) = match m.content {
+            Content::Sent { signed, body } => {
+                let long = body::verified_body(&signed, body)?;
+                let (message, annotation, extension) =
+                    crate::verified_extended(&signed, m.meta, m.extension)?;
+                ensure(message.group == group && message.channel == channel)?;
+                let digest = spaces_core::wire::Message::verify(&signed)?.1;
+                let context = place(m.context, &message, digest)?;
+                let files = m
+                    .files
+                    .map(|raw| MessageFiles::verify(&raw, &message, digest));
+                let bot = annotation.as_ref().and_then(|a| a.bot);
+                let said = Said {
+                    edited: None,
+                    bots: annotation
+                        .as_ref()
+                        .map_or_else(Vec::new, |a| mentions::merged(a, extension.as_ref())),
+                    people: context.as_ref().map_or_else(Vec::new, |c| c.people.clone()),
+                    everyone: context.and_then(|c| c.everyone),
+                    files: files.transpose()?,
+                    text: Text::Whole(String::new()),
+                };
+                let wrote = Target::of(&message, digest, bot);
+                let text = match long {
+                    None => Text::Whole(message.text),
+                    Some(long) => Text::Long {
+                        lead: Some(message.text),
+                        length: long.length,
+                        sha256: long.sha256,
+                    },
+                };
+                (wrote, Ok(Said { text, ..said }))
+            }
+            Content::Edited {
+                change: stated,
+                words,
+            } => {
+                let c = change(&stated.signed)?;
+                let State::Words(w) = &c.state else {
+                    return Err(Error::Invalid);
+                };
+                // Words are only ever their writer's.
+                ensure(c.member == c.target.member && c.target.bot.is_none())?;
+                let text = match words {
+                    Some(words) => Text::Whole(w.check(&words)?),
+                    None => Text::Long {
+                        lead: None,
+                        length: w.length,
+                        sha256: w.sha256,
+                    },
+                };
+                // The files and the context were signed with the first words.
+                let (message, digest) = (c.message(String::new()), c.target.digest);
+                place(m.context, &message, digest)?;
+                let files = m.files.map(|raw| MessageFiles::of(&raw, &message, digest));
+                let mut files = files.transpose()?;
+                if let Some(files) = &mut files {
+                    files.fallback = false;
+                }
+                let said = Said {
+                    text,
+                    edited: Some((c.id, stated.committed)),
+                    bots: w.bots.clone(),
+                    people: w.people.clone(),
+                    everyone: w.everyone,
+                    files,
+                };
+                (c.target, Ok(said))
+            }
+            Content::Removed(stated) => {
+                let c = change(&stated.signed)?;
+                ensure(c.state == State::Removed)?;
+                (c.target, Err((c.member, stated.committed)))
+            }
+        };
+        ensure(wrote.message == m.id && m.reactions.iter().all(|(e, _)| valid_emoji(e)))?;
+        let answer = m.answer.map(|a| {
+            let c = change(&a.change.signed)?;
+            let State::Answer { reply: chosen, .. } = c.state else {
+                return Err(Error::Invalid);
+            };
+            let reply = a.reply.map(|reply| Self::verify(group, channel, *reply));
+            let reply = reply.transpose()?;
+            ensure(c.target.message == m.id)?;
+            ensure(
+                reply
+                    .as_ref()
+                    .is_none_or(|r| chosen.is_some_and(|c| c.message == r.id())),
+            )?;
+            Ok(Answer {
+                version: c.id,
+                by: c.member,
+                at: a.change.committed,
+                chosen,
+                reply: reply.map(Box::new),
+            })
+        });
+        Ok(Self {
+            channel,
+            wrote,
+            seq: m.seq,
+            committed: m.committed,
+            clock: m.clock,
+            parent: m.parent,
+            also: m.also,
+            said,
+            reactions: m.reactions,
+            replies: m.replies,
+            answer: answer.transpose()?,
+            partial: m.partial,
+        })
+    }
+}
+
+/// A page of a channel's main list, or of the replies to one message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Page {
+    /// The message whose replies these are.
+    pub parent: Option<Id>,
+    pub clock: u64,
+    pub head: u64,
+    pub floor: u64,
+    /// Every message of this list with a number in `from..=to` is here.
+    pub from: u64,
+    pub to: u64,
+    /// More of this list lies before `from`, or after `to`.
+    pub older: bool,
+    pub newer: bool,
+    /// The reader's place in this list.
+    pub read: Option<u64>,
+    pub posts: Vec<Post>,
+    /// What the replies among them answer, where it isn't one of them.
+    /// `None`: it is no longer kept.
+    pub parents: Vec<(Id, Option<Post>)>,
+}
+
+/// What became of a change. None of it is an error.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// It is in, now or since an earlier try. The message as it stands now.
+    Saved(Box<Post>),
+    /// Somebody was faster. Nothing was written; this is the newest state.
+    Changed(Box<Post>),
+    /// This message, the target or the chosen reply, is removed or no longer
+    /// kept. Nothing was written.
+    Gone { message: Id, removed: bool },
+}
+
+impl<K: SpaceSigner + ?Sized> Client<'_, K> {
+    /// An older server would show words that were changed or removed.
+    fn whole_messages(&self) -> Result<()> {
+        if self.transport.server_changes {
+            Ok(())
+        } else {
+            Err(Error::ServerUpdateRequired)
+        }
+    }
+
+    /// Reply to `parent`, in the main list too with `also`, and name people.
+    /// Call it before the first try of the draft.
+    pub fn in_context(
+        &self,
+        mut draft: Draft,
+        parent: Option<Id>,
+        also: bool,
+        mut people: Vec<Id>,
+        everyone: Option<Everyone>,
+    ) -> Result<Draft> {
+        people.sort_unstable();
+        people.dedup();
+        let context = Context {
+            parent,
+            also,
+            people,
+            everyone,
+            ..Context::for_message(&draft.signed)?
+        };
+        draft.context = match context.is_empty() {
+            true => None,
+            false => Some(context.signed_with(self.device)?),
+        };
+        Ok(draft)
+    }
+
+    /// A page of a list. What the server had no room for is read too.
+    pub async fn list(&mut self, ask: &List) -> Result<Page> {
+        self.whole_messages()?;
+        let page = Listing::decode(self.ask(wire::LIST, ask.encode()).await?)?;
+        let (group, channel) = (self.group, ask.channel);
+        ensure(page.parent == ask.parent || matches!(ask.at, At::Around(_)))?;
+        let mut posts = Vec::with_capacity(page.messages.len());
+        for m in page.messages {
+            let post = Post::verify(group, channel, m)?;
+            ensure(post.parent == page.parent || (page.parent.is_none() && post.also))?;
+            posts.push(post);
+        }
+        let mut parents = Vec::with_capacity(page.parents.len());
+        for (id, parent) in page.parents {
+            let parent = parent
+                .map(|m| Post::verify(group, channel, m))
+                .transpose()?;
+            ensure(parent.as_ref().is_none_or(|p| p.id() == id))?;
+            parents.push((id, parent));
+        }
+        let mut missing: Vec<Id> = posts.iter().filter_map(|p| p.parent).collect();
+        missing.extend(page.parent);
+        missing.retain(|id| {
+            parents.iter().all(|(known, _)| known != id) && posts.iter().all(|p| p.id() != *id)
+        });
+        missing.sort_unstable();
+        missing.dedup();
+        for ids in missing.chunks(MAX_IDS) {
+            let (_, mut found) = self.get(channel, ids).await?;
+            for id in ids {
+                let at = found.iter().position(|p| p.id() == *id);
+                parents.push((*id, at.map(|at| found.swap_remove(at))));
+            }
+        }
+        for post in posts
+            .iter_mut()
+            .chain(parents.iter_mut().filter_map(|(_, p)| p.as_mut()))
+        {
+            self.complete(post).await?;
+        }
+        Ok(Page {
+            parent: page.parent,
+            clock: page.clock,
+            head: page.head,
+            floor: page.floor,
+            from: page.from,
+            to: page.to,
+            older: page.older,
+            newer: page.newer,
+            read: page.read,
+            posts,
+            parents,
+        })
+    }
+
+    /// Messages of `channel` by their IDs (1 to [`MAX_IDS`]), in the order
+    /// asked, and the channel's clock before them. One that is left out is no
+    /// longer kept, or never was in this channel.
+    pub async fn posts(&mut self, channel: Id, ids: &[Id]) -> Result<(u64, Vec<Post>)> {
+        self.whole_messages()?;
+        let (clock, mut posts) = self.get(channel, ids).await?;
+        for post in &mut posts {
+            self.complete(post).await?;
+        }
+        Ok((clock, posts))
+    }
+
+    /// The same, as far as they fit.
+    async fn get(&mut self, channel: Id, ids: &[Id]) -> Result<(u64, Vec<Post>)> {
+        if ids.is_empty() || ids.len() > MAX_IDS {
+            return Err(Error::Limit);
+        }
+        let mut clock = None;
+        let mut posts = Vec::with_capacity(ids.len());
+        let mut left = ids;
+        loop {
+            let ask = Get {
+                channel,
+                messages: left.to_vec(),
+            };
+            let got = Got::decode(self.ask(wire::GET, ask.encode()).await?)?;
+            let clock = *clock.get_or_insert(got.clock);
+            for m in got.messages {
+                let at = left.iter().position(|id| *id == m.id);
+                left = &left[at.ok_or(Error::Invalid)? + 1..];
+                posts.push(Post::verify(self.group, channel, m)?);
+            }
+            if !got.more || left.is_empty() {
+                return Ok((clock, posts));
+            }
+        }
+    }
+
+    /// Read what a message is missing.
+    async fn complete(&mut self, post: &mut Post) -> Result<()> {
+        let channel = post.channel;
+        let chosen = post.answer.as_ref().and_then(|a| a.chosen);
+        if let (true, Some(chosen)) = (post.partial.answer, chosen) {
+            let mut reply = self.get(channel, &[chosen.message]).await?.1.pop();
+            if let Some(reply) = &mut reply {
+                (reply.replies, reply.answer) = (None, None);
+                reply.partial.answer = false;
+                self.read_reactions(reply).await?;
+            }
+            if let Some(answer) = &mut post.answer {
+                answer.reply = reply.map(Box::new);
+            }
+        }
+        post.partial.answer = false;
+        self.read_reactions(post).await
+    }
+
+    async fn read_reactions(&mut self, post: &mut Post) -> Result<()> {
+        if post.partial.reactions {
+            let found = self.reactions(post.channel, &[post.id()]).await?.pop();
+            post.reactions = found.map_or_else(Vec::new, |entry| entry.reactions);
+            post.partial.reactions = false;
+        }
+        Ok(())
+    }
+
+    /// The words of a message that are too long to come with it.
+    pub async fn long_words(&mut self, post: &Post) -> Result<String> {
+        let Ok(said) = &post.said else {
+            return Err(Error::Gone);
+        };
+        match &said.text {
+            Text::Whole(text) => Ok(text.clone()),
+            Text::Long { length, sha256, .. } => {
+                let t = self.ready().await?;
+                body::read_whole(t, post.channel, post.id(), *length, *sha256).await
+            }
+        }
+    }
+
+    /// Change a message: sign its new `state` as the change `id` of the time
+    /// `created`, and send it. `text` has the new words, if it is an edit;
+    /// this binds them. The same input is the same change to the server, so
+    /// one whose answer was lost may be sent again.
+    pub async fn change(
+        &mut self,
+        channel: Id,
+        id: Id,
+        created: u64,
+        target: Target,
+        state: State,
+        text: &str,
+    ) -> Result<Outcome> {
+        self.whole_messages()?;
+        let (message, edit) = (target.message, matches!(state, State::Words(_)));
+        let state = match state {
+            State::Words(words) => State::Words(words.of(text)),
+            other => other,
+        };
+        let signed = Change {
+            group: self.group,
+            channel,
+            id,
+            member: self.member,
+            device: self.device.public_key(),
+            created,
+            target,
+            state,
+        }
+        .signed_with(self.device)?;
+        let long = edit && text.len() > MESSAGE;
+        let upload = match long {
+            true => Some(self.upload_text(channel, text).await?),
+            false => None,
+        };
+        let words = (edit && !long).then_some(text.as_bytes());
+        let body = wire::change(&signed, words, upload);
+        check_send_frame(self.group, &body, true)?;
+        let outcome = wire::Outcome::decode(self.ask(wire::CHANGE, body).await?)?;
+        let whole = |m: Box<Current>| -> Result<_> {
+            ensure(m.id == message)?;
+            Ok(Box::new(Post::verify(self.group, channel, *m)?))
+        };
+        let mut outcome = match outcome {
+            wire::Outcome::Saved(m) => Outcome::Saved(whole(m)?),
+            wire::Outcome::Changed(m) => Outcome::Changed(whole(m)?),
+            wire::Outcome::Gone { message, removed } => Outcome::Gone { message, removed },
+        };
+        if let Outcome::Saved(post) | Outcome::Changed(post) = &mut outcome {
+            self.complete(post).await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Move this member's place in the main list of `channel`, or in the
+    /// replies to `parent`, forward to `seq`. Where it is now, and how much is
+    /// unread there, if that list counts for them.
+    pub async fn read_to(
+        &mut self,
+        channel: Id,
+        parent: Option<Id>,
+        seq: u64,
+    ) -> Result<(u64, Option<u64>)> {
+        self.whole_messages()?;
+        let mut fields = vec![(1, bytes(&channel)), (2, Uint(seq))];
+        fields.extend(parent.map(|parent| (3, bytes(&parent))));
+        let mut f = self.ask("read.advance", pack(fields)).await?;
+        let at = count(&mut f, 1)?;
+        let unread = f.optional(2).map(|n| match n {
+            Uint(n) => Ok(n),
+            _ => Err(Error::Invalid),
+        });
+        f.finish()?;
+        Ok((at, unread.transpose()?))
+    }
+
+    /// Watch channels, each from the place this device kept, or from now. The
+    /// Group's changes since `revision` are told again. With `reset` a channel
+    /// starts now too: the server is not where the device left it.
+    pub async fn watch(
+        self,
+        channels: &[(Id, Option<Place>)],
+        revision: Option<u64>,
+    ) -> Result<(Subscription, Vec<Watched>)> {
+        self.whole_messages()?;
+        let mut transport = self.transport.into_inner();
+        let request = random()?;
+        let body = wire::watch(channels, revision);
+        transport.write(wire::WATCH, request, body).await?;
+        let (now, watched) = wire::decode_watching(transport.read(request, "ok").await?)?;
+        let asked = channels.iter().map(|(id, _)| id);
+        ensure(watched.iter().map(|w| &w.channel).eq(asked) && revision.is_none_or(|r| r <= now))?;
+        let places = watched.iter().map(|w| (w.channel, w.place)).collect();
+        let revision = revision.unwrap_or(now);
+        let sub = Subscription::watching(
+            transport,
+            request,
+            self.group,
+            places,
+            revision,
+            self.pass_schedule,
+        );
+        Ok((sub, watched))
+    }
+
+    /// Whether this server counts what is unread ([`Self::unread_counts`]).
+    pub fn counts_unread(&self) -> bool {
+        self.transport.server_changes
+    }
+
+    /// For each `(channel, after)`: how much is unread for this member in the
+    /// main list above that number, and among the replies that count for
+    /// them. A channel they cannot see counts 0. At most `ID_PAGE` at once.
+    pub async fn unread_counts(&mut self, asked: &[(Id, u64)]) -> Result<Vec<(u64, u64)>> {
+        use spaces_core::wire::unread;
+        self.whole_messages()?;
+        if asked.is_empty() || asked.len() > ID_PAGE as usize {
+            return Err(Error::Limit);
+        }
+        let fields = self.ask(unread::KIND, unread::request(asked)).await?;
+        unread::counts(fields, asked.len()).map_err(Into::into)
+    }
+}
+
+impl Subscription {
+    /// New and changed messages of a watched channel, in the order of the
+    /// channel's clock. The place moves with them.
+    pub(crate) fn messages(&mut self, f: spaces_core::wire::Fields) -> Result<crate::LiveEvent> {
+        let (channel, changes) = wire::Changes::decode(f)?;
+        let group = self.group;
+        let place = self.place(channel)?;
+        let mut clock = place.clock;
+        for m in &changes.messages {
+            ensure(m.clock > clock)?;
+            clock = m.clock;
+        }
+        ensure(changes.place.clock == clock && !changes.messages.is_empty())?;
+        *place = changes.place;
+        let posts = changes.messages.into_iter();
+        Ok(crate::LiveEvent::Messages {
+            channel,
+            place: changes.place,
+            posts: posts
+                .map(|m| Post::verify(group, channel, m))
+                .collect::<Result<_>>()?,
+            more: changes.more,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mousse_net_core::identity::SoftwareKey;
+    use spaces_core::wire::{
+        change::Words,
+        messages::{Partial, Stated},
+        Message,
+    };
+
+    /// The server says something else about a message than who wrote it.
+    #[test]
+    fn only_what_its_writer_signed_is_taken() {
+        let key = |n| SoftwareKey::from_secret_bytes(&[n; 32]).unwrap();
+        let (jo, mina) = (key(7), key(8));
+        let (group, channel, parent) = ([1; 16], [2; 16], Some([9; 16]));
+        let message = Message {
+            group,
+            channel,
+            id: [4; 16],
+            member: [5; 16],
+            author: jo.public_key(),
+            created: 1_700_000_000_000,
+            text: "At noon".into(),
+        };
+        let signed = message.signed(&jo).unwrap();
+        let context = Context::for_message(&signed).unwrap();
+        let context = Context { parent, ..context }.signed_with(&jo).unwrap();
+        let sent = Current {
+            id: message.id,
+            seq: 3,
+            committed: 1,
+            clock: 1,
+            parent,
+            also: false,
+            content: Content::Sent { signed, body: None },
+            meta: None,
+            extension: None,
+            context: Some(context),
+            files: None,
+            reactions: Vec::new(),
+            replies: None,
+            answer: None,
+            partial: Partial::default(),
+        };
+        let read = |m: Current| Post::verify(group, channel, m);
+        let wrote = read(sent.clone()).unwrap().wrote;
+        // It stands somewhere else.
+        let main = Current {
+            parent: None,
+            ..sent.clone()
+        };
+        assert!(read(main).is_err());
+        let both = Current {
+            also: true,
+            ..sent.clone()
+        };
+        assert!(read(both).is_err());
+
+        let change = |by: &SoftwareKey, member: u8, state: State| Stated {
+            signed: Change {
+                group,
+                channel,
+                id: [6; 16],
+                member: [member; 16],
+                device: by.public_key(),
+                created: 1_700_000_000_001,
+                target: wrote.clone(),
+                state,
+            }
+            .signed_with(by)
+            .unwrap(),
+            committed: 2,
+        };
+        let one = || State::Words(Words::default().of("At one"));
+        let edited = |change: Stated, words: &str| {
+            let words = Some(words.as_bytes().to_vec());
+            read(Current {
+                content: Content::Edited { change, words },
+                ..sent.clone()
+            })
+        };
+        let said = edited(change(&jo, 5, one()), "At one")
+            .unwrap()
+            .said
+            .unwrap();
+        assert_eq!(said.text, Text::Whole("At one".into()));
+        // Other words, words of somebody else, and an edit out of a removal.
+        assert!(edited(change(&jo, 5, one()), "At two").is_err());
+        assert!(edited(change(&mina, 3, one()), "At one").is_err());
+        assert!(edited(change(&jo, 5, State::Removed), "At one").is_err());
+        let removed = |change| {
+            read(Current {
+                content: Content::Removed(change),
+                ..sent.clone()
+            })
+        };
+        let by_mina = removed(change(&mina, 3, State::Removed)).unwrap();
+        assert_eq!(by_mina.said, Err(([3; 16], 2)));
+        assert!(removed(change(&jo, 5, one())).is_err());
+    }
+}

@@ -100,28 +100,6 @@ async fn a_long_body_round_trips_once_and_old_readers_get_the_lead_in() {
             Event::Changed { .. } | Event::Read { .. } => {}
         }
     }
-
-    // An older reader: the bounded lead-in, no record, no way to the body.
-    let mut old_endpoint = e.clone();
-    old_endpoint.declare_features = false;
-    let mut old = old_endpoint.open(&mina, group).await.unwrap();
-    assert!(!old.supports_parts());
-    let page = old.history(general, None).await.unwrap();
-    let row = &page.rows[0];
-    assert!(row.body.is_none());
-    assert!(row.message.text.len() <= MESSAGE && row.message.text.ends_with(CONTINUATION));
-    let prefix = &row.message.text[..row.message.text.len() - CONTINUATION.len()];
-    assert!(body.starts_with(prefix));
-
-    // An older connection never sends a long body: refused before sending.
-    let again = old
-        .prepare_long([8; 16], now().unwrap(), general, &body, vec![])
-        .unwrap();
-    assert!(matches!(
-        old.transmit_long(&again).await.err(),
-        Some(Error::UpdateRequired)
-    ));
-    assert_eq!(old.history(general, None).await.unwrap().head, 1);
     server.shutdown().await;
 }
 
@@ -186,12 +164,5 @@ async fn a_bot_mentioned_in_a_long_message_gets_the_body_record() {
     );
     assert!(row.message.text.ends_with(CONTINUATION));
     assert_eq!(runner.long_text(row).await.unwrap(), body);
-
-    let mut old_endpoint = e.clone();
-    old_endpoint.declare_features = false;
-    let mut old = old_endpoint.open_bot(&bot_key, g.group).await.unwrap();
-    let rows = old.mentions(None).await.unwrap().rows;
-    assert!(rows[0].row.body.is_none());
-    assert!(rows[0].row.message.text.len() <= MESSAGE);
     server.shutdown().await;
 }

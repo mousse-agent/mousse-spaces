@@ -92,8 +92,6 @@ pub(crate) struct Transport {
     pub(crate) large_rosters: bool,
     /// The server takes a large signed command in parts.
     pub(crate) large_commands: bool,
-    /// The server counts unread messages without the member's own.
-    pub(crate) unread_own: bool,
     pub(crate) server_live_reauth: bool,
     pub(crate) server_watch_resume: bool,
     /// The server pages `device.list` requests.
@@ -118,6 +116,8 @@ pub(crate) struct Transport {
     pub(crate) server_files: bool,
     /// The server echoed `parts-v1` (Stage L long bodies).
     pub(crate) server_parts: bool,
+    /// The server has whole messages, replies and changes.
+    pub(crate) server_changes: bool,
     /// The server echoed `account-devices`.
     pub(crate) server_account: bool,
     /// The request in flight is an account-device frame or login: its named
@@ -625,7 +625,6 @@ impl Transport {
             server_read_sync: false,
             large_rosters: false,
             large_commands: false,
-            unread_own: false,
             server_unbounded: false,
             server_long_names: false,
             server_role_pages: false,
@@ -642,6 +641,7 @@ impl Transport {
             server_reactions: false,
             server_files: false,
             server_parts: false,
+            server_changes: false,
             server_account: false,
             named: false,
             server_bot_asks: false,
@@ -741,6 +741,7 @@ impl Transport {
         t.server_reactions = has_feature(spaces_core::wire::reactions::FEATURE_REACTIONS);
         t.server_files = has_feature(spaces_core::wire::FEATURE_FILES);
         t.server_parts = has_feature(spaces_core::wire::FEATURE_PARTS);
+        t.server_changes = has_feature(spaces_core::wire::FEATURE_CHANGES);
         t.server_account = has_feature(spaces_core::wire::account::FEATURE_ACCOUNT_DEVICES);
         // An account-device login goes only to a server that serves it.
         if account_login(&login) && !t.server_account {
@@ -752,7 +753,6 @@ impl Transport {
         t.features_asked = endpoint.declare_features;
         t.large_rosters = has_feature(spaces_core::wire::FEATURE_LARGE_ROSTERS);
         t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
-        t.unread_own = has_feature(spaces_core::wire::FEATURE_UNREAD);
         t.server_unbounded = has_feature(spaces_core::wire::FEATURE_UNBOUNDED);
         t.server_long_names = has_feature(spaces_core::wire::FEATURE_LONG_NAMES);
         t.server_role_pages = has_feature(spaces_core::wire::FEATURE_ROLE_PAGES);
@@ -1219,7 +1219,7 @@ pub(crate) mod names {
     /// (docs/groups-wire-caps.md section 3): `unbounded-v1`,
     /// `device-request-pages`, the watch-changes feature, `files-v1`,
     /// `reactions-v1`, `account-devices`, then the names an old server never
-    /// gets ([`ORDER_ALL`]): `parts-v1`, `long-names-v1` (only for
+    /// gets ([`ORDER_ALL`]): `parts-v1`, `message-changes-v1`, `long-names-v1` (only for
     /// a host that opted in, [`ORDER_LONG_NAMES`]), `sealed-unbounded-v1`,
     /// `sealed-long-v1`. This first list stays within [`OLD_HELLO_NAMES`], so
     /// today's names reach an old server unchanged.
@@ -1244,11 +1244,11 @@ pub(crate) mod names {
 
     // A server that takes [`OLD_HELLO_NAMES`] names gets all of [`ORDER`], so
     // none of the first names is ever left out for an old server.
-    const _: () = assert!(ORDER.len() == OLD_HELLO_NAMES && ORDER_ALL.len() == ORDER.len() + 1);
+    const _: () = assert!(ORDER.len() == OLD_HELLO_NAMES && ORDER_ALL.len() == ORDER.len() + 2);
 
-    /// [`ORDER`] and `parts-v1` (Stage L long bodies): the names a server
-    /// with `hello-names-v1` gets. A server older than that predates files, so
-    /// it has no long bodies to lose.
+    /// [`ORDER`], `parts-v1` (Stage L long bodies) and `message-changes-v1`:
+    /// the names a server with `hello-names-v1` gets. A server older than that
+    /// has neither.
     pub(crate) const ORDER_ALL: &[&str] = &[
         wire::FEATURE_RETENTION_FLOOR,
         wire::FEATURE_LIVE_ANNOTATIONS,
@@ -1267,6 +1267,7 @@ pub(crate) mod names {
         wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
         wire::FEATURE_PARTS,
+        wire::FEATURE_CHANGES,
     ];
 
     /// [`ORDER_ALL`] and `long-names-v1`, for a host that reads long names.
@@ -1288,6 +1289,7 @@ pub(crate) mod names {
         wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
         wire::FEATURE_PARTS,
+        wire::FEATURE_CHANGES,
         wire::FEATURE_LONG_NAMES,
     ];
 
@@ -1311,6 +1313,7 @@ pub(crate) mod names {
         wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
         wire::FEATURE_PARTS,
+        wire::FEATURE_CHANGES,
         wire::private::SEALED_UNBOUNDED,
     ];
 
@@ -1333,6 +1336,7 @@ pub(crate) mod names {
         wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
         wire::FEATURE_PARTS,
+        wire::FEATURE_CHANGES,
         wire::FEATURE_LONG_NAMES,
         wire::private::SEALED_UNBOUNDED,
     ];
@@ -1703,9 +1707,15 @@ mod tests {
         let (last, rest) = names::ORDER_LONG_NAMES.split_last().unwrap();
         assert_eq!(*last, spaces_core::wire::FEATURE_LONG_NAMES);
         assert_eq!(rest, names::ORDER_ALL);
-        let (parts, base) = names::ORDER_ALL.split_last().unwrap();
-        assert_eq!(*parts, spaces_core::wire::FEATURE_PARTS);
+        let (base, new) = names::ORDER_ALL.split_at(names::ORDER.len());
         assert_eq!(base, names::ORDER);
+        assert_eq!(
+            new,
+            [
+                spaces_core::wire::FEATURE_PARTS,
+                spaces_core::wire::FEATURE_CHANGES
+            ]
+        );
         assert!(!names::ORDER.contains(last));
         assert!(names::ORDER.len() <= spaces_core::wire::OLD_HELLO_NAMES);
         assert_eq!(

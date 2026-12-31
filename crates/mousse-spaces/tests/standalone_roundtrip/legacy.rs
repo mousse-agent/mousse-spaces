@@ -225,11 +225,25 @@ async fn todays_client_opens_a_server_that_takes_sixteen_names() {
     let device = key(3);
     endpoint.open(&device, [5; 16]).await.unwrap();
     // It refuses every name at once and then takes the first sixteen, which
-    // leave out `parts-v1`. The next session asks with those.
+    // leave out `parts-v1` and
+    // `message-changes-v1`. The next session asks with those.
     endpoint.open(&device, [5; 16]).await.unwrap();
     let every = spaces_client::hello_names().len();
-    assert_eq!(every, 17);
+    assert_eq!(every, 18);
     assert_eq!(*server.names.lock().unwrap(), [every, 16, 16]);
+}
+
+/// A server from before changes answers as itself, but has no whole messages.
+#[tokio::test]
+async fn a_server_without_changes_has_to_be_updated() {
+    let (endpoint, server) = old_server(&Keys::generate()).await;
+    server.modern.store(true, SeqCst);
+    let device = key(3);
+    let mut client = endpoint.open(&device, [5; 16]).await.unwrap();
+    let asked = client.posts([6; 16], &[[7; 16]]).await;
+    assert_eq!(asked.err(), Some(Error::ServerUpdateRequired));
+    let watching = client.watch(&[([6; 16], None)], None).await;
+    assert_eq!(watching.err(), Some(Error::ServerUpdateRequired));
 }
 
 /// Eighteen names: 16 unknown ones, then `read-sync`, which is echoed in

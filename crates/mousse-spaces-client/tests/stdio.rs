@@ -2941,7 +2941,7 @@ async fn a_late_event_for_an_own_message_adds_no_unread() {
     assert_eq!(send(&mut p, "own-2")["result"]["sequence"], "2");
     let mina_key = key(3);
     let mut mina = e.open(&mina_key, g.group).await.unwrap();
-    assert_eq!(mina.advance_read(g.general, 2).await.unwrap(), Some(2));
+    assert_eq!(mina.read_to(g.general, None, 2).await.unwrap().0, 2);
     events_until(&mut p, is_message("2"));
     assert_eq!(unread_everywhere(&mut p, &target), [0, 0, 0]);
 
@@ -7345,7 +7345,7 @@ async fn a_read_position_that_grew_too_long_never_costs_the_page() {
     p.write("groups.open", &tail);
     relay.wait_for_hold().await;
     assert_eq!(post(&mut other).await, 10);
-    assert_eq!(other.advance_read(g.general, 10).await.unwrap(), Some(10));
+    assert_eq!(other.read_to(g.general, None, 10).await.unwrap().0, 10);
     assert!(now_ms() < relay.held() + 1900, "too late to prove anything");
     let page = p.next_frame();
     assert_eq!(page["result"]["head"], "9", "{}", page["error"]);
@@ -10547,19 +10547,6 @@ async fn a_long_text_round_trips_once_and_old_peers_see_the_lead_in() {
     let messages = page["result"]["messages"].as_array().unwrap().clone();
     assert_eq!(messages.len(), 2, "{page}");
     assert_eq!(messages[1]["text"], json!(body));
-
-    // An older reader: the bounded lead-in.
-    let mut old = e.clone();
-    old.declare_features = false;
-    let mina = key(3);
-    let mut reader = old.open(&mina, g.group).await.unwrap();
-    let rows = reader.history(g.general, None).await.unwrap().rows;
-    let lead = rows.iter().find(|r| r.seq == 2).unwrap();
-    assert!(lead.body.is_none());
-    let text = &lead.message.text;
-    assert!(text.len() <= spaces_core::wire::MESSAGE);
-    assert!(text.ends_with(spaces_core::wire::body::CONTINUATION));
-    assert!(body.starts_with(&text[..text.len() - spaces_core::wire::body::CONTINUATION.len()]));
 
     close(p);
     stop.send(()).unwrap();

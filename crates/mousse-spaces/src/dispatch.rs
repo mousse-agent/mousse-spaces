@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod account_tests;
 mod live;
+mod stream;
 use crate::turns::{Turn, Turns, Work};
 pub(crate) use live::Subscription;
 use spaces_core::creator_pairing::Failed;
@@ -433,6 +434,8 @@ pub(crate) struct Features {
     pub(crate) sealed_unbounded: bool,
     /// The client declared the device ability `sealed-long-v1` (S2).
     pub(crate) sealed_long: bool,
+    /// The client reads whole messages with their changes. No other signs in.
+    pub(crate) changes: bool,
 }
 
 /// Keep the leading `rows` that fit `budget` bytes encoded, with room for
@@ -1123,6 +1126,9 @@ impl Engine {
                         sealed_long: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::private::SEALED_LONG)),
+                        changes: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_CHANGES)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -1145,6 +1151,7 @@ impl Engine {
                     // `reactions` and `react` are served to every session;
                     // the live event only to one that declared the feature.
                     Text(wire::reactions::FEATURE_REACTIONS.into()),
+                    Text(wire::FEATURE_CHANGES.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
@@ -1208,6 +1215,10 @@ impl Engine {
                 let State::Challenged(c, features) = std::mem::replace(state, State::Closed) else {
                     unreachable!()
                 };
+                // An older app would show words that were changed or removed.
+                if !features.changes {
+                    return Err(UpdateRequired.into());
+                }
                 let expires = c.expires;
                 let proof = Proof::verify(r, c, now)?;
                 ensure(proof.actor() != self.signing.public_key())?;
@@ -1431,6 +1442,11 @@ impl Engine {
                     crate::gate_config::ensure(&session, group);
                     crate::genesis::permit(&session, group, me, proof.actor().fingerprint())
                         .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;
+                }
+                if let Some(body) =
+                    crate::messages::respond(&session, kind, &r.body, features, now)?
+                {
+                    return Ok(("ok", body));
                 }
                 let body = match kind {
                     "channel.list" | "group.roster" => {
@@ -1690,10 +1706,13 @@ impl Engine {
                         let mut f = Fields::decode(&r.body)?;
                         let channel = f.fixed(1)?;
                         let seq = count(&mut f, 2)?;
+                        let parent = optional_id(&mut f, 3)?;
                         f.finish()?;
-                        let (member_id, max_read) = session.advance_read(channel, seq)?;
-                        *read_member = Some(member_id);
-                        pack(vec![(1, Uint(max_read))])
+                        let place = session.advance_read(channel, parent, seq)?;
+                        *read_member = Some(place.member);
+                        let mut reply = vec![(1, Uint(place.seq))];
+                        reply.extend(place.unread.map(|n| (2, Uint(n))));
+                        pack(reply)
                     }
                     "group.info" => {
                         Fields::decode(&r.body)?.finish()?;
@@ -1958,69 +1977,6 @@ impl Engine {
                             .collect();
                         result.push((1, Array(rows)));
                         pack(result)
-                    }
-                    "send" => {
-                        let (signed, meta, extension, files, body) =
-                            crate::bot::send_body(&r.body, features.unbounded, features.parts)?;
-                        if files.is_some() && !features.files {
-                            return Err(spaces_store::Error::Request.into());
-                        }
-                        let ack = match (files, body) {
-                            (files, Some((record, upload))) => {
-                                if files
-                                    .as_ref()
-                                    .is_some_and(|(r, _)| r.len() > wire::files::RECORD)
-                                {
-                                    return Err(spaces_store::Error::from(
-                                        spaces_core::Error::Limit,
-                                    )
-                                    .into());
-                                }
-                                session.send_body(
-                                    &signed,
-                                    meta.as_deref(),
-                                    extension.as_deref(),
-                                    files.as_ref().map(|(r, u)| (r.as_slice(), u.as_slice())),
-                                    &record,
-                                    upload,
-                                    now,
-                                )?
-                            }
-                            (files, None) => match files {
-                                None => session.send_extended(
-                                    &signed,
-                                    meta.as_deref(),
-                                    extension.as_deref(),
-                                    now,
-                                )?,
-                                // Only a connection that negotiated files sends them.
-                                Some(_) if !features.files => {
-                                    return Err(spaces_store::Error::Request.into())
-                                }
-                                // The format bound, and the only `limit` for files.
-                                Some((record, _)) if record.len() > wire::files::RECORD => {
-                                    return Err(spaces_store::Error::from(
-                                        spaces_core::Error::Limit,
-                                    )
-                                    .into())
-                                }
-
-                                Some((record, uploads)) => session.send_files_with(
-                                    &signed,
-                                    meta.as_deref(),
-                                    extension.as_deref(),
-                                    &record,
-                                    &uploads,
-                                    now,
-                                )?,
-                            },
-                        };
-                        pack(vec![
-                            (1, bytes(&ack.id)),
-                            (2, Uint(ack.seq)),
-                            (3, Uint(ack.seq)),
-                            (4, Uint(ack.committed)),
-                        ])
                     }
                     "reactions" => {
                         let read = wire::reactions::Read::decode(&r.body)?;

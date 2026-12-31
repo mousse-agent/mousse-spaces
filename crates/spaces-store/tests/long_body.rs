@@ -12,7 +12,7 @@ use spaces_core::{
     Error::*,
     Id,
 };
-use spaces_store::{Error, Error::Policy, Service, Session, SoftwareKey};
+use spaces_store::{Error, Error::Policy, Extra, Service, Session, SoftwareKey};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now() -> u64 {
@@ -25,6 +25,12 @@ fn now() -> u64 {
     .unwrap()
 }
 
+fn long(record: &[u8], upload: Id) -> Extra<'_> {
+    Extra {
+        body: Some((record, upload)),
+        ..Extra::default()
+    }
+}
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
 }
@@ -126,8 +132,15 @@ impl Group {
         up.id
     }
     fn send(&self, d: &Draft, upload: Id, now: u64) -> spaces_store::Result<spaces_store::Ack> {
-        self.jo()
-            .send_body(&d.lead, None, None, None, &d.record, upload, now)
+        self.jo().send_records(
+            &d.lead,
+            None,
+            long(&d.record, upload),
+            None,
+            None,
+            None,
+            now,
+        )
     }
     /// The whole body, read back page by page.
     fn read(&self, s: &Session<'_>, message: Id, now: u64) -> spaces_store::Result<Vec<u8>> {
@@ -285,9 +298,15 @@ fn a_body_that_does_not_match_commits_nothing() {
     }
     .signed_with(&key(2))
     .unwrap();
-    assert!(request(
-        g.jo().send_body(&lead, None, None, None, &forged, up, t)
-    ));
+    assert!(request(g.jo().send_records(
+        &lead,
+        None,
+        long(&forged, up),
+        None,
+        None,
+        None,
+        t
+    )));
     assert!(g.jo().history(g.general, None, 12).unwrap().rows.is_empty());
     // The right upload still works afterwards.
     g.send(&d, up, t).unwrap();

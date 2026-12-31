@@ -87,7 +87,10 @@ impl Fixture {
     fn connect(&self, names: &[&str]) -> (State, Vec<String>) {
         let mut state = State::New;
         let mut hello = vec![(1, bytes(&[9; 32])), (2, Array(vec![Uint(1)]))];
-        let mut declared: Vec<Value> = vec![Text(wire::FEATURE_LIVE_ANNOTATIONS.into())];
+        let mut declared: Vec<Value> = vec![
+            Text(wire::FEATURE_CHANGES.into()),
+            Text(wire::FEATURE_LIVE_ANNOTATIONS.into()),
+        ];
         declared.extend(names.iter().map(|n| Text((*n).into())));
         hello.push((3, Array(declared)));
         let reply = self

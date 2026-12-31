@@ -25,11 +25,10 @@ pub use private::{
     PrivateRow, Refused, Replier, SealDevice,
 };
 mod current;
-pub use current::{Answer, Content, Current, Listing, Place, Replies, Stated};
 mod departure;
 pub use departure::Departed;
 mod changes;
-pub use changes::{NewWords, Outcome};
+pub use changes::NewWords;
 mod channel_prefs;
 mod clock;
 mod exchange;
@@ -60,6 +59,7 @@ pub use reactions::{
     group_rows as group_reaction_rows, Change as ReactionChange, Reactions, RowPage as ReactionRows,
 };
 mod read_state;
+pub use read_state::ReadPlace;
 mod recovery;
 mod retention;
 mod rights;
@@ -72,6 +72,8 @@ mod long_names_tests;
 mod prune_tests;
 #[cfg(test)]
 mod side_by_side;
+mod stream;
+pub use stream::News;
 mod unread;
 mod upgrade;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;

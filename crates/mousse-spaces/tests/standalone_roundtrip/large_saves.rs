@@ -115,30 +115,3 @@ async fn a_save_for_thousands_applies_whole_or_not_at_all() {
     assert_eq!(taken, Err(Error::Denied));
     server.shutdown().await;
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_older_server_is_never_sent_part_of_a_save() {
-    let root = tempfile::tempdir().unwrap();
-    let (server, group, _, _) = crowd(root.path()).await;
-    let mina = key(3);
-    let mut older = server.endpoint.clone();
-    older.declare_features = false;
-    let mut owner = older.open(&mina, group).await.unwrap();
-    let view = owner.group_directory().await.unwrap();
-    let save = |people: usize| {
-        let mut members: Vec<Id> = view.members.iter().map(|m| m.id).take(people).collect();
-        if !members.contains(&view.my_member_id) {
-            members.push(view.my_member_id);
-        }
-        Action::CreateChannel(Selection {
-            name: format!("Room {people}"),
-            members,
-            bots: vec![],
-        })
-    };
-    // Refused before anything is sent: the same connection still works.
-    let refused = owner.command([21; 16], save(PEOPLE)).await;
-    assert_eq!(refused, Err(Error::Limit));
-    owner.command([22; 16], save(900)).await.unwrap();
-    server.shutdown().await;
-}

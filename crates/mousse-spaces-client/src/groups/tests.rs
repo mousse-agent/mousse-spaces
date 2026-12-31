@@ -352,76 +352,6 @@ async fn a_connection_lost_at_the_second_batch_keeps_the_first_count() {
     server.await.unwrap().unwrap();
 }
 
-/// `groups.channels.info`'s unread count for the profile's first Group.
-async fn channel_unread(p: &mut Profile, channel: &str) -> serde_json::Value {
-    let handle = p.groups[0].handle.clone();
-    let input = json!({"groupId":handle,"channelId":channel}).to_string();
-    let info = p.request(Operation::ChannelInfo, &input).await.unwrap();
-    info["unread"].clone()
-}
-
-/// Without `channel.unread` a device knows only its own sends: those are not
-/// unread, but its member's sends from another device are. With it, neither is.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn without_the_server_count_only_this_devices_sends_are_left_out() {
-    let root = tempfile::tempdir().unwrap();
-    let mut store = Service::open(root.path()).unwrap();
-    let a = store.create(&key(3), [1; 16], "First", "Alice").unwrap();
-    let (endpoint, stop, server) = serve(store).await;
-    let request = endpoint
-        .add_device(&key(6), a.group, a.owner)
-        .await
-        .unwrap();
-    let alice_key = key(3);
-    let mut alice = endpoint.open(&alice_key, a.group).await.unwrap();
-    alice
-        .command(
-            [7; 16],
-            Action::ApproveDevice {
-                request: request.id,
-                applicant: request.applicant,
-            },
-        )
-        .await
-        .unwrap();
-    drop(alice);
-    let mut older = endpoint.clone();
-    older.declare_features = false;
-    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let open = |n: usize, e: &spaces_client::Endpoint, signer: u8| {
-        #[cfg(unix)]
-        common::protect(dirs[n].path(), 0o700);
-        Profile::open(
-            dirs[n].path(),
-            [n as u8 + 1; 16],
-            e.clone(),
-            vec![Enrollment {
-                group: a.group,
-                signer: Box::new(key(signer)),
-            }],
-        )
-        .unwrap()
-    };
-    let mut desk = open(0, &older, 3);
-    let mut laptop = open(1, &older, 6);
-    let mut current = open(2, &endpoint, 6);
-    let channel = hex::encode(a.general);
-    for p in [&mut desk, &mut laptop, &mut current] {
-        assert_eq!(channel_unread(p, &channel).await, 0);
-    }
-    let handle = desk.groups[0].handle.clone();
-    let send = json!({"groupId":handle,"channelId":channel,"clientMessageId":"desk-1",
-        "text":"Hello","mentions":[]});
-    desk.request(Operation::Send, &send.to_string())
-        .await
-        .unwrap();
-    assert_eq!(channel_unread(&mut desk, &channel).await, 0);
-    assert_eq!(channel_unread(&mut laptop, &channel).await, 1);
-    assert_eq!(channel_unread(&mut current, &channel).await, 0);
-    stop.send(()).unwrap();
-    server.await.unwrap().unwrap();
-}
-
 /// A database with this device's acknowledged sends, by (scope, channel, seq).
 fn sends(rows: &[(&str, u8, Option<i64>)]) -> rusqlite::Connection {
     let db = rusqlite::Connection::open_in_memory().unwrap();
@@ -512,7 +442,7 @@ fn unread_never_goes_below_zero() {
 }
 
 #[tokio::test]
-async fn inactive_bot_visibility_is_negotiated_via_hello_roundtrip() {
+async fn a_bot_without_its_runner_shows_as_inactive_until_its_owner_leaves() {
     use spaces_core::Selection;
 
     let root = tempfile::tempdir().unwrap();
@@ -564,8 +494,6 @@ async fn inactive_bot_visibility_is_negotiated_via_hello_roundtrip() {
         .id;
     let jo_runner_id = jo_seed.view().unwrap().people.unwrap().device;
     let (e, stop, server) = serve(store).await;
-    let mut older_e = e.clone();
-    older_e.declare_features = false;
 
     let mut profile = Profile::open(
         dir.path(),
@@ -594,7 +522,7 @@ async fn inactive_bot_visibility_is_negotiated_via_hello_roundtrip() {
         .unwrap()
         .unwrap();
 
-    // Revoking non-runner device leaves Helper active for both clients.
+    // Revoking non-runner device leaves Helper active.
     let mut owner = e.open(&mina, g.group).await.unwrap();
     owner
         .command(
@@ -609,12 +537,8 @@ async fn inactive_bot_visibility_is_negotiated_via_hello_roundtrip() {
     let new_dir = owner.group_directory().await.unwrap();
     assert_eq!(new_dir.bots.len(), 2);
     assert!(new_dir.bots.iter().all(|b| !b.inactive && !b.online));
-    let mut old_reader = older_e.open(&mina, g.group).await.unwrap();
-    let old_dir = old_reader.group_directory().await.unwrap();
-    assert_eq!(old_dir.bots.len(), 2);
-    assert!(old_dir.bots.iter().all(|b| !b.inactive && !b.online));
 
-    // Revoking runner device shows Helper as inactive ONLY to new clients.
+    // Revoking runner device shows Helper as inactive.
     owner
         .command(
             [7; 16],
@@ -641,12 +565,6 @@ async fn inactive_bot_visibility_is_negotiated_via_hello_roundtrip() {
     assert!(active_json.get("inactive").is_none());
     assert_eq!(active_json["online"], json!(false));
 
-    let mut old_reader = older_e.open(&mina, g.group).await.unwrap();
-    let old_dir = old_reader.group_directory().await.unwrap();
-    assert_eq!(old_dir.bots.len(), 1);
-    assert_eq!(old_dir.bots[0].id, active_bot);
-    assert!(!old_dir.bots[0].inactive);
-
     // Channel add of inactive bot is still refused.
     assert_eq!(
         owner
@@ -662,7 +580,7 @@ async fn inactive_bot_visibility_is_negotiated_via_hello_roundtrip() {
         Err(spaces_client::Error::Denied)
     );
 
-    // Removing the owner member hides Helper from both new and old clients.
+    // Removing the owner member hides Helper.
     // The prior Denied command closed the socket, so reconnect first.
     let mut owner = e.open(&mina, g.group).await.unwrap();
     owner
@@ -672,10 +590,6 @@ async fn inactive_bot_visibility_is_negotiated_via_hello_roundtrip() {
     let new_dir = owner.group_directory().await.unwrap();
     assert_eq!(new_dir.bots.len(), 1);
     assert_eq!(new_dir.bots[0].id, active_bot);
-    let mut old_reader = older_e.open(&mina, g.group).await.unwrap();
-    let old_dir = old_reader.group_directory().await.unwrap();
-    assert_eq!(old_dir.bots.len(), 1);
-    assert_eq!(old_dir.bots[0].id, active_bot);
 
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
@@ -789,10 +703,7 @@ async fn local_drafts_stay_through_an_outage_and_lock_on_an_owner_change() {
 }
 
 /// One Group of Mina's (key 3) on a fresh server, opened by a profile.
-/// `older` acts as a client that never hears `reactions-v1` echoed.
-async fn reaction_group(
-    older: bool,
-) -> (
+async fn reaction_group() -> (
     tempfile::TempDir,
     tempfile::TempDir,
     Profile,
@@ -807,8 +718,7 @@ async fn reaction_group(
     let mut store = Service::open(root.path()).unwrap();
     let a = store.create(&key(3), [1; 16], "First", "Mina").unwrap();
     let running = serve(store).await;
-    let mut endpoint = running.0.clone();
-    endpoint.declare_features = !older;
+    let endpoint = running.0.clone();
     let profile = Profile::open(
         dir.path(),
         [9; 16],
@@ -837,7 +747,7 @@ async fn notice(watch: &mut super::Watch, reason: &str) -> serde_json::Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reactions_are_offered_written_read_and_told_to_watches_that_opted_in() {
-    let (_root, _dir, mut profile, endpoint, a, running) = reaction_group(false).await;
+    let (_root, _dir, mut profile, endpoint, a, running) = reaction_group().await;
     let (endpoint_ok, stop, server) = running;
     drop(endpoint_ok);
     let handle = profile.groups[0].handle.clone();
@@ -950,39 +860,6 @@ async fn reactions_are_offered_written_read_and_told_to_watches_that_opted_in() 
     server.await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_server_without_reactions_answers_update_required() {
-    let (_root, _dir, mut profile, _endpoint, a, running) = reaction_group(true).await;
-    let (_, stop, server) = running;
-    let handle = profile.groups[0].handle.clone();
-    let general = hex::encode(a.general);
-    let features = profile
-        .request(Operation::Features, &json!({"groupId":handle}).to_string())
-        .await
-        .unwrap();
-    let methods = features["methods"].as_array().unwrap();
-    assert!(!methods.contains(&json!("groups.reactions")));
-    assert!(!methods.contains(&json!("groups.react")));
-    let message = hex::encode([7u8; 16]);
-    let read = json!({"groupId":handle,"channelId":general,"messageIds":[message]});
-    let write = json!({"groupId":handle,"channelId":general,"messageId":message,"emoji":"👍"});
-    for (op, input) in [(Operation::Reactions, read), (Operation::React, write)] {
-        assert_eq!(
-            profile
-                .request(op, &input.to_string())
-                .await
-                .unwrap_err()
-                .code(),
-            "update_required"
-        );
-    }
-    // A watch may still opt in; it is simply never told.
-    let input = json!({"groupId":handle,"channelIds":[general],"reactions":true});
-    profile.watch(&input.to_string()).await.unwrap();
-    stop.send(()).unwrap();
-    server.await.unwrap().unwrap();
-}
-
 /// More people than one frame holds react to one message: reading it and
 /// reacting to it both give it back whole, paged under one bridge call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1088,7 +965,7 @@ async fn a_message_with_more_reactors_than_one_frame_comes_back_whole() {
 /// reply's `limits`, and both together give both, each nothing of the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_reactions_and_limits_opt_ins_each_add_only_their_own() {
-    let (_root, _dir, mut profile, endpoint, a, running) = reaction_group(false).await;
+    let (_root, _dir, mut profile, endpoint, a, running) = reaction_group().await;
     let (_, stop, server) = running;
     let handle = profile.groups[0].handle.clone();
     let general = hex::encode(a.general);

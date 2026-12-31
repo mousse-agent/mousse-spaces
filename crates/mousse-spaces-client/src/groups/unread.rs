@@ -79,7 +79,10 @@ pub(super) async fn ask_in(
         .collect();
     for part in asked.chunks(batch) {
         match client.unread_counts(part).await {
-            Ok(found) => counts.extend(part.iter().map(|(id, _)| *id).zip(found)),
+            Ok(found) => {
+                let found = found.into_iter().map(|(main, _)| main);
+                counts.extend(part.iter().map(|(id, _)| *id).zip(found));
+            }
             // The server refuses every error's session, so no batch follows.
             Err(error) => {
                 if needs_check(&error) {
