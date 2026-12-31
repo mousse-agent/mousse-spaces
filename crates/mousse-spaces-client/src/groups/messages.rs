@@ -800,40 +800,59 @@ pub(super) fn went_on(
     Ok(())
 }
 
-/// Remove it again. What can't be sent now waits for the next watch.
+/// Whether something this device removed may be back.
+pub(super) fn may_be_back(profile: &Profile, group: &str) -> Result<bool> {
+    let marked = "SELECT EXISTS(SELECT 1 FROM removals WHERE scope=? AND again)";
+    Ok(profile.db.query_row(marked, [group], |r| r.get(0))?)
+}
+
+/// Look at what may be back, and remove what is. What can't be done now waits
+/// for the next watch.
 pub(super) async fn remove_again(profile: &mut Profile, group: &str) -> Result<()> {
-    loop {
-        let next: Option<(Id, Vec<u8>)> = profile
-            .db
-            .query_row(
-                "SELECT message,record FROM removals WHERE scope=? AND again LIMIT 1",
-                [group],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((message, record)) = next else {
-            return Ok(());
-        };
-        let mut client = connect(&profile.groups, group).await?;
-        let removed = match client.change(&record, "").await {
-            Ok(Outcome::Saved(post) | Outcome::Changed(post)) => Some(clock(post.clock)?),
-            // By somebody else.
-            Ok(Outcome::Gone { removed: true, .. }) => None,
-            // Not kept there any more, or no longer this person's to remove.
-            Ok(Outcome::Gone { .. }) | Err(Error::Denied | Error::Conflict | Error::Request) => {
-                profile.db.execute(
-                    "DELETE FROM removals WHERE scope=? AND message=?",
-                    params![group, message],
-                )?;
-                continue;
-            }
+    let marked: Vec<(Id, Id, Vec<u8>)> = profile
+        .db
+        .prepare(
+            "SELECT channel,message,record FROM removals WHERE scope=? AND again ORDER BY channel",
+        )?
+        .query_map([group], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut client = connect(&profile.groups, group).await?;
+    let channels = marked.chunk_by(|a, b| a.0 == b.0);
+    for part in channels.flat_map(|of_one| of_one.chunks(MAX_IDS)) {
+        let ids: Vec<Id> = part.iter().map(|(_, id, _)| *id).collect();
+        let posts = match client.posts(part[0].0, &ids).await {
+            Ok((_, posts)) => posts,
+            // The channel is gone, or no longer this person's.
+            Err(Error::Denied) => Vec::new(),
             Err(e) => return Err(e.into()),
         };
-        profile.db.execute(
-            "UPDATE removals SET again=0,clock=coalesce(?,clock) WHERE scope=? AND message=?",
-            params![removed, group, message],
-        )?;
+        for (_, id, record) in part {
+            // Its clock as the server counts now, whoever removed it.
+            let removed = match posts.iter().find(|post| post.id() == *id) {
+                Some(post) if post.said.is_err() => Some(post.clock),
+                Some(_) => match client.change(record, "").await {
+                    Ok(Outcome::Saved(post) | Outcome::Changed(post)) => Some(post.clock),
+                    // No longer this person's to remove.
+                    Ok(Outcome::Gone { .. })
+                    | Err(Error::Denied | Error::Conflict | Error::Request) => None,
+                    Err(e) => return Err(e.into()),
+                },
+                // Not kept there any more.
+                None => None,
+            };
+            match removed {
+                Some(at) => profile.db.execute(
+                    "UPDATE removals SET again=0,clock=? WHERE scope=? AND message=?",
+                    params![clock(at)?, group, id],
+                )?,
+                None => profile.db.execute(
+                    "DELETE FROM removals WHERE scope=? AND message=?",
+                    params![group, id],
+                )?,
+            };
+        }
     }
+    Ok(())
 }
 
 /// Leave out of a live message what a frame has no room for.

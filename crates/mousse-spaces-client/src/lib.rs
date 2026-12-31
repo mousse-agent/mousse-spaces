@@ -610,6 +610,10 @@ impl Profile {
     /// Group's next watch owes it again.
     pub async fn settle(&mut self, owed: &Owed) -> Option<Value> {
         match owed {
+            Owed::Removals { group } => {
+                Box::pin(groups::settle_removals(self, group)).await;
+                None
+            }
             Owed::Abilities { group, asked } => {
                 let now = Box::pin(groups::settle_abilities(self, group)).await;
                 asked.then(|| groups::uncapped_notice(group, &groups::gates(now)))

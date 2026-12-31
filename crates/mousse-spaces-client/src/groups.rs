@@ -1235,6 +1235,9 @@ pub(crate) async fn announce_drafts(profile: &mut Profile, group: &str) -> Resul
 /// ([`Profile::settle`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Owed {
+    /// Look whether what this device removed is back, on a server that was
+    /// perhaps restored from a copy, and remove that again.
+    Removals { group: String },
     /// Announce what the host declared, once per Group and session, and read
     /// what all of the owner's devices take (`asked`: tell the watch).
     Abilities { group: String, asked: bool },
@@ -1260,6 +1263,13 @@ pub(crate) async fn settle_abilities(profile: &mut Profile, group: &str) -> (boo
     settled.unwrap_or_default()
 }
 
+/// Do what [`Owed::Removals`] says. Bounded: what is left goes with the next
+/// watch.
+pub(crate) async fn settle_removals(profile: &mut Profile, group: &str) {
+    let again = messages::remove_again(profile, group);
+    let _ = tokio::time::timeout(Duration::from_secs(10), again).await;
+}
+
 /// A watch's `uncapped`.
 pub(crate) fn gates((approvals, bot_text): (bool, bool)) -> Value {
     json!({"approvals": approvals, "botText": bot_text})
@@ -1269,16 +1279,21 @@ pub(crate) fn uncapped_notice(group: &str, uncapped: &Value) -> Value {
     json!({"ev":"groups.changed","reason":"uncapped","groupId":group,"uncapped":uncapped})
 }
 
-/// [`start_watch`], with the owner's abilities settled before the answer. A
-/// change since this Group's last opted-in watch is a notice as well.
+/// [`start_watch`], with the owner's abilities and what may be back settled
+/// before the answer. A change of the abilities since this Group's last
+/// opted-in watch is a notice as well.
 pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {
     let (mut reply, mut watch, owed) = start_watch(profile, input).await?;
     for owed in owed {
-        if let Owed::Abilities { group, asked } = owed {
-            let now = Box::pin(settle_abilities(profile, &group)).await;
-            if asked {
-                reply["uncapped"] = gates(now);
+        match owed {
+            Owed::Removals { group } => Box::pin(settle_removals(profile, &group)).await,
+            Owed::Abilities { group, asked } => {
+                let now = Box::pin(settle_abilities(profile, &group)).await;
+                if asked {
+                    reply["uncapped"] = gates(now);
+                }
             }
+            Owed::Cards { .. } => {}
         }
     }
     if let Some(now) = reply.get("uncapped") {
@@ -1426,6 +1441,11 @@ pub(crate) async fn start_watch(
         reply["uncapped"] = gates((false, false));
     }
     let mut owed = Vec::new();
+    if messages::may_be_back(profile, &req.group_id)? {
+        owed.push(Owed::Removals {
+            group: req.group_id.clone(),
+        });
+    }
     let announce = profile.declared.is_some() && !profile.announced_in.contains(&req.group_id);
     if has_private && (req.uncapped || announce) {
         owed.push(Owed::Abilities {
@@ -1446,9 +1466,6 @@ pub(crate) async fn start_watch(
     // private work available (before it, the session is not offered and
     // nothing could be recorded); never fails the watch.
     private::retry_asks(profile, &req.group_id).await;
-    // Bounded: what is left goes with the next watch.
-    let again = messages::remove_again(profile, &req.group_id);
-    let _ = tokio::time::timeout(Duration::from_secs(10), again).await;
     Ok((
         reply,
         Watch {

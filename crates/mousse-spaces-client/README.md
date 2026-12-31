@@ -367,7 +367,7 @@ is `id_conflict`. None of these outcomes is an error:
   change, of the message or of the chosen reply.
 
 The child keeps removals it signed. When a server comes back from an older copy, it
-sends them again with the next watch.
+looks for them after the next watch answered, and sends those again that are not in.
 
 Use a durable client message ID (1â€“128 ASCII letters, digits or `-_:.`)
 unique within the Group handle. Preserve `client.sqlite` with the profile.

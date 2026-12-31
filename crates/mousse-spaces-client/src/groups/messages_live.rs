@@ -580,6 +580,7 @@ async fn a_restored_server_costs_nobody_a_message() {
     let kept = mina.says("Kept", json!({})).await["messageId"].clone();
     let slip = mina.says("By mistake", json!({})).await["messageId"].clone();
     let other = jo.says("By mistake too", json!({})).await["messageId"].clone();
+    let both = jo.says("Seen by Mina", json!({})).await["messageId"].clone();
     let (now, watch) = mina.watch(None).await;
     // Mina's app ends right after a removal, before it kept a later place.
     let early = now["place"].clone();
@@ -592,8 +593,10 @@ async fn a_restored_server_costs_nobody_a_message() {
     let running = room.serve(room.data.path(), at).await;
     let remove = json!({"messageId": slip, "opId": op(1), "createdAt": 1000});
     mina.ask(Operation::MessagesRemove, remove).await.unwrap();
-    let remove = json!({"messageId": other, "opId": op(2), "createdAt": 1000});
-    jo.ask(Operation::MessagesRemove, remove).await.unwrap();
+    for (id, n) in [(&other, 2), (&both, 3)] {
+        let remove = json!({"messageId": id, "opId": op(n), "createdAt": 1000});
+        jo.ask(Operation::MessagesRemove, remove).await.unwrap();
+    }
     for text in ["Two?", "Three?"] {
         mina.says(text, named.clone()).await;
     }
@@ -613,9 +616,20 @@ async fn a_restored_server_costs_nobody_a_message() {
     assert_eq!(mina.message(&kept).await["text"], "Kept");
     drop(watch);
 
+    let remove = json!({"messageId": both, "opId": op(4), "createdAt": 1000});
+    mina.ask(Operation::MessagesRemove, remove).await.unwrap();
     let (reply, watch) = jo.watch(Some(&late)).await;
     assert_eq!(reply["reset"], true);
     assert!(jo.message(&other).await.get("removed").is_some());
+    // Numbered as the server counts now, or each later watch looked again.
+    for id in [&other, &both] {
+        let raw = hex::decode(id.as_str().unwrap()).unwrap();
+        let kept = "SELECT clock FROM removals WHERE message=? AND NOT again";
+        let kept: i64 = (jo.profile.db)
+            .query_row(kept, [raw], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jo.message(id).await["clock"], kept.to_string());
+    }
     assert!(notes.turn(&mut mina).await.is_empty());
     let unread = jo.unread().await.0.as_u64().unwrap();
     mina.says("Four?", named.clone()).await;
