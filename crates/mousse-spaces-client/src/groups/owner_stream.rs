@@ -246,6 +246,15 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
         Ok((head, out))
     }
 
+    /// Ask for the devices and the first page of a stream together, when the
+    /// devices are not read yet.
+    async fn ask_stream(&mut self, stream: Id) {
+        if self.authors.is_none() {
+            let own = spaces_client::Ahead::OwnStream(self.place, stream);
+            self.client.read_ahead(&[own]).await;
+        }
+    }
+
     /// Every committed plaintext of a stream, oldest first, handed to `f`
     /// as each page is checked and opened; no sealed entry is kept. The
     /// head is returned, and remembered, only once the whole stream was
@@ -255,10 +264,7 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
         stream: Id,
         mut f: impl FnMut(u64, Vec<u8>) -> Result<()>,
     ) -> Result<Hash> {
-        if self.authors.is_none() {
-            let own = spaces_client::Ahead::OwnStream(self.place, stream);
-            self.client.read_ahead(&[own]).await;
-        }
+        self.ask_stream(stream).await;
         let authors = self.authors().await?;
         let mut pages = spaces_client::OwnerPages::new(self.group(), self.owner(), stream);
         loop {
@@ -285,8 +291,9 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
         &mut self,
         name: &str,
     ) -> Result<(Hash, Vec<PublicKey>, Vec<super::abilities::Entry>)> {
-        let authors = self.authors().await?;
         let stream = named_stream(self.group(), name);
+        self.ask_stream(stream).await;
+        let authors = self.authors().await?;
         let mut pages = spaces_client::OwnerPages::new(self.group(), self.owner(), stream);
         let mut out = Vec::new();
         loop {

@@ -2269,8 +2269,8 @@ async fn hosted_publication_and_receipts_refuse_a_member_for_a_bot_they_do_not_o
     let _ = h.stop.send(());
 }
 
-/// Row counts of every table in the profile's `client.sqlite`, to show a
-/// call wrote nothing.
+/// Row counts of every table with rows in the profile's `client.sqlite`, to
+/// show a call wrote nothing. Tables are made when they are first read.
 fn table_rows(dir: &Path) -> Vec<(String, i64)> {
     let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
     let names: Vec<String> = db
@@ -2288,6 +2288,7 @@ fn table_rows(dir: &Path) -> Vec<(String, i64)> {
                 .unwrap();
             (n, c)
         })
+        .filter(|(_, c)| *c > 0)
         .collect()
 }
 
