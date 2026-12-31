@@ -3,9 +3,13 @@
 //! members, keys and messages into a folder it is given.
 //!
 //! ```text
-//! recovery_fixture seed ROOT 4|5    # a Group with history, roles and a right
-//! recovery_fixture verify ROOT 4|5  # reopen it and check it; run on a copy
+//! recovery_fixture seed ROOT 84|85    # a Group with history, roles and a right
+//! recovery_fixture verify ROOT 84|85  # reopen it and check it; run on a copy
 //! ```
+//!
+//! The number is the file's `user_version`: 85 with limits of a host. A Group
+//! that this seeded before replies and changes, as 4 or 5, is verified too,
+//! once the server of this build opened it.
 //!
 //! `seed` writes ROOT/store, ROOT/owner.key (32 raw bytes, as `mousse-spaces
 //! keygen`), ROOT/group (hex), ROOT/actors/*.key and ROOT/pending-reply.
@@ -40,14 +44,14 @@ type Fail = &'static str;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let run = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["seed", root, v @ ("4" | "5")] => {
-            seed(Path::new(root), v == "5").map(|()| format!("seeded {v}"))
+        ["seed", root, v @ ("84" | "85")] => {
+            seed(Path::new(root), v == "85").map(|()| format!("seeded {v}"))
         }
-        ["verify", root, v @ ("4" | "5")] => {
+        ["verify", root, v @ ("84" | "85")] => {
             verify(Path::new(root), v.parse().unwrap()).map(|()| "ok".into())
         }
         _ => {
-            eprintln!("usage: recovery_fixture seed|verify ROOT 4|5");
+            eprintln!("usage: recovery_fixture seed|verify ROOT 84|85");
             return ExitCode::from(2);
         }
     };

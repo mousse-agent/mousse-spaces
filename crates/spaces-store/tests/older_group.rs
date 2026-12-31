@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use spaces_core::{
     wire::{
         body::{lead_in, Body},
-        bots::{Ask, Reply},
+        bots::{Ask, Place, Reply},
         files::{File, MessageFiles},
         mentions::Mentions,
         messages::{At, Content, List, Listing, Outcome, ROOM},
@@ -398,6 +398,34 @@ fn an_answer_that_began_before_the_update_goes_on() {
         more(24, 10, Some(20)),
         Err(spaces_store::Error::Request)
     ));
+}
+
+/// A bot kept numbers before the update, and then a backup that is older than
+/// they are is put back and updated. The old numbers are given out again, and
+/// what people ask with them is no question the bot has seen.
+#[test]
+fn a_number_from_before_the_update_stands_for_no_question_after_it() {
+    let old = Old::new();
+    let g = Group::open(&old);
+    let raw = g.says(MINA, 20, T, "@Build which size?");
+    let asks = meta(MINA, &raw, vec![g.build], None);
+    let mina = g.person(MINA);
+    mina.send_with(&raw, Some(&asks), T).unwrap();
+    // The last number in the file was 5, so this question has 6.
+    for (start, after) in [(7, 8), (6, 6), (5, 8), (7, 4)] {
+        let ask = Ask {
+            after: Place::from(after),
+            limit: 12,
+            bots: false,
+            start: Some(Place::from(start)),
+        };
+        let rows = g.bot(BUILD).feed(&ask, ROOM, T).unwrap().rows;
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| (row.cursor, row.question.id))
+            .collect();
+        assert_eq!(rows, [(6, [20; 16])], "start {start}, after {after}");
+    }
 }
 
 /// A device may still wait for the answer to something it sent before the

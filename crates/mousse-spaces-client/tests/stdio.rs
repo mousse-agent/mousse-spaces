@@ -2414,7 +2414,7 @@ async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
         live["mentions"]
     );
     let mut after = feed.clone();
-    after["after"] = rows[0]["cursor"].clone();
+    after["after"] = rows[0]["place"].clone();
     assert_eq!(
         p.call("groups.bots.mentions", &after)["result"]["mentions"],
         json!([])
@@ -3265,7 +3265,7 @@ async fn a_full_mention_page_is_cut_to_fit_one_frame() {
             assert!(row.get("truncated").is_none());
         }
         seen += rows.len();
-        after = Some(rows.last().unwrap()["cursor"].clone());
+        after = Some(rows.last().unwrap()["place"].clone());
     }
     assert_eq!(seen, 12);
     drop(writer);

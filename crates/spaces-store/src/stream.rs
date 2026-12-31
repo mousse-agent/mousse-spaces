@@ -14,7 +14,7 @@ use crate::{
 use rusqlite::{params, OptionalExtension, ToSql, TransactionBehavior::Deferred};
 use spaces_core::wire::{
     bots,
-    messages::{Changes, Place, Read, Since, Watched},
+    messages::{Changes, Place, Read, Since, Watched, HAD},
 };
 
 /// Name this opening of a Group's file, for as long as it is open.
@@ -165,10 +165,11 @@ fn asked_by(db: &Connection, by: &str, key: impl ToSql) -> Result<Option<(Id, u6
 }
 
 /// The last question of `place` that this server has too: as far as a run went
-/// both here and there. A place without names is taken as it is.
+/// both here and there. A place without names is from before the update, and
+/// so are only the questions of the first run.
 pub(crate) fn shared(db: &Connection, place: &bots::Place) -> Result<u64> {
     let mut both = match place.runs.is_empty() {
-        true => asked_head(db)?,
+        true => asked_by(db, "n", 1)?.map_or(0, |(_, last)| last),
         false => 0,
     };
     for (run, there) in &place.runs {
@@ -223,7 +224,7 @@ impl Session<'_> {
         let channel = since.channel;
         self.transaction(Deferred, |db, actor| {
             actor.channel(db, channel)?;
-            let mut reset = false;
+            let mut reset = since.had.len() > HAD;
             for place in since.place.iter().chain(&since.had) {
                 reset |= !known(db, channel, *place)?;
             }

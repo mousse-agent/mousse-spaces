@@ -121,7 +121,8 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .acknowledge()
         .await
         .unwrap();
-    let seen = bot.mentions(start.clone(), None, false).await.unwrap().rows;
+    let seen = bot.mentions(start.clone(), None, false).await.unwrap();
+    let (done, seen) = (seen.place(&seen.rows[0]), seen.rows);
     assert_eq!(seen.len(), 1);
     assert!(seen[0].cursor > start.cursor);
     assert_eq!(seen[0].post.id(), ask.id());
@@ -162,7 +163,7 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
 
     let page = person.list(&newest(g.general)).await.unwrap();
     assert_eq!(page.posts.last().unwrap().wrote.bot, Some(build));
-    let after = bot.mentions(seen[0].cursor, None, false).await.unwrap();
+    let after = bot.mentions(done, None, false).await.unwrap();
     assert!(after.rows.is_empty());
     // The head counts Notes's invocation too.
     assert_eq!(after.head.cursor, again[0].cursor);
@@ -761,7 +762,8 @@ async fn a_bot_asked_in_replies_answers_there_and_not_once_it_is_removed() {
     let mut jo = g.server.endpoint.open(&jo, g.group).await.unwrap();
     let topic = say(&mut jo, g.general, "The poster", None).await;
     let question = g.ask(&mut jo, 0, "Is it printed?", Some(topic.id())).await;
-    let asked = g.bot(0).await.mentions(0, None, false).await.unwrap().rows;
+    let asked = g.bot(0).await.mentions(0, None, false).await.unwrap();
+    let (done, asked) = (asked.place(&asked.rows[0]), asked.rows);
     assert_eq!(asked[0].post.parent, Some(topic.id()));
     // An answer in the main list to a question that stands elsewhere.
     let on = to(question.id());
@@ -786,12 +788,7 @@ async fn a_bot_asked_in_replies_answers_there_and_not_once_it_is_removed() {
     assert_eq!(g.check(0, &on).await, Err(Error::QuestionRemoved));
     let late = g.reply_in(0, "No", vec![], &on, Some(topic.id())).await;
     assert_eq!(late, Err(Error::QuestionRemoved));
-    let left = g
-        .bot(0)
-        .await
-        .mentions(asked[0].cursor, None, false)
-        .await
-        .unwrap();
+    let left = g.bot(0).await.mentions(done, None, false).await.unwrap();
     assert!(left.rows.is_empty() && left.head.cursor > asked[0].cursor);
     g.server.shutdown().await;
 }

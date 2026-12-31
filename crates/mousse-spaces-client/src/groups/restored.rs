@@ -34,12 +34,13 @@ pub(super) fn heard(db: &Connection, group: &str, channel: Id, place: Place) -> 
     Ok(())
 }
 
-/// Where `channel` was, by what is saved since its last watch.
+/// Where `channel` was, by what is saved since its last watch: all of it, or
+/// one more than [`HAD`].
 pub(super) fn had(db: &Connection, group: &str, channel: Id) -> Result<Vec<Place>> {
     let mut had = db.prepare_cached(
         "SELECT run,clock FROM heard WHERE scope=? AND channel=? ORDER BY rowid DESC LIMIT ?",
     )?;
-    let had = had.query_map(params![group, channel, HAD as i64], |r| {
+    let had = had.query_map(params![group, channel, HAD as i64 + 1], |r| {
         Ok((r.get(0)?, r.get::<_, i64>(1)?))
     })?;
     had.map(|row| {
