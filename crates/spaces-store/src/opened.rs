@@ -119,8 +119,8 @@ impl Opened {
 
 impl Held<'_> {
     /// Run `f` on the Group's kept file, or on the one `open` checks and opens.
-    /// A refusal keeps the file: nobody without access can make the server
-    /// check it again. After any other failure it is closed and checked anew.
+    /// Any answer keeps the file, a refusal too: nobody can make the server
+    /// check all of it again. After a fault it is closed and checked anew.
     pub(crate) fn with<T>(
         &self,
         spaces: &Path,
@@ -141,7 +141,7 @@ impl Held<'_> {
             }
         };
         let result = f(&mut db);
-        if matches!(result, Ok(_) | Err(Error::Policy(_))) {
+        if result.as_ref().err().is_none_or(Error::is_answer) {
             let used = Instant::now();
             self.opened.keep(self.group, Kept { db, file, used });
         }
