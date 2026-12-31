@@ -939,3 +939,32 @@ async fn a_storage_failure_is_told_only_of_a_group_that_exists() {
     assert!(server.endpoint.open(&owner, group.group).await.is_ok());
     server.shutdown().await;
 }
+
+/// People may have deleted since what the file from before still holds. The
+/// week goes on while the server is off.
+#[tokio::test]
+async fn a_server_that_starts_removes_files_from_before_an_update_after_a_week() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let mut updated = |op: u8, days: u64| {
+        let group = store.create(&key(3), [op; 16], "Atlas", "Owner").unwrap();
+        let group = root.path().join("spaces").join(hex::encode(group.group));
+        let copy = group.join("space.sqlite.before-update");
+        let written = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        let file = std::fs::File::create(&copy).unwrap();
+        file.set_modified(written).unwrap();
+        copy
+    };
+    let (old, young, older) = (updated(1, 7), updated(2, 6), updated(3, 70));
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    timeout(Duration::from_secs(20), async {
+        while old.exists() || older.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    server.shutdown().await;
+    assert!(young.exists());
+}

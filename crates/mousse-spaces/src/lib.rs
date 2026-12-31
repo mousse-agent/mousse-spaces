@@ -89,6 +89,7 @@ fn read_bound(state: &State, kind: Option<&str>, subscribed: bool) -> usize {
 const EVENT_SEND: Duration = Duration::from_secs(2);
 /// Keep idle subscribed sockets alive across proxies (e.g. Cloudflare's ~100 s idle timeout).
 const KEEPALIVE: Duration = Duration::from_secs(25);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct Server {
     listener: TcpListener,
@@ -601,11 +602,23 @@ impl Server {
         .to_ascii_lowercase();
         let mut tasks = JoinSet::new();
         let signing_in = Arc::new(Semaphore::new(SIGNING_IN));
+        // The first tick is at once.
+        let mut daily = tokio::time::interval(DAY);
         tokio::pin!(stop);
         loop {
             tokio::select! {
                 _ = &mut stop => break,
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                _ = daily.tick() => {
+                    let engine = self.engine.clone();
+                    tasks.spawn(async move {
+                        // What fails is tried again a day later.
+                        let _ = engine.run(|e| match &e.backend {
+                            Backend::Standalone { store, .. } => store.remove_old_copies(),
+                            Backend::Managed(_) => Ok(()),
+                        }).await;
+                    });
+                }
                 (place, accepted) = async {
                     let place = signing_in.clone().acquire_owned().await;
                     (place, accept(&self.listener).await)

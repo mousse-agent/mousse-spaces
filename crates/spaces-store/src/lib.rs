@@ -10,6 +10,7 @@ pub use account::{
 };
 mod apply;
 mod approvals;
+mod before;
 pub use approvals::{Release, Releaser};
 mod requests;
 pub use requests::{AbilityRight, Refusal};
@@ -406,6 +407,26 @@ impl Service {
         self.opened.hold(group, |held| {
             held.with(&self.spaces, || self.database(group), f)
         })
+    }
+
+    /// Remove the files from before an update that are a week old. Call this on
+    /// start and once a day.
+    pub fn remove_old_copies(&self) -> Result<()> {
+        let groups = self
+            .catalog()
+            .prepare("SELECT id FROM groups WHERE ready")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<Id>, _>>()?;
+        for group in groups {
+            let file = files::space(&self.spaces, group);
+            if let Err(fault) = self.opened.hold(group, |_| before::remove_old(&file)) {
+                let (group, why) = (hex::encode(group), fault.reason());
+                eprintln!(
+                    "The file of Group {group} from before the update could not be removed: {why}."
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Close `group`'s file. The next request opens and checks it again.

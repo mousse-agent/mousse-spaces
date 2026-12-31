@@ -635,10 +635,33 @@ so no bot runs twice.
 
 A build raises an older Group file to its own format when it first opens it,
 in one transaction. If that fails, the file is as it was. No older build opens
-the file afterwards (`user_version` + 16 for each format), so keep a copy of
-the data folder if you may want to go back to an older version. The first
-hosted server didn't look at that number, so a hosted Group's file also gets
-another `application_id` (`0x4d535448`) with the format of replies and changes.
+the file afterwards (`user_version` + 16 for each format). The first hosted
+server didn't look at that number, so a hosted Group's file also gets another
+`application_id` (`0x4d535448`) with the format of replies and changes.
+
+### Going back after an update
+
+Before a standalone server changes a Group's file, it copies it to
+`space.sqlite.before-update` beside it, with the same rights. An update needs
+room for that: the size of the file once more, and about a fifth of it for the
+change. Without the copy nothing is changed. The log says why, and the next use
+of the Group tries again. A managed server makes no copies, so keep backups.
+
+The copy still holds what people delete later. The server removes it with the
+Group, and seven days after the update by the copy's own date. It looks when it
+starts and then once a day.
+
+To go back within these days:
+
+1. Stop the server.
+2. In every folder of `spaces/` that has a copy, put it in the place of
+   `space.sqlite`, and remove `space.sqlite-wal` and `space.sqlite-shm`.
+3. Start the older program.
+
+What was written since the update is gone, and whoever was removed since is
+back in, so remove them again. An app that is already new shows such a Group
+but can't open it until the server is new again. A Group made since the update
+opens again only then too.
 
 ### Invitation retirement across versions
 

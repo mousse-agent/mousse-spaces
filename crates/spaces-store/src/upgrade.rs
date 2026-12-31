@@ -3,6 +3,7 @@
 //! of it is there afterwards or the file is as it was. No older build opens
 //! the file again ([`crate::version`]).
 use crate::{
+    before,
     bots::{has_column, has_table},
     stream, version, Connection, Id, Result,
 };
@@ -11,6 +12,7 @@ use spaces_core::wire::{
     identity::{identity, Records},
     Hash,
 };
+use std::path::Path;
 
 /// What stands beside a message and goes with it, whether it expires or
 /// somebody removes it.
@@ -25,12 +27,25 @@ const BESIDE: &str = "
     DELETE FROM file_uploads WHERE message=OLD.id;
     DELETE FROM reactions WHERE message_id=OLD.id;";
 
-/// Bring a Group file that was just opened to this build's format.
-pub(crate) fn run(db: &mut Connection) -> Result<()> {
+/// Bring a Group file that was just opened to this build's format. Plus keeps
+/// backups of its own; elsewhere the file from before stays beside the new
+/// one, and no change begins without it.
+pub(crate) fn run(db: &mut Connection, file: &Path) -> Result<()> {
     stream::name_run(db)?;
     if version::current(db)? {
         return Ok(());
     }
+    if version::hosted(db)? {
+        return convert(db);
+    }
+    let done = before::keep(db, file).and_then(|()| convert(db));
+    done.inspect_err(|_| {
+        // Nothing changed, so it is of no use, and room may be what is missing.
+        let _ = before::remove(file);
+    })
+}
+
+fn convert(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     older(&tx)?;
     install(&tx)?;
