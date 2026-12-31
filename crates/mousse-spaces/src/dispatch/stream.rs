@@ -127,8 +127,8 @@ pub(super) fn events(
             ]);
             full = push(expired, Mark::Floor(channel, news.floor));
         }
+        more |= news.more;
         if let Some(changes) = news.changes {
-            more |= changes.more;
             full = push(changes.encode(channel), Mark::Place(channel, changes.place));
         }
         for read in news.reads {

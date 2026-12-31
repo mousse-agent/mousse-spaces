@@ -62,8 +62,8 @@ has at most 64 characters and is unique: no hyphens. Server `hello` features (`f
 
 ### Rules
 
-1. One reaction per person per message. A write sets that person's state: an emoji, or none. Repeating a write
-   changes nothing and does not raise the version.
+1. A person may put several emojis on one message. A write names one of them and says on or off, so two devices of
+   one person never undo each other. Repeating a write changes nothing and does not raise the version.
 2. `version` is a decimal string that only grows, per message. It also grows when a reaction is removed, including
    by loss of access. `"0"` means only that nobody ever reacted: once raised, the version is kept when the last
    reaction goes (`"version":"4","reactions":[]`) and across restarts. The version row is deleted only with the
@@ -90,18 +90,18 @@ Group's server echoed the wire feature `reactions-v1`. Without it either call an
      {"messageId":"<hex>","version":"7","reactions":[{"emoji":"👍","memberIds":["<hex>", …]}]}
    ]}
 // Every message asked about that is still readable is returned, also with "reactions":[] and "version":"0".
-// One left out is gone or no longer readable. memberIds is never empty; a member appears under one emoji at most.
+// One left out is gone or no longer readable. memberIds is never empty; a member appears once under an emoji.
 // Reactions are ordered by first reaction time, memberIds by reaction time.
 // The bridge pages the server reply (by message, then by rows) and returns it whole. A version change between
 // pages re-reads that message; if changes keep restarting the read the call answers `busy`, which may be retried.
 
 // groups.react: write
-{"groupId":"…","channelId":"…","messageId":"<hex>","emoji":"👍"}     // or "emoji":null to remove
+{"groupId":"…","channelId":"…","messageId":"<hex>","emoji":"👍","on":true}     // false takes it off
 → {"groupId":"…","channelId":"…","messageId":"<hex>","version":"8","reactions":[…]}
 ```
 
 Errors: `invalid_request` (bad emoji, bad IDs, more than 64 IDs), `access_denied` (no read access to the channel),
-`gone` (the message expired or does not exist), `update_required` (server without `reactions-v1`),
+`gone` (the message expired, was removed or does not exist), `update_required` (server without `reactions-v1`),
 `storage_unavailable` (the disk is full or failing).
 
 ### Live
@@ -120,10 +120,10 @@ messages it shows, since events during the gap are not replayed.
 
 - Wire feature `reactions-v1` in `hello`/`challenge`, sent per the hello-name rule below.
 - Commands `reactions` {1: channel, 2: [message IDs], continuation: skip cursor} and `react` {1: channel,
-  2: message ID, 3: emoji, absent to remove}; a `react` reply too large for one frame is marked incomplete and the
-  client reads the rest through `reactions`,
+  2: message ID, 3: emoji, 4: on or off}. `react` answers with the whole message as it stands now, like an edit does.
+  If its reactions do not fit one frame it says so, and the client reads them through `reactions`,
   live event {1: "reaction", 2: channel, 3: message ID, 4: version} only to connections with the feature.
-- Store: `reactions(message_id, member_id, emoji, at, PRIMARY KEY(message_id, member_id))` and
+- Store: `reactions(message_id, member_id, emoji, at, PRIMARY KEY(message_id, member_id, emoji))` and
   `reaction_versions(message_id PRIMARY KEY, version)`, created lazily like `message_meta`. A version row stays when
   its message has no reactions left. A trigger removes both tables' rows with their message on purge. Member removal and loss of channel access delete that member's rows and raise the
   versions in the same transaction. Both tables join `CHARGES` and `usage_v1.sql` for usage reporting only; nothing refuses a write on usage.

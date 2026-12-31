@@ -402,7 +402,7 @@ pub(crate) async fn words(t: &mut Transport, post: &Post) -> Result<String> {
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// An older server would show words that were changed or removed.
-    fn whole_messages(&self) -> Result<()> {
+    pub(crate) fn whole_messages(&self) -> Result<()> {
         if self.transport.server_changes {
             Ok(())
         } else {
@@ -520,12 +520,22 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         let words = (edit && !long).then_some(text.as_bytes());
         let body = wire::change(&signed, words, upload);
         check_send_frame(self.group, &body, true)?;
-        let outcome = wire::Outcome::decode(self.ask(wire::CHANGE, body).await?)?;
+        let answer = self.ask(wire::CHANGE, body).await?;
+        self.became(channel, message, answer).await
+    }
+
+    /// What the server says became of a change of `message`.
+    pub(crate) async fn became(
+        &mut self,
+        channel: Id,
+        message: Id,
+        answer: Fields,
+    ) -> Result<Outcome> {
         let whole = |m: Box<Current>| -> Result<_> {
             ensure(m.id == message)?;
             Ok(Box::new(Post::verify(self.group, channel, *m)?))
         };
-        let mut outcome = match outcome {
+        let mut outcome = match wire::Outcome::decode(answer)? {
             wire::Outcome::Saved(m) => Outcome::Saved(whole(m)?),
             wire::Outcome::Changed(m) => Outcome::Changed(whole(m)?),
             wire::Outcome::Gone { message, removed } => Outcome::Gone { message, removed },

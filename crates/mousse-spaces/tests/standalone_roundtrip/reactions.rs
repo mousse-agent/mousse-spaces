@@ -81,11 +81,11 @@ async fn reactions_are_read_written_and_told_to_watchers() {
     assert!(m.supports_reactions());
     let id = post(&mut m, general, "Hej").await;
 
-    let entry = m.react(general, id, Some("👍")).await.unwrap();
-    assert_eq!((entry.message, entry.version), (id, 1));
+    let reacted = m.react(general, id, "👍", true).await.unwrap();
+    assert_eq!((reacted.id(), reacted.reactions.len()), (id, 1));
     assert_eq!(reaction(&mut sub).await, (general, id, 1));
-    // The same write again: same version, nothing told.
-    assert_eq!(m.react(general, id, Some("👍")).await.unwrap().version, 1);
+    // The same write again: nothing changed, nothing told.
+    assert_eq!(m.react(general, id, "👍", true).await.unwrap(), reacted);
     no_reaction(&mut sub).await;
 
     // Jo reads it; a message that does not exist is left out.
@@ -99,15 +99,18 @@ async fn reactions_are_read_written_and_told_to_watchers() {
     );
 
     // Reacting to a missing message is `gone`, and the session stays usable.
-    assert!(matches!(
-        j.react(general, [9; 16], Some("👍")).await,
-        Err(Error::Gone)
-    ));
-    assert_eq!(j.react(general, id, Some("🎉")).await.unwrap().version, 2);
-    assert_eq!(reaction(&mut sub).await, (general, id, 2));
+    let gone = j.react(general, [9; 16], "👍", true).await;
+    assert!(matches!(gone, Err(Error::Gone)));
+    // Jo puts two on it and takes one off again.
+    j.react(general, id, "🎉", true).await.unwrap();
+    j.react(general, id, "👍", true).await.unwrap();
+    let left = j.react(general, id, "🎉", false).await.unwrap();
+    assert_eq!(left.reactions.len(), 1);
+    assert_eq!(left.reactions[0].1.len(), 2);
+    assert_eq!(reaction(&mut sub).await.0, general);
     // What the bridge refuses never reaches the server.
     assert!(matches!(
-        j.react(general, id, Some("+1")).await,
+        j.react(general, id, "+1", true).await,
         Err(Error::Invalid)
     ));
     assert!(matches!(

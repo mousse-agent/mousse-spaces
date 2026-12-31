@@ -222,6 +222,40 @@ fn an_act_that_passed_its_check_is_answered_to_the_words_it_was_for() {
     a.answers(BUILD, 4, &to(3, first)).unwrap();
 }
 
+/// Build must not print a poster and then be kept from saying so.
+#[test]
+fn a_check_refuses_whatever_would_refuse_the_reply_after_it() {
+    let a = bots();
+    a.question(1, vec![a.build]);
+    let admins_only = |on| {
+        let mina = a.person(MINA);
+        let revision = mina.view().unwrap().revision;
+        let command = SetPosting {
+            channel: a.general,
+            admins_only: on,
+        };
+        mina.apply([83 + u8::from(on); 16], revision, command)
+            .unwrap();
+    };
+    admins_only(true);
+    let denied = |r| matches!(r, Err(Error::Policy(Denied)));
+    assert!(denied(a.checks(BUILD, &to(1, None))));
+    assert!(denied(a.answers(BUILD, 2, &to(1, None)).map(drop)));
+    admins_only(false);
+    a.checks(BUILD, &to(1, None)).unwrap();
+    a.answers(BUILD, 2, &to(1, None)).unwrap();
+
+    // It answered. Only more of that answer is still to come.
+    let again = a.checks(BUILD, &to(1, None));
+    assert!(matches!(again, Err(Error::QuestionAnswered)));
+    assert!(refused(a.checks(BUILD, &after(3, to(1, None)))));
+    a.checks(BUILD, &after(2, to(1, None))).unwrap();
+    // More of it may be said about the words from before, but not done.
+    a.edits(1, "Print none", vec![a.build]);
+    assert!(is_changed(a.checks(BUILD, &after(2, to(1, None)))));
+    a.answers(BUILD, 3, &after(2, to(1, None))).unwrap();
+}
+
 #[test]
 fn an_answer_whose_receipt_was_lost_is_the_only_one() {
     let a = bots();

@@ -9,7 +9,7 @@ use spaces_core::{
         bots::{Ask, Reply},
         files::{File, MessageFiles},
         mentions::Mentions,
-        messages::{At, Content, List, Listing, ROOM},
+        messages::{At, Content, List, Listing, Outcome, ROOM},
         Challenge, Frame, Hash, Login, Message, Meta, Proof,
     },
     Error::Conflict,
@@ -312,6 +312,14 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
         .unwrap();
     assert_eq!(private.entries.len(), 1);
     assert_eq!(g.page(g.design).messages.len(), 1);
+
+    // A second emoji of Jo's finds room beside the one from before.
+    let both = jo.react(g.general, [5; 16], "✅", true, T).unwrap();
+    let Outcome::Saved(both) = both else {
+        panic!("{both:?}")
+    };
+    let of_jo = |emoji: &str| (emoji.to_owned(), vec![g.jo]);
+    assert_eq!(both.reactions, [of_jo("👀"), of_jo("✅")]);
 
     // It goes on where it was, and a device hears only what comes now.
     let place = jo.watch(g.general, None, T).unwrap().place;

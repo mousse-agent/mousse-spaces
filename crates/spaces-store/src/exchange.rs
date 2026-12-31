@@ -1,8 +1,10 @@
 //! The listener owns challenges and creator provisioning. No remote path
 //! accepts an acting member id, a local key file, or an arbitrary store command.
 use crate::{
-    apply::new_key, bots::Question, files, random_id, Connection, Created, Error, Id, NameRule,
-    Principal, ReadPlace, Receipt, Result, Service, Session,
+    apply::new_key,
+    bots::{Question, Step},
+    files, random_id, Connection, Created, Error, Id, NameRule, Principal, ReadPlace, Receipt,
+    Result, Service, Session,
 };
 use rusqlite::{
     params, OptionalExtension,
@@ -1148,25 +1150,16 @@ impl RemoteSession<'_> {
         self.0.send(signed, now)
     }
 
-    /// See [`Session::reactions`].
-    pub fn reactions(
-        &self,
-        channel: Id,
-        messages: &[Id],
-        now: u64,
-    ) -> Result<Vec<crate::Reactions>> {
-        self.0.reactions(channel, messages, now)
-    }
-
     /// See [`Session::react`].
     pub fn react(
         &self,
         channel: Id,
         message: Id,
-        emoji: Option<&str>,
+        emoji: &str,
+        on: bool,
         now: u64,
-    ) -> Result<Option<crate::Reactions>> {
-        self.0.react(channel, message, emoji, now)
+    ) -> Result<messages::Outcome> {
+        self.0.react(channel, message, emoji, on, now)
     }
 
     /// See [`Session::reaction_rows`].
@@ -1589,19 +1582,23 @@ impl Session<'_> {
                     committed: counter(time)?,
                 });
             }
-            // Recheck the posting policy inside the committing transaction,
-            // after a retry of an already committed message has been answered.
-            // Bots never post in an admins-only channel.
-            crate::channel_prefs::check_post(db, &actor, m.channel)?;
+            // Whether it may be posted is decided inside the committing
+            // transaction, after a retry of one already in was answered.
             let parent = context.as_ref().and_then(|c| c.parent);
             let question = match (&actor, reply) {
-                (Principal::Bot(me), Some((reply, rights))) => {
-                    let q = Question::to_answer(db, *me, m.channel, parent, reply, now)?;
-                    crate::rights::check_reply(db, self.group, &q, reply, rights, now)?;
-                    Some((q, reply.version))
+                (Principal::Bot(_), Some((reply, rights))) => {
+                    let on = (self.group, m.channel, Step::Reply);
+                    let question = Question::open(db, &actor, on, reply, rights, now)?;
+                    if parent != question.parent {
+                        return Err(Error::Request);
+                    }
+                    Some((question, reply.version))
                 }
                 (Principal::Bot(_), None) => return Err(Denied.into()),
-                _ => None,
+                _ => {
+                    crate::channel_prefs::check_post(db, &actor, m.channel)?;
+                    None
+                }
             };
             if let Some(parent) = parent {
                 crate::current::check_parent(db, m.channel, parent)?;

@@ -777,11 +777,13 @@ async fn reactions_are_offered_written_read_and_told_to_watches_that_opted_in() 
         .await
         .unwrap();
 
-    let react = |emoji: serde_json::Value| {
-        json!({"groupId":handle,"channelId":general,"messageId":message,"emoji":emoji}).to_string()
+    let react = |emoji: serde_json::Value, on: bool| {
+        json!({"groupId":handle,"channelId":general,"messageId":message,
+            "emoji":emoji,"on":on})
+        .to_string()
     };
     let written = profile
-        .request(Operation::React, &react(json!("👍")))
+        .request(Operation::React, &react(json!("👍"), true))
         .await
         .unwrap();
     let owner = hex::encode(a.owner);
@@ -806,7 +808,7 @@ async fn reactions_are_offered_written_read_and_told_to_watches_that_opted_in() 
 
     // Removing is a change; reading returns only messages that exist.
     let removed = profile
-        .request(Operation::React, &react(json!(null)))
+        .request(Operation::React, &react(json!("👍"), false))
         .await
         .unwrap();
     assert_eq!(
@@ -827,27 +829,25 @@ async fn reactions_are_offered_written_read_and_told_to_watches_that_opted_in() 
     );
 
     // Refusals.
-    let gone = json!({"groupId":handle,"channelId":general,"messageId":missing,"emoji":"👍"});
+    let gone = json!({"groupId":handle,"channelId":general,"messageId":missing,
+        "emoji":"👍","on":true});
     let code = |r: crate::Result<serde_json::Value>| r.unwrap_err().code();
     assert_eq!(
         code(profile.request(Operation::React, &gone.to_string()).await),
         "gone"
     );
-    for bad in [json!("ok"), json!("👍👍"), json!(""), json!(5)] {
+    let mut bad = vec![
+        json!({"groupId":handle,"channelId":general,"messageId":message,"emoji":"👍"}).to_string(),
+    ];
+    for emoji in [json!("ok"), json!("👍👍"), json!(""), json!(5), json!(null)] {
+        bad.push(react(emoji, true));
+    }
+    for bad in bad {
         assert_eq!(
-            code(profile.request(Operation::React, &react(bad)).await),
+            code(profile.request(Operation::React, &bad).await),
             "invalid_request"
         );
     }
-    let no_emoji = json!({"groupId":handle,"channelId":general,"messageId":message});
-    assert_eq!(
-        code(
-            profile
-                .request(Operation::React, &no_emoji.to_string())
-                .await
-        ),
-        "invalid_request"
-    );
     let many: Vec<String> = (0..65u8).map(|n| hex::encode([n; 16])).collect();
     for ids in [json!([]), json!(many), json!([message, message])] {
         assert_eq!(
@@ -887,8 +887,8 @@ async fn a_message_with_more_reactors_than_one_frame_comes_back_whole() {
         .unwrap();
         let now = spaces_client::now().unwrap();
         mina.send(&raw, now).unwrap();
-        // Creates the reaction tables; the rest are written directly.
-        mina.react(a.general, message, Some("🎉"), now).unwrap();
+        // The rest are written directly.
+        mina.react(a.general, message, "🎉", true, now).unwrap();
     }
     drop(store);
     let file = root
@@ -944,16 +944,16 @@ async fn a_message_with_more_reactors_than_one_frame_comes_back_whole() {
 
     // A write whose reply would not fit one frame is read back by pages.
     let write = json!({"groupId":handle,"channelId":general,
-        "messageId":hex::encode(message),"emoji":"👍"});
+        "messageId":hex::encode(message),"emoji":"👍","on":true});
     let written = profile
         .request(Operation::React, &write.to_string())
         .await
         .unwrap();
     assert_eq!(written["version"], "2");
     let all = written["reactions"].as_array().unwrap();
-    assert_eq!(all.len(), 1);
+    assert_eq!(all.len(), 2);
     assert_eq!(
-        all[0]["memberIds"].as_array().unwrap().len(),
+        all[1]["memberIds"].as_array().unwrap().len(),
         PEOPLE as usize + 1
     );
     stop.send(()).unwrap();
@@ -1012,7 +1012,8 @@ async fn the_reactions_and_limits_opt_ins_each_add_only_their_own() {
         .acknowledge()
         .await
         .unwrap();
-    let react = json!({"groupId":handle,"channelId":general,"messageId":message,"emoji":"👍"});
+    let react = json!({"groupId":handle,"channelId":general,"messageId":message,
+        "emoji":"👍","on":true});
     profile
         .request(Operation::React, &react.to_string())
         .await

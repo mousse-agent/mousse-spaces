@@ -569,6 +569,7 @@ without it reports `server_update_required`.
 | `message.list` | A page of a channel's main list or of the replies to one message: the newest, before or after a number, or around a message. It says which numbers it covers, so a message missing in between is gone. |
 | `message.get` | Up to 64 messages by their IDs. |
 | `message.change` | Takes a signed change, with the new words. The reply is the message as it stands then: saved, changed by somebody faster, or gone. |
+| `react` | Puts one emoji of this member on a message, or takes it off. Their other emojis stay. The reply is the same as to a change. |
 | `message.watch` | New and changed messages of the named channels, from where the device left off or from now. |
 
 A watch is one stream for catching up and for what is new. Every change moves
@@ -594,7 +595,7 @@ three requests of its own (`crates/spaces-core/src/wire/bots.rs`):
 | --- | --- |
 | `mentions` | The questions to this bot after a cursor, each as it stands now: people's, and with key 3 set also other bots', each with the ID of its root, the person's message the chain began with. A question that was removed, or no longer names the bot, is left out. |
 | `send` | Its reply. Key 3 is the question and key 6 the version of the words it read, of the root's words if a bot asked. Key 7 is the first message of the same answer, for the later ones. |
-| `question.check` | Right before the bot does something outside the Group: whether that question and version still stand, and it may answer. |
+| `question.check` | Right before the bot does something outside the Group: whether its reply would be taken now. Same keys as the reply, and only for the newest words. |
 
 The server compares the version in the transaction that takes the reply. If
 the words are others by now, it answers `question_changed` and writes nothing;

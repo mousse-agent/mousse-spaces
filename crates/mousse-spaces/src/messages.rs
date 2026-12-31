@@ -1,11 +1,13 @@
-//! A person's requests about messages: send one, change one, and read them
-//! whole, as they stand now (`wire::messages`).
+//! A person's requests about messages: send one, change one, react to one,
+//! and read them whole, as they stand now (`wire::messages`).
 use crate::dispatch::Features;
 use spaces_core::wire::{
     ensure,
     files::RECORD,
     messages::{self, Get, List, Outcome, ROOM},
-    optional_bytes, optional_id, Fields, Invalid,
+    optional_bytes, optional_id,
+    reactions::React,
+    Fields, Invalid,
     Value::{Array, Bytes},
 };
 use spaces_store::{Extra, NewWords, RemoteSession};
@@ -36,14 +38,22 @@ pub(crate) fn respond(
                 (Some(text), _) => Some(NewWords::Text(text)),
                 (None, upload) => upload.map(NewWords::Upload),
             };
-            let mut outcome = session.change(&signed, words, now)?;
-            if let Outcome::Saved(m) | Outcome::Changed(m) = &mut outcome {
-                m.trim(ROOM);
-            }
-            outcome.encode()
+            became(session.change(&signed, words, now)?)
+        }
+        "react" => {
+            let r = React::decode(body)?;
+            became(session.react(r.channel, r.message, &r.emoji, r.on, now)?)
         }
         _ => return Ok(None),
     }))
+}
+
+/// The message comes with it, as much of it as there is room for.
+fn became(mut outcome: Outcome) -> Vec<u8> {
+    if let Outcome::Saved(m) | Outcome::Changed(m) = &mut outcome {
+        m.trim(ROOM);
+    }
+    outcome.encode()
 }
 
 /// 1 the signed message, 2 its annotation, 3 the signed file record with 4

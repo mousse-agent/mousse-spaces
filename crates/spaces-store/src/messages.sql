@@ -169,15 +169,15 @@ CREATE TABLE IF NOT EXISTS message_bodies (
     upload BLOB NOT NULL CHECK(length(upload)=16)
 ) STRICT;
 
--- Reactions (`reactions.rs`).
-CREATE TABLE IF NOT EXISTS reactions (
+-- Reactions (`reactions.rs`): a row for each emoji of each person.
+CREATE TABLE reactions (
     message_id BLOB NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     member_id BLOB NOT NULL REFERENCES members(id),
     emoji TEXT NOT NULL CHECK(length(CAST(emoji AS BLOB)) BETWEEN 1 AND 32),
     at INTEGER NOT NULL CHECK(at>=0),
-    PRIMARY KEY(message_id,member_id)
+    PRIMARY KEY(message_id,member_id,emoji)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS reactions_by_member ON reactions(member_id);
+CREATE INDEX reactions_by_member ON reactions(member_id);
 CREATE TABLE IF NOT EXISTS reaction_versions (
     message_id BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     version INTEGER NOT NULL CHECK(version>0),

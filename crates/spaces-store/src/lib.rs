@@ -56,7 +56,7 @@ mod private_abilities;
 pub use private_abilities::{DeviceAbilities, EpochMark};
 mod reactions;
 pub use reactions::{
-    group_rows as group_reaction_rows, Change as ReactionChange, Reactions, RowPage as ReactionRows,
+    group_rows as group_reaction_rows, Change as ReactionChange, RowPage as ReactionRows,
 };
 mod read_state;
 pub use read_state::ReadPlace;

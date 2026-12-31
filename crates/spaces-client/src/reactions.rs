@@ -1,6 +1,8 @@
-//! Emoji reactions on channel messages, for servers that echo
-//! `reactions-v1`. Without it both calls answer [`Error::UpdateRequired`].
-use crate::{Client, Error, Result};
+//! Emoji reactions on channel messages.
+use crate::{
+    messages::{Outcome, Post},
+    Client, Error, Result,
+};
 use spaces_core::wire::reactions::{self as wr, Entry};
 use spaces_core::wire::SpaceSigner;
 use spaces_core::Id;
@@ -31,37 +33,28 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
     }
 
-    /// Set this member's reaction on `message` to `emoji`, or remove it with
-    /// `None`. Repeating a write changes nothing. [`Error::Gone`] when the
-    /// message expired or does not exist.
-    pub async fn react(&mut self, channel: Id, message: Id, emoji: Option<&str>) -> Result<Entry> {
-        if emoji.is_some_and(|e| !wr::valid_emoji(e)) {
+    /// Put `emoji` of this member on `message`, or take it off. Their other
+    /// emojis stay, and one that is there or gone already changes nothing.
+    /// The message as it stands now; [`Error::Gone`] when it expired, was
+    /// removed or does not exist.
+    pub async fn react(&mut self, channel: Id, message: Id, emoji: &str, on: bool) -> Result<Post> {
+        self.whole_messages()?;
+        if !wr::valid_emoji(emoji) {
             return Err(Error::Invalid);
         }
-        if !self.transport.server_reactions {
-            return Err(Error::UpdateRequired);
-        }
-        let body = wr::React {
+        let emoji = emoji.to_owned();
+        let react = wr::React {
             channel,
             message,
-            emoji: emoji.map(str::to_owned),
+            emoji,
+            on,
+        };
+        let answer = self.ask("react", react.encode()).await?;
+        match self.became(channel, message, answer).await? {
+            Outcome::Saved(post) => Ok(*post),
+            Outcome::Gone { .. } => Err(Error::Gone),
+            Outcome::Changed(_) => Err(Error::Invalid),
         }
-        .encode();
-        let f = self.ask("react", body).await?;
-        let (entry, incomplete) = Entry::decode_react(f)?;
-        if entry.message != message {
-            return Err(Error::Invalid);
-        }
-        if !incomplete {
-            return Ok(entry);
-        }
-        // Too many people for one frame: read them by pages, as they are now.
-        let now = self.reactions(channel, &[message]).await?.pop();
-        let now = now.ok_or(Error::Gone)?;
-        if now.version < entry.version {
-            return Err(Error::Invalid);
-        }
-        Ok(now)
     }
 }
 

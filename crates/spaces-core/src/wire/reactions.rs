@@ -7,8 +7,8 @@
 //! - `reactions` {1: channel, 2: [message IDs]} answers
 //!   {1: [{1: message ID, 2: version, 3: [{1: emoji, 2: [member IDs]}]}]}.
 //!   A message that is gone or no longer readable is left out.
-//! - `react` {1: channel, 2: message ID, 3: emoji or nil} answers one such
-//!   message entry, or `gone`.
+//! - `react` {1: channel, 2: message ID, 3: emoji, 4: on or off} answers what
+//!   became of it like a change does ([`super::messages::Outcome`]).
 //! - Live event {1: "reaction", 2: channel, 3: message ID, 4: version}, only
 //!   to connections that declared the feature.
 
@@ -23,7 +23,7 @@ pub const MAX_IDS: usize = 64;
 /// Bytes of UTF-8 in one emoji.
 pub const MAX_EMOJI_BYTES: usize = 32;
 
-use super::{bytes, count, ensure, pack, text, Fields, Invalid, Result, Value};
+use super::{bytes, count, ensure, flag, pack, text, Fields, Invalid, Result, Value};
 use crate::Id;
 use std::collections::BTreeSet;
 use Value::*;
@@ -75,44 +75,43 @@ pub const ENTRY_BYTES: usize = 48;
 pub const EMOJI_BYTES: usize = 48;
 pub const ROW_BYTES: usize = 17;
 
-/// `react`: 1 channel, 2 message ID, 3 emoji (absent to remove).
+/// `react`: 1 channel, 2 message ID, 3 one emoji and 4 whether it is on. The
+/// person's other emojis stay as they are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct React {
     pub channel: Id,
     pub message: Id,
-    pub emoji: Option<String>,
+    pub emoji: String,
+    pub on: bool,
 }
 
 impl React {
     pub fn encode(&self) -> Vec<u8> {
-        let mut fields = vec![(1, bytes(&self.channel)), (2, bytes(&self.message))];
-        if let Some(emoji) = &self.emoji {
-            fields.push((3, text(emoji)));
-        }
-        pack(fields)
+        pack(vec![
+            (1, bytes(&self.channel)),
+            (2, bytes(&self.message)),
+            (3, text(&self.emoji)),
+            (4, Uint(self.on.into())),
+        ])
     }
 
     pub fn decode(body: &[u8]) -> Result<Self> {
         let mut f = Fields::decode(body)?;
-        let channel = f.fixed(1)?;
-        let message = f.fixed(2)?;
-        let emoji = match f.optional(3) {
-            None => None,
-            Some(Text(emoji)) if valid_emoji(&emoji) => Some(emoji),
-            Some(_) => return Err(Invalid),
+        let react = Self {
+            channel: f.fixed(1)?,
+            message: f.fixed(2)?,
+            emoji: f.text(3)?,
+            on: flag(&mut f, 4)?,
         };
         f.finish()?;
-        Ok(Self {
-            channel,
-            message,
-            emoji,
-        })
+        ensure(valid_emoji(&react.emoji))?;
+        Ok(react)
     }
 }
 
 /// One message's reactions: 1 message ID, 2 version, 3 [{1 emoji, 2 member
 /// IDs}], emojis in order of first reaction and people in order of reaction.
-/// No emoji has nobody, and nobody appears twice.
+/// No emoji has nobody, and nobody appears twice under one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub message: Id,
@@ -137,19 +136,10 @@ impl Entry {
         ])
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        mousse_net_core::cbor::encode(&self.value())
-    }
-
     pub fn from_value(value: Value) -> Result<Self> {
-        Self::decode(Fields::from_value(value)?)
-    }
-
-    /// The `react` reply.
-    pub fn decode(mut f: Fields) -> Result<Self> {
+        let mut f = Fields::from_value(value)?;
         let message = f.fixed(1)?;
         let version = count(&mut f, 2)?;
-        let mut seen = BTreeSet::new();
         let mut emojis = BTreeSet::new();
         let mut reactions = Vec::new();
         for item in f.array(3)? {
@@ -157,7 +147,7 @@ impl Entry {
             let emoji = r.text(1)?;
             ensure(valid_emoji(&emoji) && emojis.insert(emoji.clone()))?;
             let members = distinct_ids(r.array(2)?, usize::MAX)?;
-            ensure(!members.is_empty() && members.iter().all(|m| seen.insert(*m)))?;
+            ensure(!members.is_empty())?;
             r.finish()?;
             reactions.push((emoji, members));
         }
@@ -169,34 +159,6 @@ impl Entry {
             version,
             reactions,
         })
-    }
-}
-
-impl Entry {
-    /// The `react` reply: the entry, or with 4 set and no reactions when
-    /// they do not fit one frame; the client then reads them by `reactions`.
-    pub fn encode_react(&self, incomplete: bool) -> Vec<u8> {
-        if !incomplete {
-            return self.encode();
-        }
-        pack(vec![
-            (1, bytes(&self.message)),
-            (2, Uint(self.version)),
-            (3, Array(Vec::new())),
-            (4, Uint(1)),
-        ])
-    }
-
-    /// A `react` reply and whether its reactions were left out.
-    pub fn decode_react(mut f: Fields) -> Result<(Self, bool)> {
-        let incomplete = match f.optional(4) {
-            None => false,
-            Some(Uint(1)) => true,
-            Some(_) => return Err(Invalid),
-        };
-        let entry = Self::decode(f)?;
-        ensure(!incomplete || (entry.reactions.is_empty() && entry.version > 0))?;
-        Ok((entry, incomplete))
     }
 }
 
@@ -454,27 +416,23 @@ mod tests {
         };
         assert!(Read::decode(&many.encode()).is_err());
 
-        for emoji in [Some("👍".to_string()), None] {
-            let react = React {
-                channel: [1; 16],
-                message: [2; 16],
-                emoji,
-            };
-            assert_eq!(React::decode(&react.encode()).unwrap(), react);
-        }
-        let bad = React {
+        let react = |emoji: &str, on| React {
             channel: [1; 16],
             message: [2; 16],
-            emoji: Some("ok".into()),
+            emoji: emoji.into(),
+            on,
         };
-        assert!(React::decode(&bad.encode()).is_err());
+        for react in [react("👍", true), react("👍", false)] {
+            assert_eq!(React::decode(&react.encode()).unwrap(), react);
+        }
+        assert!(React::decode(&react("ok", true).encode()).is_err());
 
         let entry = Entry {
             message: [2; 16],
             version: 3,
             reactions: vec![
                 ("👍".into(), vec![[9; 16], [8; 16]]),
-                ("🎉".into(), vec![[7; 16]]),
+                ("🎉".into(), vec![[7; 16], [9; 16]]),
             ],
         };
         let none = Entry {
@@ -509,24 +467,19 @@ mod tests {
             next: Some(([5; 16], 3)),
         };
         assert!(Page::decode(fields(&wrong.encode())).is_err());
-        let (back, incomplete) = Entry::decode_react(fields(&entry.encode_react(true))).unwrap();
-        assert!(incomplete && back.reactions.is_empty() && back.version == entry.version);
-        assert_eq!(
-            Entry::decode_react(fields(&entry.encode_react(false))).unwrap(),
-            (entry.clone(), false)
-        );
-        assert_eq!(Entry::decode(fields(&entry.encode())).unwrap(), entry);
-        // A person under two emojis, an emoji with nobody, or reactions at
-        // version 0 are refused.
+        // A person twice under one emoji, an emoji with nobody, or reactions
+        // at version 0 are refused.
+        let refused = |entry: Entry| assert!(Entry::from_value(entry.value()).is_err());
         let mut twice = entry.clone();
         twice.reactions[1].1.push([9; 16]);
-        assert!(Entry::decode(fields(&twice.encode())).is_err());
+        refused(twice);
         let mut nobody = entry.clone();
         nobody.reactions[1].1.clear();
-        assert!(Entry::decode(fields(&nobody.encode())).is_err());
-        let mut unversioned = entry;
-        unversioned.version = 0;
-        assert!(Entry::decode(fields(&unversioned.encode())).is_err());
+        refused(nobody);
+        refused(Entry {
+            version: 0,
+            ..entry
+        });
 
         let event = Event {
             channel: [1; 16],

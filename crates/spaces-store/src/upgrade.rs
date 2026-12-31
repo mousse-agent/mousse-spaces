@@ -35,6 +35,12 @@ pub(crate) fn run(db: &mut Connection) -> Result<()> {
     older(&tx)?;
     install(&tx)?;
     asked(&tx)?;
+    if has_table(&tx, "older_reactions")? {
+        tx.execute_batch(
+            "INSERT INTO reactions SELECT * FROM older_reactions ORDER BY rowid;
+             DROP TABLE older_reactions;",
+        )?;
+    }
     identities(&tx)?;
     stream::start(&tx)?;
     if has_table(&tx, "member_reads")? {
@@ -101,9 +107,12 @@ fn older(db: &Connection) -> Result<()> {
             db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
         }
     }
-    if has_table(db, "mentions")? {
-        db.execute_batch("ALTER TABLE mentions RENAME TO older_mentions;")?;
+    for table in ["mentions", "reactions"] {
+        if has_table(db, table)? {
+            db.execute_batch(&format!("ALTER TABLE {table} RENAME TO older_{table};"))?;
+        }
     }
+    db.execute_batch("DROP INDEX IF EXISTS reactions_by_member;")?;
     let triggers: Vec<String> = db
         .prepare(
             "SELECT name FROM sqlite_schema WHERE type='trigger' AND (name GLOB 'usage_v1_*'

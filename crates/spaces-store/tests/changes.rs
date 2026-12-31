@@ -382,8 +382,7 @@ fn what_an_edit_or_a_removal_takes_out_is_nowhere_afterwards() {
     let draft = a.draft(JO, 1, "The password is 1234", with);
     let first = a.send(JO, &draft).unwrap();
     a.person(MINA)
-        .react(a.general, [1; 16], Some("👀"), 1000)
-        .unwrap()
+        .react(a.general, [1; 16], "👀", true, 1000)
         .unwrap();
     assert!(a.holds("1234") && a.holds("salaries") && a.holds("4000"));
 
@@ -421,7 +420,13 @@ fn what_an_edit_or_a_removal_takes_out_is_nowhere_afterwards() {
     // A device that sends any of it once more gets its receipt, and no more.
     assert_eq!(a.send(JO, &draft).unwrap(), first);
     assert_eq!(saved(a.change(JO, &last, Some("Ask me"))), removed);
-    assert!(!a.holds("1234") && !a.holds("Ask me"));
+    let late = a.person(MINA).react(a.general, [1; 16], "👀", true, 1000);
+    let gone = Outcome::Gone {
+        message: [1; 16],
+        removed: true,
+    };
+    assert_eq!(late.unwrap(), gone);
+    assert!(!a.holds("1234") && !a.holds("Ask me") && !a.holds("👀"));
     assert_eq!(a.list(None, At::Newest, 10), (vec![1], 1, 1));
 }
 
