@@ -1,7 +1,7 @@
 //! One connection kept between requests ([`spaces_client::Kept`]), against a
 //! real server behind a wire that counts connections and can be cut.
 use super::*;
-use spaces_client::{Client, Event, Kept, SignIn, SigningIn};
+use spaces_client::{Ahead, Client, Event, Kept, SignIn, SigningIn};
 use std::{
     net::Ipv6Addr,
     sync::{
@@ -573,5 +573,126 @@ async fn a_device_that_left_still_finds_its_receipt() {
     drop(kept);
     let mut client = jo.client().await;
     client.command_status(&saved).await.unwrap();
+    server.shutdown().await;
+}
+
+/// Reads sent together give what they give one by one, each checked. Their
+/// answers are for the reads right after them only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_sent_together_are_of_one_version_and_used_once() {
+    let root = tempfile::tempdir().unwrap();
+    let g = atlas(root.path());
+    let (server, e, wire) = wired(&Keys::generate(), root.path()).await;
+    let mina = Device::new(&e, key(3), g.group);
+    let phone_key = key(3);
+    let mut phone = e.open(&phone_key, g.group).await.unwrap();
+    let mut op = 20;
+    let mut change = async || {
+        op += 1;
+        let channel = Action::Private(format!("Notes {op}"));
+        phone.command([op; 16], channel).await.unwrap();
+    };
+    let both = [Ahead::Directory, Ahead::Channel(g.general)];
+
+    let mut client = mina.client().await;
+    let opened = wire.opened();
+    let start = client.revision().await.unwrap();
+    client.read_ahead(&both).await;
+    let d = client.group_directory().await.unwrap();
+    let info = client.channel_info(g.general).await.unwrap();
+    assert_eq!((d.settings.revision, info.revision), (start, start));
+    assert_eq!((d.members.len(), info.member_ids.len()), (2, 2));
+
+    // The Group changes after the first question. The rest of that batch is
+    // thrown away and the whole directory is read again.
+    client.read_ahead(&[Ahead::Group, both[1]]).await;
+    client.skip_ahead().await.unwrap();
+    change().await;
+    let d = client.group_directory().await.unwrap();
+    assert_eq!((d.settings.revision, d.channels.len()), (start + 1, 2));
+    let info = client.channel_info(g.general).await.unwrap();
+    assert_eq!(info.revision, start + 1);
+
+    // A page past the first, and a send, wait for the answers before them.
+    client.read_ahead(&[Ahead::Directory]).await;
+    assert_eq!(client.members(None, 1).await.unwrap().items.len(), 1);
+    assert_eq!(say(&mut client, g.general, "Hello").await, Ok(1));
+    assert_eq!(client.group_directory().await, Ok(d));
+
+    // An answer nobody took is not there for the next client.
+    client.read_ahead(&both).await;
+    client.skip_ahead().await.unwrap();
+    drop(client);
+    change().await;
+    let mut client = mina.client().await;
+    let d = client.group_directory().await.unwrap();
+    assert_eq!((d.settings.revision, d.channels.len()), (start + 2, 3));
+    assert_eq!(wire.opened(), opened);
+
+    // One that is still to come closes the connection.
+    client.read_ahead(&both).await;
+    drop(client);
+    mina.client().await.group_info().await.unwrap();
+    assert_eq!(wire.opened(), opened + 1);
+    drop(phone);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_sent_together_on_a_lost_connection_are_all_asked_once_more() {
+    let root = tempfile::tempdir().unwrap();
+    let g = atlas(root.path());
+    let (server, e, wire) = wired(&Keys::generate(), root.path()).await;
+    let mina = Device::new(&e, key(3), g.group);
+    let both = [Ahead::Directory, Ahead::Channel(g.general)];
+    // Closed, or lost without a sign.
+    for (n, lose) in [Wire::cut, Wire::silence].into_iter().enumerate() {
+        drop(mina.client().await);
+        lose(&wire);
+        let mut client = mina.client().await;
+        client.read_ahead(&both).await;
+        assert_eq!(client.group_directory().await.unwrap().members.len(), 2);
+        let info = client.channel_info(g.general).await.unwrap();
+        assert_eq!(info.member_ids.len(), 2);
+        assert_eq!(wire.opened(), n + 2);
+    }
+    wire.cut();
+    server.shutdown().await;
+}
+
+/// Each question is checked like any other: a refused one is the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_ends_the_reads_sent_with_it() {
+    let root = tempfile::tempdir().unwrap();
+    let g = atlas(root.path());
+    let (server, e, wire) = wired(&Keys::generate(), root.path()).await;
+    let mina_key = key(3);
+    let mut mina = e.open(&mina_key, g.group).await.unwrap();
+    let jo = Device::new(&e, key(4), g.group);
+    let general = Ahead::Channel(g.general);
+    drop(jo.client().await);
+    let opened = wire.opened();
+
+    // Not a channel Jo can read, between two that Jo can.
+    let mut client = jo.client().await;
+    let hidden = Ahead::Channel([9; 16]);
+    client
+        .read_ahead(&[Ahead::Directory, hidden, general])
+        .await;
+    client.group_directory().await.unwrap();
+    assert_eq!(client.channel_info([9; 16]).await, Err(Error::Denied));
+    assert!(client.channel_info(g.general).await.is_err());
+    drop(client);
+
+    // Jo is removed while the connection is kept: nothing of it is answered.
+    drop(jo.client().await);
+    assert_eq!(wire.opened(), opened + 1);
+    let remove = Action::RemoveMember(g.jo);
+    mina.command([9; 16], remove).await.unwrap();
+    let mut client = jo.client().await;
+    client.read_ahead(&[Ahead::Directory, general]).await;
+    assert_eq!(client.group_directory().await, Err(Error::Denied));
+    assert_eq!(wire.opened(), opened + 1);
+    drop((client, mina));
     server.shutdown().await;
 }
