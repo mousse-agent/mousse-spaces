@@ -506,6 +506,35 @@ async fn a_send_or_a_change_is_never_sent_twice() {
     server.shutdown().await;
 }
 
+/// Whoever writes looked at the kept connection, whose server had everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_goes_to_a_server_that_went_back_to_an_older_version() {
+    let root = tempfile::tempdir().unwrap();
+    let g = atlas(root.path());
+    let keys = Keys::generate();
+    let server = keys.start(root.path()).await;
+    let e = server.endpoint.clone();
+    let spaces_client::Address::Socket(address) = e.address else {
+        panic!("a socket address");
+    };
+    let mina = Device::new(&e, key(3), g.group);
+    mina.client().await.group_info().await.unwrap();
+    let mut client = mina.client().await;
+    server.shutdown().await;
+    // Until it no longer counts as heard just now.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let live = Default::default();
+    let server = keys.serve_with(address, root.path(), live, true).await;
+    let sent = say(&mut client, g.general, "Hello").await;
+    assert_eq!(sent, Err(Error::ServerUpdateRequired));
+    drop(client);
+    server.shutdown().await;
+    let server = keys.start_at(address, root.path()).await;
+    let page = mina.client().await.list(&newest(g.general)).await.unwrap();
+    assert_eq!(page.head, 0);
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restarted_server_gets_a_new_sign_in() {
     let root = tempfile::tempdir().unwrap();

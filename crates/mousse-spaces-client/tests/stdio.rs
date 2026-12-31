@@ -10299,6 +10299,12 @@ async fn a_watch_answers_first_and_then_does_what_it_owes() {
     let told = events_until(&mut p, |e| e["reason"] == "uncapped").pop();
     assert_eq!(told.unwrap()["uncapped"], both);
 
+    // Two watches one right after the other are each told.
+    for watched in [(); 2].map(|()| reply_past_events(&mut p, "groups.watch", &watch)) {
+        let told = events_until(&mut p, |e| e["reason"] == "uncapped").pop();
+        assert_eq!(told.unwrap()["watchId"], watched["result"]["watchId"]);
+    }
+
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

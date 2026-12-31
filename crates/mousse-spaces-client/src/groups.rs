@@ -1371,6 +1371,8 @@ pub(crate) async fn start_watch(
         Ok(client) => client,
         Err(f) => return Err(refused(profile, &req.group_id, f).await),
     };
+    // Before anything is written there.
+    up_to_date(&client)?;
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.
     let echoes = client.supports_private();

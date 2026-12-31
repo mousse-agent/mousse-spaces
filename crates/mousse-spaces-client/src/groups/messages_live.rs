@@ -950,6 +950,9 @@ async fn a_server_from_before_the_update_is_only_looked_at_and_left() {
         let answer = answer.map_err(|e| e.code());
         assert_eq!(answer, Err("server_update_required"), "{input}");
     }
+    let watch = json!({"groupId": group, "channelIds": [channel]}).to_string();
+    let watched = mina.profile.watch(&watch).await.map_err(|e| e.code());
+    assert_eq!(watched.err(), Some("server_update_required"));
     assert_eq!((rows(&mina.profile.db), rows(&server)), before);
     let works = mina.profile.request(Operation::Features, &look).await;
     assert_eq!(works.unwrap()["methods"], json!(["groups.features"]));

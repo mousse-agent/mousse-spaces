@@ -545,12 +545,14 @@ impl Default for Later {
     }
 }
 impl Later {
-    /// A newer watch of a Group takes over what an older one still owes it.
+    /// A newer watch of a Group takes over what an older one still owes it,
+    /// apart from a notice that the older one asked for.
     fn owe(&mut self, watch: u64, owed: Vec<Owed>) {
         if self.owed.is_empty() {
             self.waited = 0;
         }
-        self.owed.retain(|(_, o)| !owed.contains(o));
+        let told = |o: &Owed| matches!(o, Owed::Abilities { asked: true, .. });
+        self.owed.retain(|(_, o)| told(o) || !owed.contains(o));
         self.owed.extend(owed.into_iter().map(|o| (watch, o)));
     }
     fn served(&mut self) {
