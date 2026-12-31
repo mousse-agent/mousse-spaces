@@ -91,6 +91,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         self.transport.server_files
     }
 
+    /// Whether a send may name the revision it commits at: the server
+    /// echoed `guarded-send-v1`.
+    pub fn guarded(&self) -> bool {
+        self.transport.server_guarded
+    }
+
     fn files_ready(&self) -> Result<()> {
         if self.transport.server_files {
             Ok(())
@@ -181,6 +187,19 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         record: &[u8],
         uploads: &[Id],
     ) -> Result<InFlight<'_>> {
+        self.transmit_files_guarded(draft, record, uploads, None)
+            .await
+    }
+
+    /// [`Self::transmit_files`] at the `expected` revision only, as
+    /// [`Client::transmit_guarded`].
+    pub async fn transmit_files_guarded(
+        &mut self,
+        draft: &Draft,
+        record: &[u8],
+        uploads: &[Id],
+        expected: Option<u64>,
+    ) -> Result<InFlight<'_>> {
         self.files_ready()?;
         self.check_draft(draft)?;
         let (message, digest) = Message::verify(&draft.signed)?;
@@ -198,11 +217,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if let Some(raw) = draft.extension() {
             body.push((5, bytes(raw)));
         }
+        if let Some(rev) = expected {
+            body.push((8, Uint(rev)));
+        }
         let body = pack(body);
         crate::check_send_frame(self.group, &body, true)?;
         let request = random()?;
         let transport = self.ready().await?;
         crate::check_unbounded(transport, draft)?;
+        crate::check_guarded(transport, expected)?;
         transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,

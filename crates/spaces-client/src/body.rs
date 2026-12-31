@@ -89,9 +89,21 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// sent, and the draft stays for later. A retry with the same draft
     /// answers the first receipt.
     pub async fn transmit_long(&mut self, long: &LongDraft) -> Result<InFlight<'_>> {
+        self.transmit_long_guarded(long, None).await
+    }
+
+    /// [`Self::transmit_long`] at the `expected` revision only, as
+    /// [`Client::transmit_guarded`]. `Unsupported` before the body is
+    /// uploaded where the server did not echo `guarded-send-v1`.
+    pub async fn transmit_long_guarded(
+        &mut self,
+        long: &LongDraft,
+        expected: Option<u64>,
+    ) -> Result<InFlight<'_>> {
         if !self.supports_parts() {
             return Err(Error::UpdateRequired);
         }
+        crate::check_guarded(&self.transport, expected)?;
         self.check_draft(&long.draft)?;
         let bytes_ = long.body.as_bytes();
         let sha: [u8; 32] = Sha256::digest(bytes_).into();
@@ -121,11 +133,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         body.push((6, bytes(&long.record)));
         body.push((7, bytes(&up.id)));
+        if let Some(rev) = expected {
+            body.push((8, Uint(rev)));
+        }
         let body = pack(body);
         crate::check_send_frame(self.group, &body, true)?;
         let request = random()?;
         let transport = self.ready().await?;
         crate::check_unbounded(transport, &long.draft)?;
+        crate::check_guarded(transport, expected)?;
         transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,

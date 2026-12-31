@@ -1054,6 +1054,10 @@ impl Draft {
         })
     }
     fn send_body(&self) -> Vec<u8> {
+        self.send_body_at(None)
+    }
+    /// The `send` body, with the revision it commits at as field 8.
+    fn send_body_at(&self, expected: Option<u64>) -> Vec<u8> {
         let mut body = vec![(1, bytes(&self.signed))];
         if let Some(raw) = self.annotation() {
             body.push((2, bytes(raw)));
@@ -1061,7 +1065,21 @@ impl Draft {
         if let Some(raw) = self.extension() {
             body.push((5, bytes(raw)));
         }
+        if let Some(rev) = expected {
+            body.push((8, Uint(rev)));
+        }
         pack(body)
+    }
+}
+
+/// Refuse locally a send naming the revision it commits at (field 8) on a
+/// connection whose server did not echo `guarded-send-v1`: it would not be
+/// enforced there. `Unsupported`, and nothing is sent.
+pub(crate) fn check_guarded(transport: &Transport, expected: Option<u64>) -> Result<()> {
+    match expected {
+        Some(_) if !transport.server_guarded => Err(Error::Unsupported),
+        Some(rev) if rev > wire::MAX => Err(Error::Invalid),
+        _ => Ok(()),
     }
 }
 
@@ -1861,12 +1879,25 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// If the reply is lost, discard the connection and retry this same draft
     /// after a fresh open. Never assign a new ID on an uncertain outcome.
     pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
+        self.transmit_guarded(draft, None).await
+    }
+
+    /// [`Self::transmit`] that commits only while the Group is at the
+    /// `expected` revision (send field 8): else `Stale`, and nothing
+    /// committed. `Unsupported` before anything is sent where the server did
+    /// not echo `guarded-send-v1` ([`Self::guarded`]).
+    pub async fn transmit_guarded(
+        &mut self,
+        draft: &Draft,
+        expected: Option<u64>,
+    ) -> Result<InFlight<'_>> {
         self.check_draft(draft)?;
         let request = random()?;
-        let body = draft.send_body();
+        let body = draft.send_body_at(expected);
         check_send_frame(self.group, &body, false)?;
         let transport = self.ready().await?;
         check_unbounded(transport, draft)?;
+        check_guarded(transport, expected)?;
         transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,
