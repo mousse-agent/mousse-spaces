@@ -5,7 +5,7 @@ use mousse_net_core::relay_hosted::records::SignedEnvelope;
 use spaces_core::{
     wire::{
         self,
-        bots::{Ask, Asked, Reply},
+        bots::{Ask, Asked, Place, Reply},
         messages::{At, Content, Current, List, ROOM},
         pack, Challenge, Frame, Login, Message, Meta, Proof, Value,
     },
@@ -190,7 +190,10 @@ trait Runs {
         self.questions(0, 12, false)
     }
     /// The newest cursor of the Group.
-    fn head(&self) -> u64;
+    fn head(&self) -> u64 {
+        self.place().cursor
+    }
+    fn place(&self) -> Place;
     /// The newest messages of a channel it reads.
     fn list(&self, channel: Id) -> spaces_store::Result<Vec<Current>>;
     /// The first message of its answer to message `to`, to its first words.
@@ -198,22 +201,26 @@ trait Runs {
 }
 impl Runs for BotSession<'_> {
     fn questions(&self, after: u64, limit: u64, bots: bool) -> Vec<Asked> {
+        let after = Place {
+            cursor: after,
+            ..self.place()
+        };
         let ask = Ask {
-            after: after.into(),
+            after,
             limit,
             bots,
             start: None,
         };
         self.feed(&ask, ROOM, 1).unwrap().rows
     }
-    fn head(&self) -> u64 {
+    fn place(&self) -> Place {
         let ask = Ask {
             after: Default::default(),
             limit: 0,
             bots: true,
             start: None,
         };
-        self.feed(&ask, ROOM, 1).unwrap().head.cursor
+        self.feed(&ask, ROOM, 1).unwrap().head
     }
     fn list(&self, channel: Id) -> spaces_store::Result<Vec<Current>> {
         let ask = List {

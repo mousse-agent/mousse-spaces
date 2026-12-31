@@ -771,13 +771,14 @@ pub struct Since {
     /// Where to go on. Without one the channel starts now.
     pub place: Option<Place>,
     /// Where the channel was whenever this device kept something of it since
-    /// its last watch, at most [`HAD`]. A server that doesn't know one of them
-    /// was restored from a copy that is older.
+    /// its last watch, without its `reads`. A server that doesn't know one of
+    /// them was restored from a copy that is older. With more than [`HAD`]
+    /// there may be others that are not named here, so it is taken as restored.
     pub had: Vec<Place>,
 }
 
-/// Most places in [`Since::had`]: a [`WATCH`] of [`WATCH_PART`] channels fits
-/// a frame.
+/// Most places in [`Since::had`] that are all there are. One more is the most
+/// that is sent: a [`WATCH`] of [`WATCH_PART`] channels fits a frame.
 pub const HAD: usize = 4;
 
 impl From<(Id, Option<Place>)> for Since {
@@ -824,7 +825,7 @@ pub fn decode_watch(body: &[u8]) -> Result<Watch> {
             had: had.collect::<Result<_>>()?,
         };
         e.finish()?;
-        ensure(since.had.len() <= HAD)?;
+        ensure(since.had.len() <= HAD + 1)?;
         Ok(since)
     });
     let watch = (
@@ -1080,7 +1081,7 @@ mod tests {
         let since = Since {
             channel: [2; 16],
             place: Some(place),
-            had: vec![place; HAD],
+            had: vec![Place { reads: 0, ..place }; HAD + 1],
         };
         let watched = Watched {
             channel: [2; 16],

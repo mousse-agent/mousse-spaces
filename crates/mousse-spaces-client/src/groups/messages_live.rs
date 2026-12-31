@@ -685,6 +685,43 @@ async fn a_removed_message_stays_removed_whichever_copies_are_put_back() {
     }
 }
 
+/// After a copy was put back the server starts more often than a watch can
+/// name places, and Mina's app reads in between without one. The removal from
+/// before the copy is not among those it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_message_stays_removed_however_often_the_server_starts() {
+    let room = Room::new();
+    let running = room.serve(room.data.path(), None).await;
+    let endpoint = running.0.clone();
+    let at = endpoint.address.loopback();
+    let mut mina = room.person(&endpoint, MINA).await;
+    let mut jo = room.person(&endpoint, JO).await;
+    let slip = mina.says("By mistake", json!({})).await["messageId"].clone();
+    stopped(running).await;
+    let copy = room.copy();
+    let running = room.serve(room.data.path(), at).await;
+    let remove = json!({"messageId": slip, "opId": op(1), "createdAt": 1000});
+    mina.ask(Operation::MessagesRemove, remove).await.unwrap();
+    stopped(running).await;
+
+    for _ in 0..=wire::messages::HAD {
+        let running = room.serve(copy.path(), at).await;
+        jo.says("Good morning", json!({})).await;
+        mina.ask(Operation::Open, json!({})).await.unwrap();
+        stopped(running).await;
+    }
+    let running = room.serve(copy.path(), at).await;
+    let (reply, watch) = mina.watch(None).await;
+    assert_eq!(reply["reset"], true);
+    assert!(mina.message(&slip).await.get("removed").is_some());
+    drop(watch);
+    // All of them are settled with that.
+    let (reply, watch) = mina.watch(None).await;
+    assert_eq!(reply.get("reset"), None);
+    drop(watch);
+    stopped(running).await;
+}
+
 /// Three devices of Jo's: one opened the channel, one marked it as read, and
 /// one searched it. That is all each has kept, and enough to notice that the
 /// server was restored from a copy.
@@ -873,52 +910,61 @@ async fn a_file_of_a_message_that_came_only_live_is_checked() {
     stopped(running).await;
 }
 
-/// The server can't use the Group's file when it starts, as with a full disk.
-/// To everybody it is a server that doesn't answer right now: the Group stays
-/// in the list, and all goes on as soon as there is room.
+/// The server can't use the Group's file when it starts, as with a full disk,
+/// or the file is damaged. To everybody it is a server that doesn't answer
+/// right now: the Group stays in the list, and all goes on once it is mended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fault_of_the_server_costs_nobody_the_group_or_a_message() {
     let room = Room::new();
-    let running = room.serve(room.data.path(), None).await;
+    let mut running = room.serve(room.data.path(), None).await;
     let endpoint = running.0.clone();
     let at = endpoint.address.loopback();
     let mut mina = room.person(&endpoint, MINA).await;
     let first = mina.says("Hello", json!({})).await["messageId"].clone();
     mina.profile.request(Operation::List, "{}").await.unwrap();
-    stopped(running).await;
-    let folder = room
-        .data
-        .path()
-        .join("spaces")
-        .join(hex::encode(room.group));
+    let spaces = room.data.path().join("spaces");
+    let folder = spaces.join(hex::encode(room.group));
     let away = room.data.path().join("away");
-    std::fs::rename(&folder, &away).unwrap();
+    for damaged in [false, true] {
+        stopped(running).await;
+        std::fs::rename(&folder, &away).unwrap();
+        if damaged {
+            std::fs::create_dir(&folder).unwrap();
+            #[cfg(unix)]
+            common::protect(&folder, 0o700);
+            copy_into(&away, &folder);
+            std::fs::write(folder.join("space.sqlite"), [0xab; 9000]).unwrap();
+        }
+        running = room.serve(room.data.path(), at).await;
+        let list = mina.profile.request(Operation::List, "{}").await.unwrap();
+        assert_eq!(
+            list["groups"],
+            json!([{"groupId": mina.handle, "name": "Atlas", "unreachable": "unavailable",
+                "channels": []}])
+        );
+        let unsent = json!({"clientMessageId": format!("once-{damaged}"), "text": "Friday?",
+            "mentions": []});
+        for _ in 0..2 {
+            let answer = mina.ask(Operation::Send, unsent.clone()).await;
+            assert_eq!(answer, Err("unavailable"));
+        }
+        let place = json!({"groupId": mina.handle, "channelIds": [mina.general]}).to_string();
+        let watched = mina.profile.watch(&place).await.map_err(|e| e.code());
+        assert_eq!(watched.err(), Some("unavailable"));
 
-    let running = room.serve(room.data.path(), at).await;
-    let list = mina.profile.request(Operation::List, "{}").await.unwrap();
-    assert_eq!(
-        list["groups"],
-        json!([{"groupId": mina.handle, "name": "Atlas", "unreachable": "unavailable",
-            "channels": []}])
-    );
-    let unsent = json!({"clientMessageId": "once", "text": "Friday?", "mentions": []});
-    for _ in 0..2 {
-        let answer = mina.ask(Operation::Send, unsent.clone()).await;
-        assert_eq!(answer, Err("unavailable"));
+        if damaged {
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+        std::fs::rename(&away, &folder).unwrap();
+        let list = mina.profile.request(Operation::List, "{}").await.unwrap();
+        assert_eq!(list["groups"][0].get("unreachable"), None);
+        assert_eq!(mina.message(&first).await["text"], "Hello");
+        let sent = mina.ask(Operation::Send, unsent.clone()).await.unwrap();
+        let again = mina.ask(Operation::Send, unsent).await.unwrap();
+        assert_eq!(sent["messageId"], again["messageId"]);
     }
-    let place = json!({"groupId": mina.handle, "channelIds": [mina.general]}).to_string();
-    let watched = mina.profile.watch(&place).await.map_err(|e| e.code());
-    assert_eq!(watched.err(), Some("unavailable"));
-
-    std::fs::rename(&away, &folder).unwrap();
-    let list = mina.profile.request(Operation::List, "{}").await.unwrap();
-    assert_eq!(list["groups"][0].get("unreachable"), None);
-    assert_eq!(mina.message(&first).await["text"], "Hello");
-    let sent = mina.ask(Operation::Send, unsent.clone()).await.unwrap();
-    let again = mina.ask(Operation::Send, unsent).await.unwrap();
-    assert_eq!(sent["messageId"], again["messageId"]);
     let mut jo = room.person(&endpoint, JO).await;
-    assert_eq!(jo.unread().await.0, 2);
+    assert_eq!(jo.unread().await.0, 3);
     stopped(running).await;
 }
 
