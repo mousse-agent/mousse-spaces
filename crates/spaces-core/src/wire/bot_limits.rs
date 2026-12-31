@@ -8,7 +8,8 @@
 //!
 //! - `bot.limits.set`, a signed command ([`super::Action::SetBotLimits`]):
 //!   `{1: expected limits version, 2: [limit, ...]}`. The store refuses
-//!   more than [`MAX_LIMITS`] limits or listed bots as `limit`; the frame
+//!   more than [`MAX_LIMITS`](crate::rights::MAX_LIMITS) limits as
+//!   `limit`, and a listed ID that was never a bot of the Group; the frame
 //!   bounds what is read. Personal: it takes no Group revision and the
 //!   reply is `{1: limits version}`.
 //! - `bot.limits.read`: request `{}`, reply `{1: limits version, 2: [limit,

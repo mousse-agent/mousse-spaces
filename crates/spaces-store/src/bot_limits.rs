@@ -115,9 +115,12 @@ fn owned(db: &Connection, bot: Id, owner: Id) -> Result<bool> {
     )?)
 }
 
-fn active(db: &Connection, bot: Id) -> Result<bool> {
+/// `bot` was ever a bot of this Group, active or not: a limit may name one
+/// that is paused or removed now, which starts only once it is back
+/// (mentions are recorded and delivered only for active bots).
+fn known(db: &Connection, bot: Id) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM active_bots WHERE id=?)",
+        "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?)",
         [bot],
         |r| r.get(0),
     )?)
@@ -177,7 +180,8 @@ impl Session<'_> {
     }
 
     /// Replace the limits of the caller's own bots that `limits` names, at
-    /// their limits version `expected`; the owner's other limits stay. The
+    /// their limits version `expected`; the owner's other limits stay. A
+    /// limit may list any bot the Group knows, and only those. The
     /// receipt's revision is the limits version after it: one more when
     /// anything changed, the same otherwise. Never changes the Group
     /// revision. With no `execute_at` it only reads this device's receipt
@@ -253,7 +257,7 @@ impl Session<'_> {
             }
             for limit in &limits {
                 for bot in &limit.may_ask {
-                    if !active(db, *bot)? {
+                    if !known(db, *bot)? {
                         return Err(crate::Error::Request);
                     }
                 }
