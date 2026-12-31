@@ -53,7 +53,7 @@ fn seed(data: &std::path::Path) -> Seeded {
         )
         .unwrap();
     let jo = store.session(g.group, &key(JO)).unwrap();
-    let mut bot = |op: u8, rev, n: u8, name: &str| {
+    let bot = |op: u8, rev, n: u8, name: &str| {
         let id = jo
             .apply(
                 [op; 16],
@@ -93,6 +93,12 @@ async fn open(
     (p, handle)
 }
 
+async fn read(p: &mut Profile, handle: &Value) -> Value {
+    call(p, "groups.bots.limits.read", json!({"groupId":handle}))
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
     let data = folder();
@@ -108,16 +114,8 @@ async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
     for name in ["groups.bots.limits.read", "groups.bots.limits.set"] {
         assert!(methods.contains(&json!(name)), "{features}");
     }
-    let read = |p: &mut Profile| {
-        let handle = handle.clone();
-        async move {
-            call(p, "groups.bots.limits.read", json!({"groupId":handle}))
-                .await
-                .unwrap()
-        }
-    };
     assert_eq!(
-        read(&mut jo).await,
+        read(&mut jo, &handle).await,
         json!({"groupId":handle,"version":"0","bots":[]})
     );
     let set = |op: &str, expected: &str, bots: Value| {
@@ -145,7 +143,7 @@ async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
     ];
     bots.sort_by_key(|b| b["botId"].as_str().unwrap().to_owned());
     assert_eq!(
-        read(&mut jo).await,
+        read(&mut jo, &handle).await,
         json!({"groupId":handle,"version":"2","bots":bots})
     );
     // The first set again, as after a lost answer: its own version.
@@ -222,7 +220,7 @@ async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
         call(&mut mina, "groups.bots.limits.set", theirs).await,
         Err("access_denied".into())
     );
-    assert_eq!(read(&mut jo).await["version"], "3");
+    assert_eq!(read(&mut jo, &handle).await["version"], "3");
 }
 
 #[tokio::test]
