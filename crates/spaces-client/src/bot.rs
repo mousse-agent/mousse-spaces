@@ -423,7 +423,22 @@ impl BotClient<'_> {
         reply_to: Option<Id>,
         authorization: Option<&[u8]>,
     ) -> Result<InFlight<'_>> {
-        let body = self.reply_body(draft, reply_to, authorization)?;
+        self.transmit_guarded(draft, reply_to, authorization, None)
+            .await
+    }
+
+    /// [`Self::transmit_authorized`] that commits only while the Group is at
+    /// the `expected` revision (send field 8): else `Stale`, and nothing
+    /// committed. `Unsupported` before anything is sent when the server did
+    /// not echo `guarded-send-v1` ([`Self::guarded`]).
+    pub async fn transmit_guarded(
+        &mut self,
+        draft: &Draft,
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+        expected: Option<u64>,
+    ) -> Result<InFlight<'_>> {
+        let body = self.reply_body(draft, reply_to, authorization, expected)?;
         let request = random()?;
         self.transport.write("send", request, body).await?;
         Ok(InFlight {
@@ -444,7 +459,27 @@ impl BotClient<'_> {
         reply_to: Option<Id>,
         authorization: Option<&[u8]>,
     ) -> Result<()> {
-        self.reply_body(draft, reply_to, authorization).map(|_| ())
+        self.ready_guarded(draft, reply_to, authorization, None)
+    }
+
+    /// Whether [`Self::transmit_guarded`] would send this reply, as
+    /// [`Self::ready_reply`]; also `Unsupported` for an `expected` revision
+    /// the server can't enforce.
+    pub fn ready_guarded(
+        &self,
+        draft: &Draft,
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+        expected: Option<u64>,
+    ) -> Result<()> {
+        self.reply_body(draft, reply_to, authorization, expected)
+            .map(|_| ())
+    }
+
+    /// Whether a reply may name the revision it commits at: the server
+    /// echoed `guarded-send-v1`.
+    pub fn guarded(&self) -> bool {
+        self.transport.server_guarded
     }
 
     /// The `send` body of a reply, after every local check.
@@ -453,16 +488,25 @@ impl BotClient<'_> {
         draft: &Draft,
         reply_to: Option<Id>,
         authorization: Option<&[u8]>,
+        expected: Option<u64>,
     ) -> Result<Vec<u8>> {
         self.check(draft)?;
         crate::check_unbounded(&self.transport, draft)?;
         if authorization.is_some_and(|a| a.len() > spaces_core::wire::answer::MAX) {
             return Err(Error::Invalid);
         }
+        // Never sent where it would not be enforced: the reply is not sent.
+        if expected.is_some() && !self.transport.server_guarded {
+            return Err(Error::Unsupported);
+        }
+        if expected.is_some_and(|rev| rev > spaces_core::wire::MAX) {
+            return Err(Error::Invalid);
+        }
         let body = match (reply_to, authorization) {
-            (None, None) => draft.send_body(),
-            // An authorization always names the mention it answers.
-            (None, Some(_)) => return Err(Error::Invalid),
+            // An authorization, or a revision, always comes with the mention
+            // the reply answers.
+            (None, None) if expected.is_none() => draft.send_body(),
+            (None, _) => return Err(Error::Invalid),
             (Some(id), authorization) => {
                 // A server without roles would refuse the extra field.
                 if !self.transport.server_roles {
@@ -479,6 +523,9 @@ impl BotClient<'_> {
                 }
                 if let Some(Bytes(raw)) = f.optional(5) {
                     fields.push((5, bytes(&raw)));
+                }
+                if let Some(rev) = expected {
+                    fields.push((8, Uint(rev)));
                 }
                 pack(fields)
             }
