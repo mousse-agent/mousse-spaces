@@ -105,8 +105,7 @@ enum Request {
 fn named(e: spaces_client::Error) -> Failure {
     match e {
         spaces_client::Error::Account(code) => Failure(code),
-        spaces_client::Error::Transport => Failure("unreachable"),
-        other => other.into(),
+        other => reach(other.into()),
     }
 }
 

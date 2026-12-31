@@ -209,7 +209,7 @@ and type only. File content is untrusted.
   decision, not part of this contract.
 - **Second connection (D4):** the hosted route is a plain reverse proxy with no connection, size or timeout limits,
   and Plus does not track connections. **The node** must let one device hold two sessions at once.
-- **Full disk:** answers `storage_unavailable` after sign-in, and the message stays unsent. No quota refuses it. Where
+- **Full disk:** answers `storage_unavailable`, and the message stays unsent. No quota refuses it. Where
   the Spaces volume shares a disk with Postgres, a full disk also stops Plus; that is an operator risk.
 
 ## Order of work

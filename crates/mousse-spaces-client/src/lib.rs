@@ -30,6 +30,9 @@ const DENIED: Failure = Failure("access_denied");
 const STORAGE: Failure = Failure("storage_unavailable");
 const FULL: Failure = Failure("limit");
 const UNAVAILABLE: Failure = Failure("unavailable");
+/// The server answers, and has a fault of its own. Told as [`UNAVAILABLE`]:
+/// `STORAGE` is about this device's files.
+const FAULT: Failure = Failure("fault");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Failure(&'static str);
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -56,13 +59,14 @@ impl From<Error> for Failure {
             Error::QuestionChanged => Self("question_changed"),
             Error::QuestionRemoved => Self("question_removed"),
             Error::QuestionAnswered => Self("question_answered"),
-            Error::StorageUnavailable | Error::Outbox => STORAGE,
+            Error::Outbox => STORAGE,
             // Named refusals reach only `groups.account`, which keeps them
             // (`groups::account`); every other operation answers as before.
             Error::Account(_) => DENIED,
             Error::Unsupported => Self("unsupported"),
             Error::PassRequired => profile::PASS_REQUIRED,
-            _ => Self("unavailable"),
+            Error::StorageUnavailable => FAULT,
+            _ => UNAVAILABLE,
         }
     }
 }
@@ -74,12 +78,15 @@ impl From<rusqlite::Error> for Failure {
 
 impl Failure {
     pub fn code(self) -> &'static str {
+        if self == FAULT {
+            return UNAVAILABLE.0;
+        }
         self.0
     }
 }
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.code())
     }
 }
 impl std::error::Error for Failure {}

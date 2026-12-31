@@ -160,19 +160,13 @@ impl Engine {
     /// events from now on. Without one, more parts of the watch follow, or
     /// `state` is closed.
     pub fn subscribe(&self, state: &mut State, r: Frame) -> (Frame, Option<Subscription>) {
-        let established =
-            matches!(&*state, State::Active { proof, .. } if proof.group() == r.group);
         let (kind, body, sub) = match self.try_watch(state, &r) {
             Ok((body, sub)) => ("ok", body, sub),
             Err(err) => {
                 let (code, retry) = if err.is::<ResetRequired>() {
                     ("reset_required", 0)
                 } else {
-                    failure(
-                        err.downcast_ref::<spaces_store::Error>(),
-                        established,
-                        false,
-                    )
+                    failure(err.downcast_ref::<spaces_store::Error>())
                 };
                 *state = State::Closed;
                 ("error", pack(vec![(1, text(code)), (2, Uint(retry))]), None)

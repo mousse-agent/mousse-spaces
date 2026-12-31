@@ -262,9 +262,12 @@ and the submitted action is authorized. Losing access returns `access_denied`
 even if the new target is editable. The ID stays reserved. This check uses
 the result ID already stored in v1 and v2 receipts and needs no migration.
 
-Before Group access is established, storage failures return `access_denied`,
-including during a fresh `open`. An established session can receive `busy`
-or `storage_unavailable` without filesystem paths or database diagnostics.
+A storage failure returns `busy` or `storage_unavailable`, before the sign-in
+too, without filesystem paths or database diagnostics. Told as `access_denied`
+it would make a Group vanish from the lists of its own people. It shows that a
+Group exists only to who has its ID, a random one that they have from a
+member. An ID the server has no Group for returns `access_denied`, whatever
+the disk does.
 
 ### Leaving, transferring ownership and deleting a Group
 
@@ -459,12 +462,13 @@ a write that fails inside a transaction rolls back whole; if a failure happens
 after commit during flush, checkpoint, or directory sync (such as managed
 initialization or staging), the error reply means the outcome is unknown, and
 retrying the same operation recovers the original receipt and repeats the
-durability barriers. Established sessions (and `pending.find`) get
-`storage_unavailable` with retry 1; requests without an established session
-(such as join or device requests) still get `access_denied` so storage faults
-do not reveal whether a Group exists. Reads go on. The same operation ID
-commits once when retried after space returns. Clients do not retry by
-themselves.
+durability barriers. The answer is `storage_unavailable` with retry 1, before
+the sign-in too. Reads go on. The same operation ID commits once when retried
+after space returns. Clients do not retry by themselves.
+
+A Group whose file can't be opened, or brought to the format of a new version,
+has one line in the server's log with its ID and the reason, and again only
+after it could be opened in between. The other Groups work.
 
 The server has 64 sign-in slots. Other connections wait, even if they are
 for a different Group. There is no fixed limit on signed-in or live devices.

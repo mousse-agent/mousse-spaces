@@ -702,12 +702,14 @@ fn single(body: &[u8]) -> Result<Vec<u8>> {
     Ok(value)
 }
 
-// Never serialize the underlying SQLite, filesystem or parser error.
-fn failure(
-    error: Option<&spaces_store::Error>,
-    established: bool,
-    find: bool,
-) -> (&'static str, u64) {
+/// What a request that failed is told. Never the underlying SQLite,
+/// filesystem or parser error.
+///
+/// A fault of the server is told as one, before the sign-in too: told as a
+/// refusal it would make a Group vanish from the lists of its own people. It
+/// shows that the Group exists only to who has its ID, a random one that they
+/// have from a member. For any other ID there is no file that could fail.
+fn failure(error: Option<&spaces_store::Error>) -> (&'static str, u64) {
     use spaces_core::Error as Policy;
     use spaces_store::Error;
     match error {
@@ -738,16 +740,11 @@ fn failure(
         Some(Error::QuestionAnswered) => ("question_answered", 0),
         // A device sealed to an epoch it no longer reads (sealed abilities).
         Some(Error::UpdateRequired) => ("update_required", 0),
-        // Preserve policy outcomes such as a valid invite reaching capacity.
-        // Storage conditions (including disk faults) are private until the
-        // session is established so a fault cannot reveal whether a Group
-        // exists. A lookup must never read a storage fault as proof of
-        // absence.
-        _ if !established && !find => ("access_denied", 0),
         Some(Error::Busy) => ("busy", 1),
         Some(Error::Storage(_) | Error::Io(_) | Error::Invalid | Error::Random) => {
             ("storage_unavailable", 1)
         }
+        // Not of the store: a request that isn't one.
         None => ("access_denied", 0),
     }
 }
@@ -888,7 +885,6 @@ impl Engine {
         let (kind, body) = match self.dispatch(state, &request) {
             Ok(response) => response,
             Err(err) => {
-                let find = request.kind == "pending.find";
                 // Every creator code failure looks the same to the peer.
                 let (code, retry) = if request.kind.starts_with("pair.") {
                     ("pairing_failed", 0)
@@ -899,7 +895,7 @@ impl Engine {
                 } else if err.is::<crate::private::InvalidRecord>() {
                     ("invalid_record", 0)
                 } else {
-                    failure(err.downcast_ref::<spaces_store::Error>(), established, find)
+                    failure(err.downcast_ref::<spaces_store::Error>())
                 };
                 // A stale continuation can restart at page one on this socket.
                 // So can a private send after the readers changed.
@@ -2434,48 +2430,28 @@ mod failure_tests {
     }
 
     #[test]
-    fn storage_faults_are_private_before_a_session_and_unavailable_after() {
-        let denied = Error::Policy(spaces_core::Error::Denied);
-        let mut disk_faults = vec![
+    fn a_fault_is_told_as_one_and_everything_else_as_a_refusal() {
+        let mut faults = vec![
             sqlite(ffi::SQLITE_FULL),
             sqlite(ffi::SQLITE_IOERR_WRITE),
-            sqlite(ffi::SQLITE_IOERR_FSYNC),
+            sqlite(ffi::SQLITE_CORRUPT),
             Error::Io(std::io::ErrorKind::StorageFull.into()),
+            Error::Invalid,
+            Error::Random,
         ];
         #[cfg(windows)]
-        disk_faults.push(Error::Io(std::io::Error::from_raw_os_error(1117)));
+        faults.push(Error::Io(std::io::Error::from_raw_os_error(1117)));
         #[cfg(unix)]
-        disk_faults.push(Error::Io(std::io::Error::from_raw_os_error(5)));
-        // Pre-session: an unknown Group (Denied) and a known Group with a full
-        // or failing disk return the same answer to an unauthorized peer.
-        for err in &disk_faults {
-            assert!(err.is_disk_fault(), "{err:?}");
-            assert_eq!(
-                failure(Some(err), false, false),
-                failure(Some(&denied), false, false),
-                "{err:?}"
-            );
-            assert_eq!(failure(Some(err), false, false), ("access_denied", 0));
-            assert_eq!(
-                failure(Some(err), true, false),
-                ("storage_unavailable", 1),
-                "{err:?}"
-            );
-            assert_eq!(
-                failure(Some(err), false, true),
-                ("storage_unavailable", 1),
-                "{err:?}"
-            );
+        faults.push(Error::Io(std::io::Error::from_raw_os_error(5)));
+        for err in &faults {
+            assert_eq!(failure(Some(err)), ("storage_unavailable", 1), "{err:?}");
         }
-        // Other storage faults stay private until a session is established.
-        for err in [sqlite(ffi::SQLITE_CORRUPT), Error::Invalid, Error::Busy] {
-            assert_eq!(failure(Some(&err), false, false), ("access_denied", 0));
+        assert_eq!(failure(Some(&Error::Busy)), ("busy", 1));
+        // Nobody of the Group, or no Group; and a request that isn't one.
+        let denied = Error::Policy(spaces_core::Error::Denied);
+        for refused in [Some(&denied), None] {
+            assert_eq!(failure(refused), ("access_denied", 0));
         }
-        assert_eq!(
-            failure(Some(&sqlite(ffi::SQLITE_CORRUPT)), true, false),
-            ("storage_unavailable", 1)
-        );
-        assert_eq!(failure(Some(&Error::Busy), true, false), ("busy", 1));
     }
 }
 
@@ -2540,7 +2516,7 @@ mod upload_tests {
         Upload::add(&mut slot, &first, small).unwrap();
         let over = part(digest, cut as u64, &signed[..2]);
         let err = Upload::add(&mut slot, &over, small).unwrap_err();
-        assert_eq!(failure(err.downcast_ref(), true, false).0, "limit");
+        assert_eq!(failure(err.downcast_ref()).0, "limit");
         assert!(slot.is_none());
     }
 }
