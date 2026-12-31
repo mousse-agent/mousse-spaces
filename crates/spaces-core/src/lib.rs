@@ -249,6 +249,8 @@ pub enum Command {
         bot: Id,
         version: u64,
     },
+    /// The member's own picture (`picture.set`) with its bytes, or none.
+    SetPicture(Option<(wire::pictures::Picture, Vec<u8>)>),
 }
 
 fn bytes(data: &[u8]) -> Value {
@@ -462,6 +464,15 @@ impl Command {
                 bytes(bot),
                 Uint(*version),
             ],
+            // The fingerprint stands for the bytes.
+            Self::SetPicture(picture) => {
+                let mut payload = vec![Text("picture.set".into())];
+                if let Some((p, _)) = picture {
+                    payload.push(bytes(&p.fingerprint));
+                    payload.extend(p.follows.map(|mark| bytes(&mark)));
+                }
+                payload
+            }
             Self::SetAnswerRight { bot, right } => {
                 right.normalize()?;
                 vec![

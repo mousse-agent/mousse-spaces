@@ -647,11 +647,12 @@ impl Upload {
     }
 
     /// The signed command of a `command` or `status`: in the frame itself, or
-    /// the finished upload it names. An upload is used once.
-    fn signed(slot: &mut Option<Self>, body: &[u8]) -> Result<Vec<u8>> {
+    /// the finished upload it names. An upload is used once. Beside it, the
+    /// bytes of the picture it sets.
+    fn signed(slot: &mut Option<Self>, body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         let mut f = Fields::decode(body)?;
         let signed = match f.optional(1) {
-            Some(Bytes(signed)) => signed,
+            Some(Bytes(signed)) if signed.len() <= wire::CONTROL => signed,
             Some(_) => return Err(wire::Invalid.into()),
             None => {
                 let digest: [u8; 32] = f.fixed(2)?;
@@ -663,8 +664,9 @@ impl Upload {
                 held.signed
             }
         };
+        let picture = wire::optional_bytes(&mut f, 3)?;
         f.finish()?;
-        Ok(signed)
+        Ok((signed, picture))
     }
 }
 /// The client's cursor, revision, or read mark is ahead of the server (e.g.
@@ -1566,6 +1568,10 @@ impl Engine {
                         self.signing.public_key(),
                         &r.body,
                     )?,
+                    wire::pictures::READ => {
+                        let (member, picture) = wire::pictures::parse(&r.body)?;
+                        pack(vec![(1, Bytes(session.picture(member, picture)?))])
+                    }
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
                         session
@@ -1616,13 +1622,13 @@ impl Engine {
                         pack(vec![(1, Uint(held))])
                     }
                     "command" | "status" => {
-                        let signed = Upload::signed(upload, &r.body)?;
+                        let (signed, picture) = Upload::signed(upload, &r.body)?;
                         // A writer sent names shortened keeps longer ones it sends back.
                         let names = features.name_rule();
                         let (receipt, action) = if kind == "status" {
                             session.command_status_as(&signed, names)?
                         } else {
-                            session.apply_signed_as(&signed, now, names)?
+                            session.apply_signed_as(&signed, now, names, picture)?
                         };
                         // The store forgot the member's private state as it
                         // applied the removal; the gate refuses them too
@@ -2523,7 +2529,10 @@ mod upload_tests {
                 Upload::add(&mut slot, &part(digest, (n * cut) as u64, bytes), room).unwrap();
             }
         }
-        assert_eq!(Upload::signed(&mut slot, &named).unwrap(), signed);
+        assert_eq!(
+            Upload::signed(&mut slot, &named).unwrap(),
+            (signed.clone(), None)
+        );
         assert!(Upload::signed(&mut slot, &named).is_err());
 
         // One byte more than the Group's room is refused and freed.

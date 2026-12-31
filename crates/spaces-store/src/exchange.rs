@@ -12,8 +12,8 @@ use rusqlite::{
 };
 use spaces_core::{
     wire::{
-        bots::Reply, directory, identity::Records, messages, Action, Login, Message, Mutation,
-        Pending, PendingState, Proof,
+        bots::Reply, directory, identity::Records, messages, Action, Hash, Login, Message,
+        Mutation, Pending, PendingState, Proof,
     },
     Command,
     Error::*,
@@ -1096,17 +1096,24 @@ impl RemoteSession<'_> {
     }
 
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
-        self.0.signed_command(signed, Some(now), NameRule::Whole)
+        self.0
+            .signed_command(signed, Some(now), NameRule::Whole, None)
     }
 
-    /// [`Self::apply_signed`] under the name rules of `names`.
+    /// See [`Session::apply_signed_as`].
     pub fn apply_signed_as(
         &self,
         signed: &[u8],
         now: u64,
         names: NameRule,
+        picture: Option<Vec<u8>>,
     ) -> Result<(Receipt, Action)> {
-        self.0.signed_command(signed, Some(now), names)
+        self.0.apply_signed_as(signed, now, names, picture)
+    }
+
+    /// See [`Session::picture`].
+    pub fn picture(&self, member: Id, fingerprint: Hash) -> Result<Vec<u8>> {
+        self.0.picture(member, fingerprint)
     }
 
     /// How many people and bots the Group has or had: no selection it ever
@@ -1125,12 +1132,12 @@ impl RemoteSession<'_> {
     }
 
     pub fn command_status(&self, signed: &[u8]) -> Result<(Receipt, Action)> {
-        self.0.signed_command(signed, None, NameRule::Whole)
+        self.0.signed_command(signed, None, NameRule::Whole, None)
     }
 
     /// [`Self::command_status`] under the name rules of `names`.
     pub fn command_status_as(&self, signed: &[u8], names: NameRule) -> Result<(Receipt, Action)> {
-        self.0.signed_command(signed, None, names)
+        self.0.signed_command(signed, None, names, None)
     }
 
     pub fn send(&self, signed: &[u8], now: u64) -> Result<Ack> {
@@ -1227,7 +1234,19 @@ impl Session<'_> {
     }
 
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
-        self.signed_command(signed, Some(now), NameRule::Whole)
+        self.apply_signed_as(signed, now, NameRule::Whole, None)
+    }
+
+    /// [`Self::apply_signed`] under the name rules of `names`, with the bytes
+    /// of the picture it sets, if it sets one.
+    pub fn apply_signed_as(
+        &self,
+        signed: &[u8],
+        now: u64,
+        names: NameRule,
+        picture: Option<Vec<u8>>,
+    ) -> Result<(Receipt, Action)> {
+        self.signed_command(signed, Some(now), names, picture)
     }
 
     pub(crate) fn signed_command(
@@ -1235,6 +1254,7 @@ impl Session<'_> {
         signed: &[u8],
         execute_at: Option<u64>,
         names: NameRule,
+        picture: Option<Vec<u8>>,
     ) -> Result<(Receipt, Action)> {
         let member = self.transaction(Deferred, |_, actor| match actor {
             Principal::Person { id, .. } => Ok(id),
@@ -1349,6 +1369,9 @@ impl Session<'_> {
                 bot: *bot,
                 right: right.clone(),
             },
+            Action::SetPicture(set) => {
+                Command::SetPicture(set.map(|p| (p, picture.unwrap_or_default())))
+            }
             // Personal and outside the Group revision.
             Action::Mute { channel, muted } => {
                 let receipt = self.mute(m.op, *channel, *muted, execute_at)?;

@@ -10,8 +10,10 @@ use spaces_core::{
         files::{File, MessageFiles},
         mentions::Mentions,
         messages::{At, Content, List, Listing, Outcome, ROOM},
+        pictures::Picture,
         Challenge, Frame, Hash, Login, Message, Meta, Proof,
     },
+    Command,
     Error::Conflict,
     Id,
 };
@@ -322,6 +324,18 @@ fn a_group_from_before_the_update_opens_with_everything_in_it() {
     assert_eq!(private.entries.len(), 1);
     assert_eq!(g.page(g.design).messages.len(), 1);
 
+    // Jo puts a picture of themselves in.
+    let raw = "524946461e000000574542505650384c110000002f03c000000750ade215b9ff8188e87f0000";
+    let raw = hex::decode(raw).unwrap();
+    let picture = Picture {
+        fingerprint: sha(&raw),
+        follows: None,
+    };
+    let revision = jo.view().unwrap().revision;
+    let set = Command::SetPicture(Some((picture, raw.clone())));
+    jo.apply([70; 16], revision, set).unwrap();
+    assert_eq!(jo.picture(g.jo, sha(&raw)).unwrap(), raw);
+
     // A second emoji of Jo's finds room beside the one from before.
     let both = jo.react(g.general, [5; 16], "✅", true, T).unwrap();
     let Outcome::Saved(both) = both else {
@@ -427,7 +441,7 @@ fn an_upgrade_that_fails_leaves_the_file_as_it_was() {
     let old = Old::new();
     // The last table the upgrade makes is in its way.
     old.db()
-        .execute_batch("CREATE TABLE message_changes(x);")
+        .execute_batch("CREATE TABLE member_pictures(x);")
         .unwrap();
     let before = old.dump();
     let store = Service::open(old.root.path()).unwrap();
@@ -436,7 +450,7 @@ fn an_upgrade_that_fails_leaves_the_file_as_it_was() {
     assert!(old.dump() == before, "nothing of the upgrade stayed");
 
     old.db()
-        .execute_batch("DROP TABLE message_changes;")
+        .execute_batch("DROP TABLE member_pictures;")
         .unwrap();
     let g = Group::open(&old);
     assert_eq!(g.page(g.general).messages.len(), 6);

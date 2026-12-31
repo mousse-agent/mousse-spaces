@@ -84,6 +84,7 @@ mod tests {
             id: [n; 16],
             name: format!("m{n}"),
             role: role.into(),
+            picture: None,
         }
     }
 

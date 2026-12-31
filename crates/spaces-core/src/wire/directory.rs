@@ -1,7 +1,7 @@
 //! Member-facing reads. Requests are closed maps, responses allow extensions.
 use super::{
-    bytes, count, ensure, flag, optional_count, optional_id, pack, read_ids, shown, text, Fields,
-    Invalid, Result, Value, Value::*,
+    bytes, count, ensure, flag, optional_count, optional_id, pack, pictures::Picture, read_ids,
+    shown, text, Fields, Invalid, Result, Value, Value::*,
 };
 use crate::{ids, Id};
 
@@ -211,6 +211,9 @@ pub struct Member {
     pub id: Id,
     pub name: String,
     pub role: String,
+    /// Their picture in this Group. Only their own devices hear what it
+    /// follows.
+    pub picture: Option<Picture>,
 }
 impl Item for Member {
     const LIST: List = List::Members;
@@ -218,11 +221,13 @@ impl Item for Member {
         self.id
     }
     fn encode(self) -> Value {
-        Map(vec![
+        let mut fields = vec![
             (1, bytes(&self.id)),
             (2, Text(self.name)),
             (3, Text(self.role)),
-        ])
+        ];
+        fields.extend(Picture::fields(self.picture, 4));
+        Map(fields)
     }
     fn decode(mut f: Fields) -> Result<Self> {
         let role = f.text(3)?;
@@ -231,6 +236,7 @@ impl Item for Member {
             id: f.fixed(1)?,
             name: shown(&mut f, 2)?,
             role,
+            picture: Picture::read(&mut f, 4)?,
         })
     }
 }

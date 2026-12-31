@@ -196,6 +196,7 @@ fn directory_json_omits_inactive_key_for_active_bots() {
             id: [2; 16],
             name: "Mina".into(),
             role: "owner".into(),
+            picture: None,
         }],
         bots: vec![
             Bot {
