@@ -51,6 +51,29 @@ async fn a_bots_owner_limits_which_bots_its_replies_start() {
     assert!(person.supports_bot_limits());
     let read = person.bot_limits().await.unwrap();
     assert_eq!((read.version, read.limits.len()), (0, 0));
+    // Before any limit, Build's reply naming Notes starts Notes.
+    let ask = person
+        .prepare_mentioning(g.general, "Build, first", vec![build])
+        .unwrap();
+    person
+        .transmit(&ask)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
+    let reply = bot.prepare_reply(g.general, "Notes?", vec![notes]).unwrap();
+    bot.transmit_reply(&reply, Some(ask.id()))
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let mut other = e.open_bot(&notes_key, g.group).await.unwrap();
+    let rows = other.mentions_with(None, true).await.unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ask.as_ref().unwrap().caller, build);
     let revision = person.revision().await.unwrap();
     // Build may start no bot. The Group revision stays.
     let set = person
@@ -66,6 +89,14 @@ async fn a_bots_owner_limits_which_bots_its_replies_start() {
         )
         .unwrap();
     assert_eq!(person.set_bot_limits(&set).await, Ok(1));
+    // Notes's waiting row is no longer delivered.
+    let mut other = e.open_bot(&notes_key, g.group).await.unwrap();
+    assert!(other
+        .mentions_with(None, true)
+        .await
+        .unwrap()
+        .rows
+        .is_empty());
     // A lost answer is read back from the receipt, on a new connection.
     let mut person = e.open(&jo, g.group).await.unwrap();
     assert_eq!(person.bot_limits_status(&set).await, Ok(1));
