@@ -866,6 +866,21 @@ impl RemoteSession<'_> {
         self.0
             .send_files_with(signed, meta, extension, record, uploads, now)
     }
+    /// See [`Session::send_guarded`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_guarded(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        files: Option<(&[u8], &[Id])>,
+        body: Option<(&[u8], Id)>,
+        expected: Option<u64>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.0
+            .send_guarded(signed, meta, extension, files, body, expected, now)
+    }
     /// See [`Session::send_body`].
     #[allow(clippy::too_many_arguments)]
     pub fn send_body(
@@ -1600,6 +1615,29 @@ impl Session<'_> {
             expected: None,
         };
         let files = Some((record, uploads));
+        self.send_full(signed, meta, extra, files, None, None, None, now)
+    }
+
+    /// A person's send as the `send` frame carries it: the mentions
+    /// extension, files with their uploads or a long body, and the Group
+    /// revision it commits at only (`guarded-send-v1`), else `stale_revision`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_guarded(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        files: Option<(&[u8], &[Id])>,
+        body: Option<(&[u8], Id)>,
+        expected: Option<u64>,
+        now: u64,
+    ) -> Result<Ack> {
+        let extra = Extra {
+            extension,
+            files: None,
+            body,
+            expected,
+        };
         self.send_full(signed, meta, extra, files, None, None, None, now)
     }
 
