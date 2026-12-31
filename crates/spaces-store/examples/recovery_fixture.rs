@@ -15,10 +15,14 @@
 
 use spaces_core::{
     rights::AnswerRight,
-    wire::{Challenge, Frame, Login, Message, Meta, Proof},
+    wire::{
+        bots::{Ask, Reply},
+        messages::ROOM,
+        Challenge, Frame, Login, Message, Meta, Proof,
+    },
     Command, Id,
 };
-use spaces_store::{GroupLimits, Service, SoftwareKey};
+use spaces_store::{BotSession, Extra, GroupLimits, Service, SoftwareKey};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -103,6 +107,38 @@ fn bot_proof(group: Id, key: &SoftwareKey) -> Result<Proof, Fail> {
         body: Login::Bot.body(&challenge, Some(group), id, key),
     };
     Proof::verify(&frame, challenge, now).map_err(|_| "login")
+}
+
+/// Whether the person who asked `bot` in message `id` may.
+fn may_ask(bot: &BotSession<'_>, id: Id) -> Option<bool> {
+    let ask = Ask {
+        after: 0,
+        limit: 12,
+        bots: false,
+    };
+    let rows = bot.feed(&ask, ROOM, spaces_client_now()).ok()?.rows;
+    Some(rows.iter().find(|m| m.question.id == id)?.allowed)
+}
+
+/// Send the bot's answer to message `question`.
+fn answer(
+    bot: &BotSession<'_>,
+    raw: &[u8],
+    meta: &[u8],
+    question: Id,
+) -> spaces_store::Result<spaces_store::Ack> {
+    let reply = Reply {
+        question,
+        ..Reply::default()
+    };
+    bot.send(
+        raw,
+        meta,
+        Extra::default(),
+        &reply,
+        None,
+        spaces_client_now(),
+    )
 }
 
 fn spaces_client_now() -> u64 {
@@ -270,17 +306,7 @@ fn seed(root: &Path, limits: bool) -> Result<(), Fail> {
     let bot = store
         .bot(&bot_proof(g.group, &helper_key)?)
         .map_err(|_| "login")?;
-    let kim_allowed = bot
-        .mentions(0, 12)
-        .map_err(|_| "seed")?
-        .iter()
-        .find(|m| {
-            Message::verify(&m.signed)
-                .map(|(x, _)| x.id == ASK_KIM)
-                .unwrap_or(false)
-        })
-        .map(|m| m.allowed);
-    if kim_allowed != Some(true) {
+    if may_ask(&bot, ASK_KIM) != Some(true) {
         return Err("seed");
     }
     let m = message(
@@ -420,17 +446,7 @@ fn verify(root: &Path, version: i64) -> Result<(), Fail> {
     let bot = store
         .bot(&bot_proof(group, &helper_key)?)
         .map_err(|_| "allowed")?;
-    let rows = bot.mentions(0, 12).map_err(|_| "allowed")?;
-    let mark = |id: Id| {
-        rows.iter()
-            .find(|m| {
-                Message::verify(&m.signed)
-                    .map(|(x, _)| x.id == id)
-                    .unwrap_or(false)
-            })
-            .map(|m| m.allowed)
-    };
-    if mark(ASK_JO) != Some(true) || mark(ASK_KIM) != Some(false) {
+    if may_ask(&bot, ASK_JO) != Some(true) || may_ask(&bot, ASK_KIM) != Some(false) {
         return Err("allowed");
     }
     let reply = |id: Id, text: &str| {
@@ -442,13 +458,9 @@ fn verify(root: &Path, version: i64) -> Result<(), Fail> {
         )
     };
     let (raw, meta) = reply(REPLY_JO, "Answer to Jo")?;
-    let first = bot
-        .send(&raw, &meta, Some(ASK_JO), spaces_client_now())
-        .map_err(|_| "allowed")?;
+    let first = answer(&bot, &raw, &meta, ASK_JO).map_err(|_| "allowed")?;
     // The same reply again is the same commit, not a second one.
-    let again = bot
-        .send(&raw, &meta, Some(ASK_JO), spaces_client_now())
-        .map_err(|_| "allowed")?;
+    let again = answer(&bot, &raw, &meta, ASK_JO).map_err(|_| "allowed")?;
     if again.seq != first.seq || again.id != first.id {
         return Err("allowed");
     }
@@ -459,7 +471,7 @@ fn verify(root: &Path, version: i64) -> Result<(), Fail> {
         )
     };
     let (raw, meta) = reply(REPLY_KIM, "Answer to Kim")?;
-    if !denied(bot.send(&raw, &meta, Some(ASK_KIM), spaces_client_now())) {
+    if !denied(answer(&bot, &raw, &meta, ASK_KIM)) {
         return Err("denied");
     }
     let record = std::fs::read(root.join("pending-reply")).map_err(|_| "stale")?;
@@ -471,7 +483,7 @@ fn verify(root: &Path, version: i64) -> Result<(), Fail> {
             .map_err(|_| "stale")?,
     ) as usize;
     let (raw, meta) = record[4..].split_at_checked(len).ok_or("stale")?;
-    if !denied(bot.send(raw, meta, Some(ASK_KIM), spaces_client_now())) {
+    if !denied(answer(&bot, raw, meta, ASK_KIM)) {
         return Err("stale");
     }
     // Neither refused reply was kept; the allowed one is there once.

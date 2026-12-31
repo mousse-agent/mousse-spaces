@@ -95,24 +95,36 @@ CREATE TABLE message_contexts (
     signed BLOB NOT NULL
 ) STRICT;
 
--- Which bots a person's message starts. `bot_asks`: those another bot's reply
--- starts, under the person's message (`root`) it descends from. Both take
--- their cursor from `mentions`.
-CREATE TABLE IF NOT EXISTS mentions (
+-- Whom a message asks (`bots.rs`): each bot at most once under one question,
+-- the person's message (`root`) that a chain of bots began with. A row stays
+-- when the message is removed, so nobody is asked twice.
+CREATE TABLE mentions (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     message BLOB NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     bot BLOB NOT NULL REFERENCES bots(id),
-    UNIQUE(bot,message)
-) STRICT;
-CREATE TABLE IF NOT EXISTS bot_asks (
-    seq INTEGER PRIMARY KEY CHECK(seq>0),
-    message BLOB NOT NULL CHECK(length(message)=16),
-    bot BLOB NOT NULL CHECK(length(bot)=16),
     root BLOB NOT NULL CHECK(length(root)=16),
-    caller BLOB NOT NULL CHECK(length(caller)=16),
+    -- The bot whose reply this is, or NULL when the root itself asks.
+    caller BLOB CHECK((caller IS NULL)=(root=message)),
+    -- An edit took this bot out, for good.
+    dropped INTEGER NOT NULL DEFAULT 0 CHECK(dropped IN (0,1)),
+    -- The version of the root's words that last passed the check before an act
+    -- outside, empty for the first ones.
+    passed BLOB CHECK(passed IS NULL OR length(passed) IN (0,16)),
+    -- The first message of the bot's answer.
+    answer BLOB CHECK(answer IS NULL OR length(answer)=16),
     UNIQUE(root,bot),
     UNIQUE(message,bot)
 ) STRICT;
+CREATE INDEX mentions_of ON mentions(bot);
+-- What a bot's message answers, and whether the root's words were others by
+-- then, or are by now.
+CREATE TABLE message_questions (
+    message BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    question BLOB NOT NULL CHECK(length(question)=16),
+    root BLOB NOT NULL CHECK(length(root)=16),
+    changed INTEGER NOT NULL CHECK(changed IN (0,1))
+) STRICT;
+CREATE INDEX message_answered ON message_questions(root);
 CREATE TABLE IF NOT EXISTS bot_receipts (
     message BLOB PRIMARY KEY CHECK(length(message)=16),
     bot BLOB NOT NULL REFERENCES bots(id),

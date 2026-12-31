@@ -1522,7 +1522,8 @@ fn served(kind: &str) -> bool {
             | "pending.find"
             | "reauth"
             | "bot.pending"
-            | "mentions"
+            | wire::bots::FEED
+            | wire::bots::CHECK
             | "send.status"
             | "read.advance"
             | "reactions"

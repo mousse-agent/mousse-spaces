@@ -1106,6 +1106,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::BotsMentions => boxed(move || bots::mentions(profile, input)).await,
         Operation::BotsReply => boxed(move || bots::reply(profile, input)).await,
         Operation::BotsReplyStatus => boxed(move || bots::reply_status(profile, input)).await,
+        Operation::BotsCheck => boxed(move || bots::check(profile, input)).await,
         // Kept out of this frame: the main thread's stack is small in debug builds.
         Operation::Create
         | Operation::Devices

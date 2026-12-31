@@ -19,7 +19,7 @@ pub use devices::{Device, Devices};
 mod bot_keys;
 pub use bot_keys::BoundBot;
 mod bots;
-pub use bots::{Ask, BotIdentity, BotSession, Mention, Sent};
+pub use bots::{BotIdentity, BotSession, Sent};
 pub use private::{
     Authority, EpochKey, PrivateEntry, PrivateKey, PrivateMark, PrivateOpen, PrivatePlace,
     PrivateRow, Refused, Replier, SealDevice,
@@ -126,6 +126,16 @@ pub enum Error {
     /// The upload expired, or the message (and so its files) is gone.
     #[error("gone")]
     Gone,
+    /// What a bot answers or acts on has other words by now. It starts again
+    /// with them. Nothing was stored.
+    #[error("question_changed")]
+    QuestionChanged,
+    /// What a bot answers or acts on was removed or is no longer kept.
+    #[error("question_removed")]
+    QuestionRemoved,
+    /// The bot answered this question already.
+    #[error("question_answered")]
+    QuestionAnswered,
     /// This device was sealed to an epoch whose content needs abilities it
     /// no longer has (`docs/groups-wire-caps.md` 8.2): update to read it.
     #[error("update_required")]

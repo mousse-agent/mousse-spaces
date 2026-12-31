@@ -3,7 +3,7 @@
 //! bot is notified exactly once, and every reader sees all 40 over history and
 //! live. A server that did not echo `unbounded-v1` gets nothing over the old
 //! cap: the send is refused locally and the connection stays usable.
-use super::*;
+use super::{bots::to, *};
 use spaces_client::Event;
 
 /// Mina's Group with Jo: (group, general, Jo's member ID). Seeded before the
@@ -122,9 +122,9 @@ async fn forty_mentions_commit_once_and_reach_every_reader_and_bot() {
     for (_, n) in &bots {
         let bot_key = key(*n);
         let mut bot = e.open_bot(&bot_key, group).await.unwrap();
-        let rows = bot.mentions(None).await.unwrap().rows;
+        let rows = bot.mentions(0, false).await.unwrap().rows;
         assert_eq!(rows.len(), 1, "bot {n}");
-        assert_eq!(rows[0].row.mentions(), ids);
+        assert_eq!(rows[0].post.said.as_ref().unwrap().bots, ids);
     }
     server.shutdown().await;
 }
@@ -275,14 +275,13 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
     // rebuilt from its outline.
     let caller_device = key(caller_key);
     let mut bot = e.open_bot(&caller_device, group).await.unwrap();
-    assert!(bot.bot_asks());
     let reply = bot
-        .prepare_reply(general, "Over to you", ids.clone())
+        .prepare_reply(general, "Over to you", ids.clone(), None)
         .unwrap();
     assert!(reply.needs_unbounded());
     let outline = reply.outline().encode();
     {
-        let _lost = bot.transmit_reply(&reply, Some(ask.id())).await.unwrap();
+        let _lost = bot.transmit(&reply, &to(ask.id())).await.unwrap();
     }
     drop(bot);
     let mut bot = e.open_bot(&caller_device, group).await.unwrap();
@@ -304,7 +303,7 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
         panic!("the reply committed");
     };
     let again = bot
-        .transmit_reply(&rebuilt, Some(ask.id()))
+        .transmit(&rebuilt, &to(ask.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -316,18 +315,17 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
         let asked_key = key(*n);
         let mut asked = e.open_bot(&asked_key, group).await.unwrap();
         // A bot that did not ask for bots' mentions pages past them.
-        assert!(asked.mentions(None).await.unwrap().rows.is_empty());
-        let rows = asked.mentions_with(None, true).await.unwrap().rows;
+        assert!(asked.mentions(0, false).await.unwrap().rows.is_empty());
+        let rows = asked.mentions(0, true).await.unwrap().rows;
         assert_eq!(rows.len(), 1, "bot {n}");
         let row = &rows[0];
-        assert_eq!(row.row.message.id, reply.id());
-        assert_eq!(row.row.mentions(), ids);
-        assert!(row.row.extension.is_some());
-        let origin = row.ask.as_ref().unwrap();
-        assert_eq!((origin.caller, origin.root.id), (caller, ask.id()));
-        assert!(row.row.files.is_none());
-        let history = asked.history(general, None).await.unwrap();
-        assert!(history.rows.iter().all(|r| r.files.is_none()), "bot {n}");
+        assert_eq!(
+            (row.post.id(), row.post.wrote.bot),
+            (reply.id(), Some(caller))
+        );
+        assert_eq!(row.root.as_ref().unwrap().id(), ask.id());
+        let said = row.post.said.as_ref().unwrap();
+        assert_eq!((&said.bots, &said.files), (&ids, &None));
         // Last on this session: the server closes it after a refusal.
         assert!(matches!(
             asked.file_read(general, ask.id(), 0, 0).await,
@@ -335,7 +333,7 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
         ));
     }
 
-    // A person's message naming all 40 with a file: fields 8 and 10.
+    // A person's message naming all 40 with a file.
     let up = person
         .file_begin(
             general,
@@ -363,12 +361,12 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
     let (_, n) = bots.last().unwrap();
     let last_key = key(*n);
     let mut asked = e.open_bot(&last_key, group).await.unwrap();
-    let rows = asked.mentions(None).await.unwrap().rows;
+    let rows = asked.mentions(0, false).await.unwrap().rows;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].row.message.id, all.id());
-    assert!(rows[0].row.extension.is_some());
-    assert_eq!(rows[0].row.mentions(), ids);
-    assert!(rows[0].row.files.is_some());
-    assert!(rows[0].ask.is_none());
+    assert_eq!(rows[0].post.id(), all.id());
+    let said = rows[0].post.said.as_ref().unwrap();
+    assert_eq!(said.bots, ids);
+    assert!(said.files.is_some());
+    assert!(rows[0].root.is_none());
     server.shutdown().await;
 }

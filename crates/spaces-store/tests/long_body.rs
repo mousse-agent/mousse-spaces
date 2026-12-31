@@ -132,15 +132,8 @@ impl Group {
         up.id
     }
     fn send(&self, d: &Draft, upload: Id, now: u64) -> spaces_store::Result<spaces_store::Ack> {
-        self.jo().send_records(
-            &d.lead,
-            None,
-            long(&d.record, upload),
-            None,
-            None,
-            None,
-            now,
-        )
+        self.jo()
+            .send_records(&d.lead, None, long(&d.record, upload), now)
     }
     /// The whole body, read back page by page.
     fn read(&self, s: &Session<'_>, message: Id, now: u64) -> spaces_store::Result<Vec<u8>> {
@@ -302,9 +295,6 @@ fn a_body_that_does_not_match_commits_nothing() {
         &lead,
         None,
         long(&forged, up),
-        None,
-        None,
-        None,
         t
     )));
     assert!(g.jo().history(g.general, None, 12).unwrap().rows.is_empty());

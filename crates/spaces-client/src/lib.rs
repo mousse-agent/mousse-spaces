@@ -21,7 +21,7 @@ mod pairing;
 pub mod private;
 mod reactions;
 mod renew;
-pub use bot::{Ask, BotClient, Mention, Mentions, ReplyStatus};
+pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use kept::{Connections, Kept, SignIn, SigningIn};
 pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
@@ -40,8 +40,8 @@ pub use spaces_core::wire::mentions::Mentions as Extension;
 pub use spaces_core::wire::{DeviceRequest, Meta, PendingState, SpaceSigner};
 use spaces_core::{
     wire::{
-        self, bytes, count, flag, pack, public, Action, Fields, Login, Message, Mutation, Owner,
-        Pending, Value::*,
+        self, bytes, context::Context, count, flag, optional_bytes, pack, public, Action, Fields,
+        Login, Message, Mutation, Owner, Pending, Value::*,
     },
     Id, PublicKey,
 };
@@ -111,6 +111,16 @@ pub enum Error {
     /// upload expired.
     #[error("gone")]
     Gone,
+    /// A bot's question has other words by now, or doesn't name it any more:
+    /// read the mentions again.
+    #[error("question_changed")]
+    QuestionChanged,
+    /// A bot's question, or what it came from, was removed or expired.
+    #[error("question_removed")]
+    QuestionRemoved,
+    /// The bot answered this question before.
+    #[error("question_answered")]
+    QuestionAnswered,
     /// An account-device refusal the server named
     /// (`spaces_core::wire::account::CODES`).
     #[error("{0}")]
@@ -1008,33 +1018,16 @@ impl Draft {
     }
     /// Store this private record transactionally before the first transmission.
     pub fn record(&self) -> Vec<u8> {
-        encode_record(
-            self.server,
-            &self.signed,
-            self.annotation(),
-            self.extension(),
-        )
+        encode_record(self.server, &self.signed, self.beside())
     }
     /// Use one new file per message in a private, profile-specific outbox.
     pub fn save(&self, path: &Path) -> Result<()> {
-        save_record(
-            path,
-            self.server,
-            &self.signed,
-            self.annotation(),
-            self.extension(),
-        )
+        save_record(path, self.server, &self.signed, self.beside())
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let (server, signed, meta, extension) = load_record(path, RECORD)?;
-        Self::open(server, signed, meta, extension)
+        Self::open(load_record(path, RECORD)?)
     }
-    fn open(
-        server: PublicKey,
-        signed: Vec<u8>,
-        meta: Option<Vec<u8>>,
-        extension: Option<Vec<u8>>,
-    ) -> Result<Self> {
+    fn open((server, signed, [meta, extension, context]): Record) -> Result<Self> {
         let (message, digest) = Message::verify(&signed)?;
         // A draft is outbound: its annotation goes to the server as saved,
         // so it keeps the bounds every server admits, unlike a reader's.
@@ -1050,14 +1043,21 @@ impl Draft {
             )),
             (Some(_), None) => return Err(Error::Invalid),
         };
+        if let Some(raw) = &context {
+            Context::verify(raw, &message, digest)?;
+        }
         Ok(Self {
             server,
             message,
             signed,
             meta,
             extension,
-            context: None,
+            context,
         })
+    }
+    /// What is signed beside the message.
+    fn beside(&self) -> [Option<&[u8]>; 3] {
+        [self.annotation(), self.extension(), self.context.as_deref()]
     }
     /// The fields of its `send` that every message can have.
     fn send_fields(&self) -> Vec<(u64, wire::Value)> {
@@ -1101,19 +1101,10 @@ const RECORD: usize = wire::FRAME;
 /// The most read of a saved command, which names everyone a channel is for.
 const COMMAND_RECORD: usize = 64 << 20;
 
-fn encode_record(
-    server: PublicKey,
-    signed: &[u8],
-    meta: Option<&[u8]>,
-    extension: Option<&[u8]>,
-) -> Vec<u8> {
+fn encode_record(server: PublicKey, signed: &[u8], beside: [Option<&[u8]>; 3]) -> Vec<u8> {
     let mut fields = vec![(1, wire::key(server)), (2, bytes(signed))];
-    if let Some(raw) = meta {
-        fields.push((3, bytes(raw)));
-    }
-    if let Some(raw) = extension {
-        fields.push((4, bytes(raw)));
-    }
+    let beside = (3..).zip(beside);
+    fields.extend(beside.filter_map(|(n, raw)| Some((n, bytes(raw?)))));
     pack(fields)
 }
 
@@ -1121,8 +1112,7 @@ fn save_record(
     path: &Path,
     server: PublicKey,
     signed: &[u8],
-    meta: Option<&[u8]>,
-    extension: Option<&[u8]>,
+    beside: [Option<&[u8]>; 3],
 ) -> Result<()> {
     let mut options = File::options();
     options.create_new(true).write(true);
@@ -1132,7 +1122,7 @@ fn save_record(
         options.mode(0o600);
     }
     let mut file = options.open(path).map_err(|_| Error::Outbox)?;
-    file.write_all(&encode_record(server, signed, meta, extension))
+    file.write_all(&encode_record(server, signed, beside))
         .and_then(|_| file.sync_all())
         .map_err(|_| Error::Outbox)?;
     #[cfg(unix)]
@@ -1145,8 +1135,9 @@ fn save_record(
     .map_err(|_| Error::Outbox)?;
     Ok(())
 }
-/// A record's server key, signed message, annotation and mentions extension.
-type Record = (PublicKey, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+/// A record's server key, signed message, and beside it the annotation, the
+/// mentions extension and the context.
+type Record = (PublicKey, Vec<u8>, [Option<Vec<u8>>; 3]);
 
 fn load_record(path: &Path, limit: usize) -> Result<Record> {
     let mut data = Vec::new();
@@ -1163,18 +1154,12 @@ fn decode_record(data: &[u8], limit: usize) -> Result<Record> {
     let mut f = Fields::decode(data)?;
     let server = public(&mut f, 1)?;
     let signed = f.bytes(2)?;
-    let meta = match f.optional(3) {
-        None => None,
-        Some(Bytes(raw)) => Some(raw),
-        Some(_) => return Err(Error::Invalid),
-    };
-    let extension = match f.optional(4) {
-        None => None,
-        Some(Bytes(raw)) => Some(raw),
-        Some(_) => return Err(Error::Invalid),
-    };
+    let mut beside = [None, None, None];
+    for (n, raw) in (3..).zip(&mut beside) {
+        *raw = optional_bytes(&mut f, n)?;
+    }
     f.finish()?;
-    Ok((server, signed, meta, extension))
+    Ok((server, signed, beside))
 }
 
 /// A signed member command, including its original revision and expiry.
@@ -1186,10 +1171,10 @@ pub struct PreparedCommand {
 impl PreparedCommand {
     /// The exact signed record, for a caller-owned durable journal.
     pub fn record(&self) -> Vec<u8> {
-        encode_record(self.server, &self.signed, None, None)
+        encode_record(self.server, &self.signed, [None; 3])
     }
     pub fn save(&self, path: &Path) -> Result<()> {
-        save_record(path, self.server, &self.signed, None, None)
+        save_record(path, self.server, &self.signed, [None; 3])
     }
 }
 
@@ -1433,18 +1418,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// Restore a command saved with [`PreparedCommand::record`] for this session.
     pub fn restore_command(&self, record: &[u8]) -> Result<PreparedCommand> {
-        let (server, signed, meta, extension) = decode_record(record, COMMAND_RECORD)?;
-        if meta.is_some() || extension.is_some() {
-            return Err(Error::Invalid);
-        }
-        let saved = PreparedCommand { server, signed };
-        self.verify_command(&saved)?;
-        Ok(saved)
+        self.saved_command(decode_record(record, COMMAND_RECORD)?)
     }
 
     pub fn load_command(&self, path: &Path) -> Result<PreparedCommand> {
-        let (server, signed, meta, extension) = load_record(path, COMMAND_RECORD)?;
-        if meta.is_some() || extension.is_some() {
+        self.saved_command(load_record(path, COMMAND_RECORD)?)
+    }
+
+    fn saved_command(&self, (server, signed, beside): Record) -> Result<PreparedCommand> {
+        if beside != [None, None, None] {
             return Err(Error::Invalid);
         }
         let saved = PreparedCommand { server, signed };
@@ -1795,8 +1777,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// Recover only the original signed intent for this authenticated session.
     pub fn restore_draft(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
-        let (server, signed, meta, extension) = decode_record(record, RECORD)?;
-        let draft = Draft::open(server, signed, meta, extension)?;
+        let draft = Draft::open(decode_record(record, RECORD)?)?;
         self.check_draft(&draft)?;
         if draft.message.channel != channel || draft.message.text != text {
             return Err(Error::Conflict);
@@ -1902,14 +1883,6 @@ pub(crate) fn verified_extended(
 }
 
 /// An optional bytes field.
-pub(crate) fn optional_bytes(f: &mut Fields, n: u64) -> Result<Option<Vec<u8>>> {
-    match f.optional(n) {
-        None => Ok(None),
-        Some(Bytes(raw)) => Ok(Some(raw)),
-        Some(_) => Err(Error::Invalid),
-    }
-}
-
 /// With `files-v1` a page may hold fewer rows than asked, so that each fits
 /// one frame, and its rows carry file records (field 7).
 pub(crate) fn decode_history(

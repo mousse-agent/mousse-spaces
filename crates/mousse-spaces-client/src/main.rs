@@ -484,6 +484,7 @@ async fn serve(
                                     | Operation::BotsMentions
                                     | Operation::BotsReply
                                     | Operation::BotsReplyStatus
+                                    | Operation::BotsCheck
                                     | Operation::Retention
                                     | Operation::ChannelPosting
                                     | Operation::ChannelMute

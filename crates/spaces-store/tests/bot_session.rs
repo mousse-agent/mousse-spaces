@@ -3,12 +3,21 @@
 //! and loses access as soon as it or its owner is removed.
 use mousse_net_core::relay_hosted::records::SignedEnvelope;
 use spaces_core::{
-    wire::{self, pack, Challenge, Frame, Login, Message, Meta, Proof, Value},
+    wire::{
+        self,
+        bots::{Ask, Asked, Reply},
+        messages::{At, Content, Current, List, ROOM},
+        pack, Challenge, Frame, Login, Message, Meta, Proof, Value,
+    },
     Command::{self, *},
     Error::*,
     Id, Selection,
 };
-use spaces_store::{Error::Policy, Service, SoftwareKey};
+use spaces_store::{
+    BotSession,
+    Error::{self, Policy},
+    Extra, Service, SoftwareKey,
+};
 
 #[path = "old_client.rs"]
 mod old_client;
@@ -164,21 +173,74 @@ impl Atlas {
     }
 }
 
-fn post(
-    bot: &spaces_store::BotSession<'_>,
-    (raw, meta): (Vec<u8>, Vec<u8>),
-) -> spaces_store::Result<spaces_store::Ack> {
-    bot.send(&raw, &meta, None, 1)
-}
-
-/// A bot's reply answering the mention in message `to`, as every bot reply
-/// must (rights::check_reply).
+/// A bot's reply to the question in message `to`.
 fn answer(
-    bot: &spaces_store::BotSession<'_>,
+    bot: &BotSession<'_>,
     (raw, meta): (Vec<u8>, Vec<u8>),
     to: u8,
 ) -> spaces_store::Result<spaces_store::Ack> {
-    bot.send(&raw, &meta, Some([to; 16]), 1)
+    bot.reply(&raw, &meta, to)
+}
+
+/// What asks a bot, and its reply, in short.
+trait Runs {
+    /// People's questions after a cursor, and with `bots` also other bots'.
+    fn questions(&self, after: u64, limit: u64, bots: bool) -> Vec<Asked>;
+    fn asked(&self) -> Vec<Asked> {
+        self.questions(0, 12, false)
+    }
+    /// The newest cursor of the Group.
+    fn head(&self) -> u64;
+    /// The newest messages of a channel it reads.
+    fn list(&self, channel: Id) -> spaces_store::Result<Vec<Current>>;
+    /// The first message of its answer to message `to`, to its first words.
+    fn reply(&self, raw: &[u8], meta: &[u8], to: u8) -> spaces_store::Result<spaces_store::Ack>;
+}
+impl Runs for BotSession<'_> {
+    fn questions(&self, after: u64, limit: u64, bots: bool) -> Vec<Asked> {
+        self.feed(&Ask { after, limit, bots }, ROOM, 1)
+            .unwrap()
+            .rows
+    }
+    fn head(&self) -> u64 {
+        let ask = Ask {
+            after: wire::MAX,
+            limit: 1,
+            bots: true,
+        };
+        self.feed(&ask, ROOM, 1).unwrap().head
+    }
+    fn list(&self, channel: Id) -> spaces_store::Result<Vec<Current>> {
+        let ask = List {
+            channel,
+            parent: None,
+            at: At::Newest,
+            limit: 12,
+        };
+        Ok(self.listing(&ask, ROOM, 1)?.messages)
+    }
+    fn reply(&self, raw: &[u8], meta: &[u8], to: u8) -> spaces_store::Result<spaces_store::Ack> {
+        self.send(raw, meta, Extra::default(), &Reply::to(to), None, 1)
+    }
+}
+/// Every question, other bots' too.
+fn every() -> Ask {
+    Ask {
+        after: 0,
+        limit: 12,
+        bots: true,
+    }
+}
+trait To {
+    fn to(message: u8) -> Self;
+}
+impl To for Reply {
+    fn to(message: u8) -> Self {
+        Reply {
+            question: [message; 16],
+            ..Reply::default()
+        }
+    }
 }
 
 impl Atlas {
@@ -236,20 +298,15 @@ fn a_bot_reads_and_posts_only_in_its_channels() {
     a.grant(a.build, 30);
     a.says(JO, a.design, 9, vec![a.build]).unwrap();
     a.says(JO, a.design, 1, vec![]).unwrap();
-    assert!(denied(notes.history(a.design, None, 12)));
-    assert_eq!(build.history(a.design, None, 12).unwrap().rows.len(), 2);
+    assert!(denied(notes.list(a.design)));
+    assert_eq!(build.list(a.design).unwrap().len(), 2);
     // Outside its channels a bot is denied, even answering a mention there.
     assert!(denied(answer(
         &notes,
         a.reply(NOTES, a.notes, a.design, 2, vec![]),
         9
     )));
-    // Where nobody asked it, a bot is denied even with the right granted:
-    // no message answered, or one that never mentioned it.
-    assert!(denied(post(
-        &build,
-        a.reply(BUILD, a.build, a.design, 7, vec![])
-    )));
+    // Where nobody asked it, a bot is denied even with the right granted.
     assert!(denied(answer(
         &build,
         a.reply(BUILD, a.build, a.design, 8, vec![]),
@@ -267,7 +324,7 @@ fn a_bot_reads_and_posts_only_in_its_channels() {
         ..a.message(BUILD, a.design, 5)
     };
     let (raw, meta) = a.signed(forged, BUILD, vec![], Some(a.build));
-    assert!(denied(build.send(&raw, &meta.unwrap(), Some([9; 16]), 1)));
+    assert!(denied(build.reply(&raw, &meta.unwrap(), 9)));
     let (raw, _) = a.reply(BUILD, a.build, a.design, 6, vec![]);
     assert!(denied(a.person(JO).send(&raw, 1)));
     // A bot's reply is marked as one in the history people read.
@@ -297,16 +354,13 @@ fn a_persons_mention_reaches_the_bot_in_its_channel() {
     a.says(JO, a.design, 3, vec![a.build]).unwrap();
     a.says(JO, a.design, 4, vec![]).unwrap();
 
-    let seen = build.mentions(0, 12).unwrap();
-    let ids: Vec<Id> = seen
-        .iter()
-        .map(|m| Message::verify(&m.signed).unwrap().0.id)
-        .collect();
+    let seen = build.asked();
+    let ids: Vec<Id> = seen.iter().map(|m| m.question.id).collect();
     assert_eq!(ids, [[2; 16], [3; 16]]);
     assert_eq!(seen[1].channel, a.design);
-    assert!(build.mentions(seen[1].cursor, 12).unwrap().is_empty());
-    assert_eq!(build.mentions(seen[0].cursor, 12).unwrap().len(), 1);
-    assert_eq!(notes.mentions(0, 12).unwrap().len(), 1);
+    assert!(build.questions(seen[1].cursor, 12, false).is_empty());
+    assert_eq!(build.questions(seen[0].cursor, 12, false).len(), 1);
+    assert_eq!(notes.asked().len(), 1);
 }
 
 #[test]
@@ -320,12 +374,12 @@ fn a_bots_mention_of_another_bot_invokes_it_under_the_persons_message() {
     a.ask(BUILD, a.jo, a.build, a.general, 2, 1, vec![a.notes])
         .unwrap();
     // A reader that did not ask for bots' mentions never sees one.
-    assert!(a.bot(NOTES).mentions(0, 12).unwrap().is_empty());
-    assert_eq!(a.asks(NOTES), [(2, Some((a.build, a.jo, [1; 16])), true)]);
+    assert!(a.bot(NOTES).asked().is_empty());
+    assert_eq!(a.asks(NOTES), [(2, Some((a.build, [1; 16])), true)]);
     a.ask(NOTES, a.jo, a.notes, a.general, 3, 2, vec![calc])
         .unwrap();
     // The root, Jo's message, is carried through every hop.
-    assert_eq!(a.asks(CALC), [(3, Some((a.notes, a.jo, [1; 16])), true)]);
+    assert_eq!(a.asks(CALC), [(3, Some((a.notes, [1; 16])), true)]);
     a.ask(CALC, a.owner, calc, a.general, 4, 3, vec![]).unwrap();
     // A person's mention is as before.
     assert_eq!(a.asks(BUILD), [(1, None, true)]);
@@ -351,15 +405,16 @@ fn removal_cuts_a_live_bot_session() {
         .bot(&proof(a.group, &key(NOTES), Login::Bot))
         .unwrap();
     a.says(MINA, a.design, 1, vec![a.build]).unwrap();
-    assert_eq!(build.mentions(0, 12).unwrap().len(), 1);
+    assert_eq!(build.asked().len(), 1);
     let mina = a.person(MINA);
     let rev = mina.view().unwrap().revision;
     mina.apply([20; 16], rev, RemoveBot(a.build)).unwrap();
-    assert!(denied(build.mentions(0, 12)));
-    assert!(denied(build.history(a.general, None, 12)));
-    assert!(denied(post(
+    assert!(denied(build.feed(&every(), ROOM, 1)));
+    assert!(denied(build.list(a.general)));
+    assert!(denied(answer(
         &build,
-        a.reply(BUILD, a.build, a.general, 2, vec![])
+        a.reply(BUILD, a.build, a.design, 2, vec![]),
+        1
     )));
     assert!(denied(a.store.bot(&proof(
         a.group,
@@ -410,32 +465,6 @@ fn a_committed_reply_is_found_by_id_after_access_changes() {
         Some((ack, false))
     );
     assert!(denied(answer(&build, reply, 9)));
-}
-
-#[test]
-fn clients_from_before_bots_still_read_every_message() {
-    let a = atlas();
-    let build = a
-        .store
-        .bot(&proof(a.group, &key(BUILD), Login::Bot))
-        .unwrap();
-    a.grant(a.build, 30);
-    a.says(JO, a.general, 1, vec![]).unwrap();
-    a.says(JO, a.general, 2, vec![a.build]).unwrap();
-    answer(
-        &build,
-        a.reply(BUILD, a.build, a.general, 3, vec![a.notes]),
-        2,
-    )
-    .unwrap();
-    let page = a.person(MINA).history(a.general, None, 12).unwrap();
-    assert_eq!(page.rows.len(), 3);
-    for row in &page.rows {
-        assert!(old_client::old_verify(&row.signed).is_some());
-    }
-    for m in build.mentions(0, 12).unwrap() {
-        assert!(old_client::old_verify(&m.signed).is_some());
-    }
 }
 
 /// An annotation signed by device `n` as `Meta::signed_with` signs one, but
@@ -523,11 +552,11 @@ fn a_send_over_the_old_annotation_bounds_is_refused_as_before() {
         };
         let raw = reply.signed(&key(BUILD)).unwrap();
         let meta = annotation(&raw, BUILD, &mentions, Some(a.build));
-        assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+        assert!(denied(build.reply(&raw, &meta, 1)));
     }
     let page = a.person(MINA).history(a.general, None, 12).unwrap();
     assert_eq!(page.rows.len(), 1);
-    assert_eq!(build.mentions(0, 12).unwrap().len(), 1);
+    assert_eq!(build.asked().len(), 1);
 }
 
 /// What a client from before Stage R reads from this message and annotation.
@@ -573,8 +602,8 @@ fn clients_from_before_relaxed_readers_read_every_annotation_a_server_stores() {
     assert!(denied(a.person(JO).send_with(&raw, Some(&over), 1)));
     // The frozen decoder is faithful: it refuses what it always refused.
     assert!(old_reader(&raw, &over).is_none());
-    // Every history row and every mention a bot reads decodes as before,
-    // and authorship reaches the old reader.
+    // Every history row decodes as before, and authorship reaches the old
+    // reader.
     let page = a.person(MINA).history(a.general, None, 12).unwrap();
     assert_eq!(page.rows.len(), 2);
     for row in &page.rows {
@@ -582,11 +611,6 @@ fn clients_from_before_relaxed_readers_read_every_annotation_a_server_stores() {
         assert_eq!(seen, mentions);
         let by_bot = Message::verify(&row.signed).unwrap().0.id == [2; 16];
         assert_eq!(bot, by_bot.then_some(a.build));
-    }
-    let inbox = build.mentions(0, 12).unwrap();
-    assert_eq!(inbox.len(), 1);
-    for m in &inbox {
-        assert_eq!(old_reader(&m.signed, &m.meta).unwrap().0, mentions);
     }
 }
 
@@ -623,7 +647,7 @@ fn retention_can_delete_messages_with_mentions_and_replies() {
             .unwrap();
         assert_eq!(dangling, 0);
     }
-    assert!(build.mentions(0, 12).unwrap().is_empty());
+    assert!(build.asked().is_empty());
     assert!(a
         .person(MINA)
         .history(a.general, None, 12)
@@ -646,7 +670,7 @@ fn a_retry_must_carry_the_same_annotation() {
     let (_, meta) = a.signed(a.message(JO, a.general, 1), JO, vec![a.build], None);
     jo.send_with(&plain, None, 1).unwrap();
     assert!(conflict(jo.send_with(&plain, meta.as_deref(), 1)));
-    assert!(build.mentions(0, 12).unwrap().is_empty());
+    assert!(build.asked().is_empty());
     // Annotated first, then a plain or different retry.
     let (raw, meta) = a.signed(a.message(JO, a.general, 2), JO, vec![a.build], None);
     let ack = jo.send_with(&raw, meta.as_deref(), 1).unwrap();
@@ -656,7 +680,7 @@ fn a_retry_must_carry_the_same_annotation() {
     let (_, other) = a.signed(a.message(JO, a.general, 2), JO, both, None);
     assert!(conflict(jo.send_with(&raw, other.as_deref(), 1)));
     assert_eq!(jo.send_with(&raw, meta.as_deref(), 1).unwrap(), ack);
-    assert_eq!(build.mentions(0, 12).unwrap().len(), 1);
+    assert_eq!(build.asked().len(), 1);
 }
 
 /// Owner decision 10 (`docs/groups-wire-caps.md`, Stage W): a retry of an
@@ -699,7 +723,7 @@ fn mention_cursors_are_never_reused_after_a_purge() {
         .bot(&proof(a.group, &key(BUILD), Login::Bot))
         .unwrap();
     a.says(JO, a.general, 1, vec![a.build]).unwrap();
-    let first = build.mentions(0, 12).unwrap()[0].cursor;
+    let first = build.asked()[0].cursor;
     let file = a
         .root
         .path()
@@ -711,7 +735,7 @@ fn mention_cursors_are_never_reused_after_a_purge() {
         .execute("DELETE FROM messages", [])
         .unwrap();
     a.says(JO, a.general, 2, vec![a.build]).unwrap();
-    let later = build.mentions(first, 12).unwrap();
+    let later = build.questions(first, 12, false);
     assert_eq!(later.len(), 1);
     assert!(later[0].cursor > first);
 }
@@ -758,14 +782,14 @@ fn the_mention_head_separates_catch_up_from_live_mentions() {
         .store
         .bot(&proof(a.group, &key(BUILD), Login::Bot))
         .unwrap();
-    assert_eq!(build.mention_head().unwrap(), 0);
+    assert_eq!(build.head(), 0);
     a.says(JO, a.general, 1, vec![a.build]).unwrap();
-    let head = build.mention_head().unwrap();
-    assert_eq!(head, build.mentions(0, 12).unwrap()[0].cursor);
+    let head = build.head();
+    assert_eq!(head, build.asked()[0].cursor);
     a.says(JO, a.general, 2, vec![a.build]).unwrap();
-    let live = build.mentions(head, 12).unwrap();
+    let live = build.questions(head, 12, false);
     assert_eq!(live.len(), 1);
-    assert_eq!(Message::verify(&live[0].signed).unwrap().0.id, [2; 16]);
+    assert_eq!(live[0].question.id, [2; 16]);
 }
 
 #[test]
@@ -793,13 +817,14 @@ fn usage_counts_annotations_mentions_and_receipts_past_any_budget() {
     a.store.set_limits(a.group, tiny).unwrap();
     a.person(JO).send_with(&raw, Some(&meta), 1).unwrap();
     // Message, annotation (message and bot IDs plus its bytes) and one mention.
-    let annotated = start + base + 32 + meta.len() as u64 + 40;
+    let annotated = start + base + 32 + meta.len() as u64 + 56;
     assert_eq!(used(), annotated);
 
-    // A bot reply also keeps a receipt that survives retention.
+    // A bot reply also keeps what it answers, and a receipt that survives
+    // retention.
     let (reply, reply_meta) = a.reply(BUILD, a.build, a.general, 2, vec![]);
-    let cost = 169 + reply.len() as u64 + 32 + reply_meta.len() as u64 + 80;
-    build.send(&reply, &reply_meta, Some([1; 16]), 1).unwrap();
+    let cost = 169 + reply.len() as u64 + 32 + reply_meta.len() as u64 + 48 + 80;
+    build.reply(&reply, &reply_meta, 1).unwrap();
     assert_eq!(used(), annotated + cost);
     assert_eq!(a.store.limits(a.group).unwrap(), Some(tiny));
 }
@@ -826,18 +851,15 @@ impl Atlas {
             },
         }
     }
-    fn bot(&self, n: u8) -> spaces_store::BotSession<'_> {
+    fn bot(&self, n: u8) -> BotSession<'_> {
         self.store
             .bot(&proof(self.group, &key(n), Login::Bot))
             .unwrap()
     }
     /// Whether the mention in message `id` is marked allowed for `bot`.
-    fn allowed(&self, bot: &spaces_store::BotSession<'_>, id: u8) -> bool {
-        let rows = bot.mentions(0, 12).unwrap();
-        let row = rows
-            .iter()
-            .find(|m| Message::verify(&m.signed).unwrap().0.id == [id; 16])
-            .unwrap();
+    fn allowed(&self, bot: &BotSession<'_>, id: u8) -> bool {
+        let rows = bot.asked();
+        let row = rows.iter().find(|m| m.question.id == [id; 16]).unwrap();
         row.allowed
     }
 }
@@ -851,8 +873,7 @@ fn with_no_right_saved_a_bot_answers_nobody_until_an_editor_grants_it() {
     // commits, named or not.
     assert!(!a.allowed(&build, 1));
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 2, vec![]);
-    assert!(denied(build.send(&raw, &meta, None, 1)));
-    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+    assert!(denied(build.reply(&raw, &meta, 1)));
     assert!(a
         .person(MINA)
         .answer_right(a.build)
@@ -867,7 +888,7 @@ fn with_no_right_saved_a_bot_answers_nobody_until_an_editor_grants_it() {
     // The owner grants it through the normal setting; then it answers.
     a.by(MINA, 20, a.right(a.build, false, vec![], vec![a.jo]))
         .unwrap();
-    build.send(&raw, &meta, Some([1; 16]), 1).unwrap();
+    build.reply(&raw, &meta, 1).unwrap();
 }
 
 #[test]
@@ -893,12 +914,11 @@ fn a_saved_right_decides_whom_the_bot_answers_at_commit() {
     assert!(a.allowed(&build, 2));
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 3, vec![]);
     // Answering Jo, or naming nothing, is refused; answering Mina commits.
-    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
-    assert!(denied(build.send(&raw, &meta, None, 1)));
+    assert!(denied(build.reply(&raw, &meta, 1)));
     // A message that doesn't mention this bot can't stand in.
     a.says(MINA, a.design, 4, vec![]).unwrap();
-    assert!(denied(build.send(&raw, &meta, Some([4; 16]), 1)));
-    build.send(&raw, &meta, Some([2; 16]), 1).unwrap();
+    assert!(denied(build.reply(&raw, &meta, 4)));
+    build.reply(&raw, &meta, 2).unwrap();
 }
 
 #[test]
@@ -932,7 +952,7 @@ fn a_right_through_a_role_follows_the_role_and_stops_an_answer_in_progress() {
         },
     )
     .unwrap();
-    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+    assert!(denied(build.reply(&raw, &meta, 1)));
     // Back in the role, the same reply commits: the right as it is now.
     a.by(
         MINA,
@@ -944,13 +964,14 @@ fn a_right_through_a_role_follows_the_role_and_stops_an_answer_in_progress() {
         },
     )
     .unwrap();
-    build.send(&raw, &meta, Some([1; 16]), 1).unwrap();
+    build.reply(&raw, &meta, 1).unwrap();
     // Removing the role takes it out of the right, which stays saved.
+    a.says(JO, a.design, 4, vec![a.build]).unwrap();
     a.by(MINA, 25, RemoveRole(ops)).unwrap();
     let read = a.person(JO).answer_right(a.build).unwrap();
     assert_eq!(read.right, Some(AnswerRight::default()));
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 3, vec![]);
-    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+    assert!(denied(build.reply(&raw, &meta, 4)));
 }
 
 #[test]
@@ -962,10 +983,10 @@ fn an_explicitly_empty_right_answers_nobody_and_everyone_answers_all() {
     a.says(MINA, a.design, 1, vec![a.build]).unwrap();
     assert!(!a.allowed(&build, 1));
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 2, vec![]);
-    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+    assert!(denied(build.reply(&raw, &meta, 1)));
     a.by(MINA, 21, a.right(a.build, true, vec![], vec![]))
         .unwrap();
-    build.send(&raw, &meta, Some([1; 16]), 1).unwrap();
+    build.reply(&raw, &meta, 1).unwrap();
 }
 
 #[test]
@@ -1161,6 +1182,16 @@ fn a_non_editor_runner_and_a_demoted_editor_see_no_holders() {
 const CALC: u8 = 12;
 const KAI: u8 = 3;
 
+/// The bot that wrote a message.
+fn by(m: &Current) -> Option<Id> {
+    let Content::Sent { signed, .. } = &m.content else {
+        panic!("a bot's words don't change");
+    };
+    let (message, digest) = Message::verify(signed).unwrap();
+    let meta = Meta::verify(m.meta.as_ref()?, &message, digest).unwrap();
+    meta.bot
+}
+
 impl Atlas {
     /// Mina's own bot Calc, in General only.
     fn calc(&self, op: u8) -> Id {
@@ -1224,23 +1255,18 @@ impl Atlas {
         mentions: Vec<Id>,
     ) -> spaces_store::Result<spaces_store::Ack> {
         let (raw, meta) = self.signed_ask(n, member, bot, channel, id, mentions);
-        self.bot(n).send(&raw, &meta, Some([to; 16]), 1)
+        self.bot(n).reply(&raw, &meta, to)
     }
     /// What bot key `n` reads with bots' mentions: each message's first ID
-    /// byte, its origin (calling bot, root's author, root) and `allowed`.
+    /// byte, its origin (calling bot and root) and `allowed`.
     #[allow(clippy::type_complexity)]
-    fn asks(&self, n: u8) -> Vec<(u8, Option<(Id, Id, Id)>, bool)> {
+    fn asks(&self, n: u8) -> Vec<(u8, Option<(Id, Id)>, bool)> {
         self.bot(n)
-            .mentions_with(0, 12, true)
-            .unwrap()
+            .questions(0, 12, true)
             .iter()
             .map(|m| {
-                let id = Message::verify(&m.signed).unwrap().0.id[0];
-                let ask = m.ask.as_ref().map(|k| {
-                    let root = Message::verify(&k.root).unwrap().0;
-                    assert_eq!(root.member, k.asker);
-                    (k.caller, k.asker, root.id)
-                });
+                let id = m.question.id[0];
+                let ask = m.root.map(|root| (by(&m.question).unwrap(), root));
                 (id, ask, m.allowed)
             })
             .collect()
@@ -1310,25 +1336,11 @@ fn a_bot_asked_by_a_bot_cannot_read_the_files_of_the_root_message() {
         .unwrap();
     let asked = a.asks(NOTES);
     assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].1.map(|(_, _, root)| root), Some([20; 16]));
-    // Its feed row (Build's reply) carries no file record, and neither does
-    // its history; the root it carries is the person's signed message and
-    // annotation alone, with no record beside them.
-    let notes = a.bot(NOTES);
-    let row = &notes.mentions_with(0, 12, true).unwrap()[0];
-    assert!(row.files.is_none());
-    let root = row.ask.as_ref().unwrap();
-    assert_eq!((&root.root, Some(&root.root_meta)), (&raw, meta.as_ref()));
-    // Build's reply has no file record for anyone, a person included.
-    let rows = jo.history(a.general, None, 12).unwrap().rows;
-    let reply = rows
-        .iter()
-        .find(|r| Message::verify(&r.signed).unwrap().0.id == [21; 16])
-        .unwrap();
-    assert!(reply.files.is_none());
-    let history = notes.history(a.general, None, 12).unwrap().rows;
-    assert!(history.iter().all(|r| r.files.is_none()));
-    assert!(a.bot(BUILD).mentions(0, 12).unwrap()[0].files.is_some());
+    assert_eq!(asked[0].1.map(|(_, root)| root), Some([20; 16]));
+    // Nor does it read there that the root has any.
+    let history = a.bot(NOTES).list(a.general).unwrap();
+    assert!(history.len() == 2 && history.iter().all(|r| r.files.is_none()));
+    assert!(a.bot(BUILD).asked()[0].question.files.is_some());
     let now = 2;
     assert!(a
         .bot(BUILD)
@@ -1337,9 +1349,10 @@ fn a_bot_asked_by_a_bot_cannot_read_the_files_of_the_root_message() {
     assert!(denied(
         a.bot(NOTES).file_read(a.general, [20; 16], 0, 0, now)
     ));
-    assert!(denied(
-        a.bot(NOTES).file_read(a.general, [21; 16], 0, 0, now)
-    ));
+    assert!(a
+        .bot(NOTES)
+        .file_read(a.general, [21; 16], 0, 0, now)
+        .is_err());
 }
 
 #[test]
@@ -1388,26 +1401,29 @@ fn fan_in_repeats_and_an_exact_resend_invoke_once() {
     a.says_as(JO, a.jo, a.general, 1, vec![a.build, a.notes])
         .unwrap();
     let first = a.signed_ask(BUILD, a.jo, a.build, a.general, 2, vec![calc]);
-    let ack = a
-        .bot(BUILD)
-        .send(&first.0, &first.1, Some([1; 16]), 1)
-        .unwrap();
-    // Two callers, and a second reply to the same mention, name Calc.
+    let ack = a.bot(BUILD).reply(&first.0, &first.1, 1).unwrap();
+    // Two callers, and a second message of the same answer, name Calc.
     a.ask(NOTES, a.jo, a.notes, a.general, 3, 1, vec![calc])
         .unwrap();
-    a.ask(BUILD, a.jo, a.build, a.general, 4, 1, vec![calc])
+    let (raw, meta) = a.signed_ask(BUILD, a.jo, a.build, a.general, 4, vec![calc]);
+    let more = Reply {
+        first: Some([2; 16]),
+        ..Reply::to(1)
+    };
+    a.bot(BUILD)
+        .send(&raw, &meta, Extra::default(), &more, None, 1)
         .unwrap();
-    assert_eq!(a.asks(CALC), [(2, Some((a.build, a.jo, [1; 16])), true)]);
-    let head = a.bot(CALC).mention_head().unwrap();
+    assert_eq!(a.asks(CALC), [(2, Some((a.build, [1; 16])), true)]);
+    let head = a.bot(CALC).head();
     // An exact resend answers from its receipt and records nothing new.
-    let again = a.bot(BUILD).send(&first.0, &first.1, Some([1; 16]), 1);
+    let again = a.bot(BUILD).reply(&first.0, &first.1, 1);
     assert_eq!(again.unwrap(), ack);
-    assert_eq!(a.bot(CALC).mention_head().unwrap(), head);
+    assert_eq!(a.bot(CALC).head(), head);
     assert_eq!(a.asks(CALC).len(), 1);
 }
 
 #[test]
-fn bots_mentions_replay_with_the_same_cursors_and_older_readers_page_past_them() {
+fn other_bots_questions_replay_with_the_same_cursors_and_only_when_asked_for() {
     let a = atlas();
     a.grant(a.build, 30);
     a.grant(a.notes, 31);
@@ -1416,127 +1432,34 @@ fn bots_mentions_replay_with_the_same_cursors_and_older_readers_page_past_them()
         .unwrap();
     a.says(MINA, a.general, 3, vec![a.notes]).unwrap();
     let notes = a.bot(NOTES);
-    let all = notes.mentions_with(0, 12, true).unwrap();
+    let all = notes.questions(0, 12, true);
     let cursors: Vec<u64> = all.iter().map(|m| m.cursor).collect();
     assert_eq!(cursors.len(), 2);
     // Read again, from the start or one row at a time: the same rows.
     let again: Vec<u64> = notes
-        .mentions_with(0, 12, true)
-        .unwrap()
+        .questions(0, 12, true)
         .iter()
         .map(|m| m.cursor)
         .collect();
     assert_eq!(again, cursors);
-    let one = notes.mentions_with(0, 1, true).unwrap();
+    let one = notes.questions(0, 1, true);
     assert_eq!(
         one.iter().map(|m| m.cursor).collect::<Vec<_>>(),
         [cursors[0]]
     );
-    let next = notes.mentions_with(cursors[0], 1, true).unwrap();
+    let next = notes.questions(cursors[0], 1, true);
     assert_eq!(
         next.iter().map(|m| m.cursor).collect::<Vec<_>>(),
         [cursors[1]]
     );
     // Without bots, the person's mention alone, with its own cursor.
-    let old = notes.mentions(0, 1).unwrap();
+    let old = notes.questions(0, 1, false);
     assert_eq!(
         old.iter().map(|m| m.cursor).collect::<Vec<_>>(),
         [cursors[1]]
     );
-    assert!(old[0].ask.is_none());
-    assert!(notes.mentions(cursors[1], 12).unwrap().is_empty());
-}
-
-#[test]
-fn an_older_build_neither_delivers_nor_accepts_a_reply_to_a_bots_mention() {
-    let a = atlas();
-    let calc = a.calc(40);
-    a.grant(a.build, 30);
-    a.grant(a.notes, 31);
-    a.grant(calc, 32);
-    a.says(JO, a.general, 1, vec![a.build]).unwrap();
-    // A cursor Notes saved before the bots asked each other.
-    let before = a.bot(NOTES).mention_head().unwrap();
-    a.ask(BUILD, a.jo, a.build, a.general, 2, 1, vec![a.notes])
-        .unwrap();
-    a.ask(NOTES, a.jo, a.notes, a.general, 3, 2, vec![calc])
-        .unwrap();
-    let db = a.file();
-    for bot in [a.notes, calc] {
-        // The feed query of a build from before bots' mentions.
-        let rows: i64 = db
-            .query_row(
-                "SELECT count(*) FROM (SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,
-                 m.member FROM mentions x JOIN messages m ON m.id=x.message
-                 JOIN message_meta a ON a.message=m.id WHERE x.bot=? AND x.seq>? ORDER BY x.seq)",
-                rusqlite::params![bot, 0],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(rows, 0);
-    }
-    // Its check_reply lookup finds no mention to answer.
-    for (bot, message) in [(a.notes, [2u8; 16]), (calc, [3u8; 16])] {
-        let found: Option<Id> = db
-            .query_row(
-                "SELECT m.member FROM mentions x JOIN messages m ON m.id=x.message
-                 WHERE x.bot=? AND x.message=? AND m.channel=?",
-                rusqlite::params![bot, message, a.general],
-                |r| r.get(0),
-            )
-            .ok();
-        assert_eq!(found, None);
-    }
-    // The person's mention is still there for it.
-    let people: i64 = db
-        .query_row(
-            "SELECT count(*) FROM mentions WHERE bot=?",
-            [a.build],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(people, 1);
-    drop(db);
-
-    // A person's mention of Notes after the chain works as before for it.
-    a.says(MINA, a.general, 4, vec![a.notes]).unwrap();
-    let db = a.file();
-    // The rows are bound before the statement they borrow from is dropped.
-    #[allow(clippy::let_and_return)]
-    let old_feed = |after: u64| -> Vec<(Id, Id)> {
-        let mut q = db
-            .prepare(
-                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member FROM mentions x
-                 JOIN messages m ON m.id=x.message JOIN message_meta a ON a.message=m.id
-                 WHERE x.bot=? AND x.seq>? ORDER BY x.seq",
-            )
-            .unwrap();
-        let rows = q
-            .query_map(rusqlite::params![a.notes, after as i64], |r| {
-                Ok((r.get::<_, Vec<u8>>(4)?, r.get::<_, Id>(6)?))
-            })
-            .unwrap()
-            .map(|row| {
-                let (signed, member) = row.unwrap();
-                (Message::verify(&signed).unwrap().0.id, member)
-            })
-            .collect();
-        rows
-    };
-    assert_eq!(old_feed(0), [([4; 16], a.owner)]);
-    assert_eq!(old_feed(before), [([4; 16], a.owner)]);
-    let found: Option<Id> = db
-        .query_row(
-            "SELECT m.member FROM mentions x JOIN messages m ON m.id=x.message
-             WHERE x.bot=? AND x.message=? AND m.channel=?",
-            rusqlite::params![a.notes, [4u8; 16], a.general],
-            |r| r.get(0),
-        )
-        .ok();
-    assert_eq!(found, Some(a.owner));
-    // The current build answers it.
-    a.ask(NOTES, a.jo, a.notes, a.general, 5, 4, vec![])
-        .unwrap();
+    assert!(old[0].root.is_none());
+    assert!(notes.questions(cursors[1], 12, false).is_empty());
 }
 
 #[test]
@@ -1550,29 +1473,25 @@ fn people_and_bots_mentions_share_one_increasing_cursor() {
         .unwrap();
     a.says(MINA, a.general, 4, vec![a.notes]).unwrap();
     let notes = a.bot(NOTES);
-    let all = notes.mentions_with(0, 12, true).unwrap();
-    let ids: Vec<u8> = all
-        .iter()
-        .map(|m| Message::verify(&m.signed).unwrap().0.id[0])
-        .collect();
+    let all = notes.questions(0, 12, true);
+    let ids: Vec<u8> = all.iter().map(|m| m.question.id[0]).collect();
     assert_eq!(ids, [1, 3, 4]);
     let cursors: Vec<u64> = all.iter().map(|m| m.cursor).collect();
     assert!(cursors.windows(2).all(|w| w[0] < w[1]), "{cursors:?}");
     // The person's mention after the bot's has the higher cursor, and the
     // head counts both.
-    assert_eq!(notes.mention_head().unwrap(), cursors[2]);
+    assert_eq!(notes.head(), cursors[2]);
     // Paging one row at a time across both tables keeps that order.
     let mut after = 0;
     let mut paged = Vec::new();
-    while let Some(m) = notes.mentions_with(after, 1, true).unwrap().pop() {
+    while let Some(m) = notes.questions(after, 1, true).pop() {
         after = m.cursor;
         paged.push(m.cursor);
     }
     assert_eq!(paged, cursors);
     // Without bots: the people's rows with the same cursors.
     let old: Vec<u64> = notes
-        .mentions(0, 12)
-        .unwrap()
+        .questions(0, 12, false)
         .iter()
         .map(|m| m.cursor)
         .collect();
@@ -1599,14 +1518,14 @@ fn both_the_roots_author_and_the_calling_bots_owner_must_be_allowed() {
     assert_eq!(
         a.asks(NOTES),
         [
-            (2, Some((a.build, a.owner, [1; 16])), false),
-            (4, Some((calc, a.jo, [3; 16])), false)
+            (2, Some((a.build, [1; 16])), false),
+            (4, Some((calc, [3; 16])), false)
         ]
     );
     let (raw, meta) = a.signed_ask(NOTES, a.jo, a.notes, a.general, 5, vec![]);
     let notes = a.bot(NOTES);
-    assert!(denied(notes.send(&raw, &meta, Some([2; 16]), 1)));
-    assert!(denied(notes.send(&raw, &meta, Some([4; 16]), 1)));
+    assert!(denied(notes.reply(&raw, &meta, 2)));
+    assert!(denied(notes.reply(&raw, &meta, 4)));
     // Once Jo may ask Notes too, both are answered.
     a.by(
         MINA,
@@ -1615,7 +1534,7 @@ fn both_the_roots_author_and_the_calling_bots_owner_must_be_allowed() {
     )
     .unwrap();
     assert!(a.asks(NOTES).iter().all(|(.., allowed)| *allowed));
-    notes.send(&raw, &meta, Some([2; 16]), 1).unwrap();
+    notes.reply(&raw, &meta, 2).unwrap();
     a.ask(NOTES, a.jo, a.notes, a.general, 6, 4, vec![])
         .unwrap();
 }
@@ -1633,9 +1552,9 @@ fn a_revoked_right_stops_the_next_hop() {
         .unwrap();
     assert!(!a.asks(NOTES)[0].2);
     let (raw, meta) = a.signed_ask(NOTES, a.jo, a.notes, a.general, 3, vec![]);
-    assert!(denied(a.bot(NOTES).send(&raw, &meta, Some([2; 16]), 1)));
+    assert!(denied(a.bot(NOTES).reply(&raw, &meta, 2)));
     a.grant(a.notes, 33);
-    a.bot(NOTES).send(&raw, &meta, Some([2; 16]), 1).unwrap();
+    a.bot(NOTES).reply(&raw, &meta, 2).unwrap();
 }
 
 #[test]
@@ -1667,10 +1586,10 @@ fn a_removed_root_author_or_calling_bot_stops_the_next_hop() {
     a.by(MINA, 33, RemoveMember(kai)).unwrap();
     let notes = a.bot(NOTES);
     let (raw, meta) = a.signed_ask(NOTES, a.jo, a.notes, a.general, 5, vec![]);
-    assert!(denied(notes.send(&raw, &meta, Some([2; 16]), 1)));
+    assert!(denied(notes.reply(&raw, &meta, 2)));
     a.by(MINA, 34, RemoveBot(a.build)).unwrap();
     assert!(a.asks(NOTES).iter().all(|(.., allowed)| !*allowed));
-    assert!(denied(notes.send(&raw, &meta, Some([4; 16]), 1)));
+    assert!(denied(notes.reply(&raw, &meta, 4)));
 }
 
 #[test]
@@ -1706,7 +1625,7 @@ fn a_calling_bot_that_loses_the_channel_stops_the_next_hop() {
     design(33, vec![a.notes]);
     assert!(!a.asks(NOTES)[0].2);
     let (raw, meta) = a.signed_ask(NOTES, a.jo, a.notes, a.design, 4, vec![]);
-    assert!(denied(a.bot(NOTES).send(&raw, &meta, Some([3; 16]), 1)));
+    assert!(denied(a.bot(NOTES).reply(&raw, &meta, 3)));
 }
 
 #[test]
@@ -1720,19 +1639,21 @@ fn a_purged_root_ends_the_chain() {
     a.file()
         .execute("DELETE FROM messages WHERE id=?", [[1u8; 16]])
         .unwrap();
-    // The mention is still stored, but never delivered nor answered, and
-    // never read as a person's mention.
+    // Notes is still known to be asked, but nobody hears of it any more.
     assert!(a.asks(NOTES).is_empty());
-    assert!(a.bot(NOTES).mentions(0, 12).unwrap().is_empty());
+    assert!(a.bot(NOTES).asked().is_empty());
     let (raw, meta) = a.signed_ask(NOTES, a.jo, a.notes, a.general, 3, vec![]);
-    assert!(denied(a.bot(NOTES).send(&raw, &meta, Some([2; 16]), 1)));
-    // Purging the reply takes its origin with it.
+    assert!(matches!(
+        a.bot(NOTES).reply(&raw, &meta, 2),
+        Err(Error::QuestionRemoved)
+    ));
+    // Purging the reply takes that with it.
     a.file()
         .execute("DELETE FROM messages WHERE id=?", [[2u8; 16]])
         .unwrap();
     let left: i64 = a
         .file()
-        .query_row("SELECT count(*) FROM bot_asks", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM mentions", [], |r| r.get(0))
         .unwrap();
     assert_eq!(left, 0);
 }
@@ -1784,7 +1705,14 @@ fn in_a_keeper_named_group_both_people_must_be_confirmed() {
         denied: None,
     };
     a.bot(BUILD)
-        .send_answered(&raw, &meta, Some([1; 16]), Some(&mut all()), 1)
+        .send(
+            &raw,
+            &meta,
+            Extra::default(),
+            &Reply::to(1),
+            Some(&mut all()),
+            1,
+        )
         .unwrap();
     let notes = a.bot(NOTES);
     let (raw, meta) = a.signed_ask(NOTES, a.jo, a.notes, a.general, 3, vec![]);
@@ -1798,18 +1726,32 @@ fn in_a_keeper_named_group_both_people_must_be_confirmed() {
         (gate(None, Some(a.jo)), "denied"),
     ] {
         let mut g = g;
-        let r = notes.send_answered(&raw, &meta, Some([2; 16]), Some(&mut g), 1);
+        let r = notes.send(
+            &raw,
+            &meta,
+            Extra::default(),
+            &Reply::to(2),
+            Some(&mut g),
+            1,
+        );
         match code {
             "unconfirmed" => assert!(matches!(r, Err(spaces_store::Error::Unconfirmed))),
             _ => assert!(denied(r)),
         }
     }
     assert!(matches!(
-        notes.send_answered(&raw, &meta, Some([2; 16]), None, 1),
+        notes.send(&raw, &meta, Extra::default(), &Reply::to(2), None, 1),
         Err(spaces_store::Error::Unconfirmed)
     ));
     notes
-        .send_answered(&raw, &meta, Some([2; 16]), Some(&mut all()), 1)
+        .send(
+            &raw,
+            &meta,
+            Extra::default(),
+            &Reply::to(2),
+            Some(&mut all()),
+            1,
+        )
         .unwrap();
 }
 
@@ -1854,9 +1796,9 @@ fn a_bot_reads_the_files_of_the_message_that_mentions_it_and_no_others() {
         .store
         .bot(&proof(a.group, &key(BUILD), Login::Bot))
         .unwrap();
-    let rows = build.mentions(0, 12).unwrap();
+    let rows = build.asked();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].files.as_deref(), Some(&asked[..]));
+    assert_eq!(rows[0].question.files.as_deref(), Some(&asked[..]));
     let now = 2;
     let read = build.file_read(a.design, [20; 16], 0, 0, now).unwrap();
     assert_eq!((read.data, read.more), (bytes.clone(), false));
@@ -1865,16 +1807,9 @@ fn a_bot_reads_the_files_of_the_message_that_mentions_it_and_no_others() {
     assert!(denied(build.file_read(a.design, [21; 16], 0, 0, now)));
     // In its history too, only the message that asked it carries its file
     // record; the other one's file metadata stays hidden.
-    let seen = build.history(a.design, None, 12).unwrap();
-    let records: Vec<bool> = seen.rows.iter().map(|r| r.files.is_some()).collect();
-    assert_eq!(records.len(), 2);
-    let asked_row = seen
-        .rows
-        .iter()
-        .find(|r| r.files.is_some())
-        .expect("the mention's record");
-    assert_eq!(asked_row.files.as_deref(), Some(&asked[..]));
-    assert_eq!(records.iter().filter(|r| **r).count(), 1);
+    let seen = build.list(a.design).unwrap();
+    let records: Vec<_> = seen.iter().map(|m| m.files.as_deref()).collect();
+    assert_eq!(records, [Some(&asked[..]), None]);
     // History rows carry each record; a person reads both files.
     let page = jo.history(a.design, None, 12).unwrap();
     assert!(page.rows.iter().all(|r| r.files.is_some()));
@@ -1882,6 +1817,13 @@ fn a_bot_reads_the_files_of_the_message_that_mentions_it_and_no_others() {
 }
 
 // ---- Bots asking bots past the old 32 mentions -------------------------------
+
+fn with(extension: &Option<Vec<u8>>) -> Extra<'_> {
+    Extra {
+        extension: extension.as_deref(),
+        ..Extra::default()
+    }
+}
 
 /// The key of bot `n` that [`Atlas::many_bots`] registers.
 fn many_key(n: u16) -> SoftwareKey {
@@ -1968,23 +1910,16 @@ fn a_bots_reply_naming_more_than_32_bots_starts_each_once_across_both_records() 
     assert!(ids[32..].iter().all(|b| rest.contains(b)));
     let build = a.bot(BUILD);
     build
-        .send_extended(&raw, &meta, ext.as_deref(), Some([1; 16]), None, None, 1)
+        .send(&raw, &meta, with(&ext), &Reply::to(1), None, 1)
         .unwrap();
     let bots_rows = |k: &SoftwareKey| -> Vec<(u64, Option<Id>, bool)> {
         a.store
             .bot(&proof(a.group, k, Login::Bot))
             .unwrap()
-            .mentions_with(0, 12, true)
-            .unwrap()
+            .questions(0, 12, true)
             .iter()
-            .filter(|m| m.ask.is_some())
-            .map(|m| {
-                let root = m
-                    .ask
-                    .as_ref()
-                    .map(|x| Message::verify(&x.root).unwrap().0.id);
-                (m.cursor, root, m.allowed)
-            })
+            .filter(|m| m.root.is_some())
+            .map(|m| (m.cursor, m.root, m.allowed))
             .collect()
     };
     // Named by Jo's message, in either record: never again by Build.
@@ -2002,7 +1937,7 @@ fn a_bots_reply_naming_more_than_32_bots_starts_each_once_across_both_records() 
     // Notes names them all again, and Build: nothing new for anyone.
     let (raw, meta, ext) = extended(&a, &key(NOTES), a.jo, 3, all.clone(), Some(a.notes));
     a.bot(NOTES)
-        .send_extended(&raw, &meta, ext.as_deref(), Some([2; 16]), None, None, 1)
+        .send(&raw, &meta, with(&ext), &Reply::to(2), None, 1)
         .unwrap();
     for (_, k) in &others[32..] {
         assert_eq!(bots_rows(k).len(), 1);
@@ -2018,7 +1953,7 @@ fn a_bots_reply_naming_more_than_32_bots_starts_each_once_across_both_records() 
         a.store
             .bot(&proof(a.group, k, Login::Bot))
             .unwrap()
-            .send(&raw, &meta, Some([2; 16]), 1)
+            .reply(&raw, &meta, 2)
     };
     assert!(denied(answer(tk, *t, 4)));
     let (u, uk) = &others[33];

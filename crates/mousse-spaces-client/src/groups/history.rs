@@ -2,7 +2,7 @@
 //! retention floor. No page count stops a read early: a long history is
 //! read to its end, one page in memory at a time.
 use crate::{profile::Binding, Failure, Result};
-use spaces_client::{Client, History, Row};
+use spaces_client::{Client, History};
 use spaces_core::Id;
 
 const CANNOT_CHECK: Failure = Failure("cannot_check");
@@ -61,24 +61,10 @@ impl Back {
     }
 }
 
-/// The newest row of `channel` that `want` picks, read back to the floor.
-pub(crate) async fn find_back<P: Pages, T>(
-    p: &mut P,
-    channel: Id,
-    mut want: impl FnMut(&Row) -> Option<T>,
-) -> Result<Option<T>> {
-    let mut back = Back::new(channel);
-    while let Some(page) = back.next(p).await? {
-        if let Some(found) = page.rows.iter().find_map(&mut want) {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use spaces_client::Row;
     use spaces_core::wire::Message;
 
     /// The id of the message at `seq`.
@@ -161,9 +147,16 @@ pub(crate) mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(find_back(c, [3; 16], |r| {
-                (r.message.id == id(seq)).then_some(r.seq)
-            }))
+            .block_on(async {
+                let mut back = Back::new([3; 16]);
+                while let Some(page) = back.next(c).await? {
+                    let mut rows = page.rows.iter();
+                    if let Some(found) = rows.find(|r| r.message.id == id(seq)) {
+                        return Ok(Some(found.seq));
+                    }
+                }
+                Ok(None)
+            })
     }
 
     #[test]

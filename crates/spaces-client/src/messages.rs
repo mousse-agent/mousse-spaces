@@ -2,7 +2,8 @@
 //! IDs, changes, and the watch that tells of new and changed ones
 //! (`wire::messages`). Each is checked against what its writer signed.
 use crate::{
-    body, check_send_frame, count, live::Subscription, pack, random, Client, Draft, Error, Result,
+    body, check_send_frame, count, live::Subscription, pack, random, transport::Transport, Client,
+    Draft, Error, Result,
 };
 use spaces_core::{
     wire::{
@@ -14,11 +15,11 @@ use spaces_core::{
         files::MessageFiles,
         mentions,
         messages::{
-            self as wire, At, Content, Current, Get, Got, List, Listing, Partial, Place, Replies,
-            Watched, MAX_IDS,
+            self as wire, At, Content, Current, Get, Got, List, Listing, Partial, Place, Question,
+            Replies, Watched, MAX_IDS,
         },
         reactions::valid_emoji,
-        Hash, SpaceSigner,
+        Fields, Hash, SpaceSigner,
         Value::Uint,
         MESSAGE,
     },
@@ -83,7 +84,10 @@ pub struct Post {
     pub reactions: Vec<(String, Vec<Id>)>,
     pub replies: Option<Replies>,
     pub answer: Option<Answer>,
-    /// What a live event had no room for. [`Client::posts`] has it.
+    /// In a bot's message: the question it answers.
+    pub question: Option<Question>,
+    /// What a live event or a bot's page had no room for. [`Client::posts`]
+    /// has it.
     pub partial: Partial,
 }
 
@@ -97,7 +101,7 @@ impl Post {
         self.said.as_ref().ok()?.edited.map(|(version, _)| version)
     }
 
-    fn verify(group: Id, channel: Id, m: Current) -> Result<Self> {
+    pub(crate) fn verify(group: Id, channel: Id, m: Current) -> Result<Self> {
         let place = |raw: Option<Vec<u8>>, message: &_, digest| -> Result<_> {
             let context = raw.map(|raw| Context::verify(&raw, message, digest));
             let context = context.transpose()?;
@@ -222,6 +226,7 @@ impl Post {
             reactions: m.reactions,
             replies: m.replies,
             answer: answer.transpose()?,
+            question: m.question,
             partial: m.partial,
         })
     }
@@ -261,6 +266,140 @@ pub enum Outcome {
     Gone { message: Id, removed: bool },
 }
 
+impl Draft {
+    /// Bind what it replies to and the people it names.
+    pub(crate) fn within(
+        self,
+        parent: Option<Id>,
+        also: bool,
+        mut people: Vec<Id>,
+        everyone: Option<Everyone>,
+        key: &(impl SpaceSigner + ?Sized),
+    ) -> Result<Self> {
+        people.sort_unstable();
+        people.dedup();
+        let context = Context {
+            parent,
+            also,
+            people,
+            everyone,
+            ..Context::for_message(&self.signed)?
+        };
+        let context = match context.is_empty() {
+            true => None,
+            false => Some(context.signed_with(key)?),
+        };
+        Ok(Self { context, ..self })
+    }
+}
+
+/// Where messages are read: the connection of a device, or of a bot.
+pub(crate) trait Reader {
+    fn group(&self) -> Id;
+    async fn ask(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields>;
+}
+
+impl<K: SpaceSigner + ?Sized> Reader for Client<'_, K> {
+    fn group(&self) -> Id {
+        self.group
+    }
+    async fn ask(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
+        Client::ask(self, kind, body).await
+    }
+}
+
+/// A page of a list, with every message its replies answer.
+pub(crate) async fn page(on: &mut impl Reader, ask: &List) -> Result<Page> {
+    let page = Listing::decode(on.ask(wire::LIST, ask.encode()).await?)?;
+    let (group, channel) = (on.group(), ask.channel);
+    ensure(page.parent == ask.parent || matches!(ask.at, At::Around(_)))?;
+    let mut posts = Vec::with_capacity(page.messages.len());
+    for m in page.messages {
+        let post = Post::verify(group, channel, m)?;
+        ensure(post.parent == page.parent || (page.parent.is_none() && post.also))?;
+        posts.push(post);
+    }
+    let mut parents = Vec::with_capacity(page.parents.len());
+    for (id, parent) in page.parents {
+        let parent = parent
+            .map(|m| Post::verify(group, channel, m))
+            .transpose()?;
+        ensure(parent.as_ref().is_none_or(|p| p.id() == id))?;
+        parents.push((id, parent));
+    }
+    let mut missing: Vec<Id> = posts.iter().filter_map(|p| p.parent).collect();
+    missing.extend(page.parent);
+    missing.retain(|id| {
+        parents.iter().all(|(known, _)| known != id) && posts.iter().all(|p| p.id() != *id)
+    });
+    missing.sort_unstable();
+    missing.dedup();
+    for ids in missing.chunks(MAX_IDS) {
+        let (_, mut found) = by_id(on, channel, ids).await?;
+        for id in ids {
+            let at = found.iter().position(|p| p.id() == *id);
+            parents.push((*id, at.map(|at| found.swap_remove(at))));
+        }
+    }
+    Ok(Page {
+        parent: page.parent,
+        clock: page.clock,
+        head: page.head,
+        floor: page.floor,
+        from: page.from,
+        to: page.to,
+        older: page.older,
+        newer: page.newer,
+        read: page.read,
+        posts,
+        parents,
+    })
+}
+
+/// Messages by their IDs, as far as each fits, and the channel's clock before
+/// them.
+pub(crate) async fn by_id(
+    on: &mut impl Reader,
+    channel: Id,
+    ids: &[Id],
+) -> Result<(u64, Vec<Post>)> {
+    if ids.is_empty() || ids.len() > MAX_IDS {
+        return Err(Error::Limit);
+    }
+    let mut clock = None;
+    let mut posts = Vec::with_capacity(ids.len());
+    let mut left = ids;
+    loop {
+        let ask = Get {
+            channel,
+            messages: left.to_vec(),
+        };
+        let got = Got::decode(on.ask(wire::GET, ask.encode()).await?)?;
+        let clock = *clock.get_or_insert(got.clock);
+        for m in got.messages {
+            let at = left.iter().position(|id| *id == m.id);
+            left = &left[at.ok_or(Error::Invalid)? + 1..];
+            posts.push(Post::verify(on.group(), channel, m)?);
+        }
+        if !got.more || left.is_empty() {
+            return Ok((clock, posts));
+        }
+    }
+}
+
+/// The words of a message, read over `t` if they are long.
+pub(crate) async fn words(t: &mut Transport, post: &Post) -> Result<String> {
+    let Ok(said) = &post.said else {
+        return Err(Error::Gone);
+    };
+    match &said.text {
+        Text::Whole(text) => Ok(text.clone()),
+        Text::Long { length, sha256, .. } => {
+            body::read_whole(t, post.channel, post.id(), *length, *sha256).await
+        }
+    }
+}
+
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// An older server would show words that were changed or removed.
     fn whole_messages(&self) -> Result<()> {
@@ -275,81 +414,27 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Call it before the first try of the draft.
     pub fn in_context(
         &self,
-        mut draft: Draft,
+        draft: Draft,
         parent: Option<Id>,
         also: bool,
-        mut people: Vec<Id>,
+        people: Vec<Id>,
         everyone: Option<Everyone>,
     ) -> Result<Draft> {
-        people.sort_unstable();
-        people.dedup();
-        let context = Context {
-            parent,
-            also,
-            people,
-            everyone,
-            ..Context::for_message(&draft.signed)?
-        };
-        draft.context = match context.is_empty() {
-            true => None,
-            false => Some(context.signed_with(self.device)?),
-        };
-        Ok(draft)
+        draft.within(parent, also, people, everyone, self.device)
     }
 
     /// A page of a list. What the server had no room for is read too.
     pub async fn list(&mut self, ask: &List) -> Result<Page> {
         self.whole_messages()?;
-        let page = Listing::decode(self.ask(wire::LIST, ask.encode()).await?)?;
-        let (group, channel) = (self.group, ask.channel);
-        ensure(page.parent == ask.parent || matches!(ask.at, At::Around(_)))?;
-        let mut posts = Vec::with_capacity(page.messages.len());
-        for m in page.messages {
-            let post = Post::verify(group, channel, m)?;
-            ensure(post.parent == page.parent || (page.parent.is_none() && post.also))?;
-            posts.push(post);
-        }
-        let mut parents = Vec::with_capacity(page.parents.len());
-        for (id, parent) in page.parents {
-            let parent = parent
-                .map(|m| Post::verify(group, channel, m))
-                .transpose()?;
-            ensure(parent.as_ref().is_none_or(|p| p.id() == id))?;
-            parents.push((id, parent));
-        }
-        let mut missing: Vec<Id> = posts.iter().filter_map(|p| p.parent).collect();
-        missing.extend(page.parent);
-        missing.retain(|id| {
-            parents.iter().all(|(known, _)| known != id) && posts.iter().all(|p| p.id() != *id)
-        });
-        missing.sort_unstable();
-        missing.dedup();
-        for ids in missing.chunks(MAX_IDS) {
-            let (_, mut found) = self.get(channel, ids).await?;
-            for id in ids {
-                let at = found.iter().position(|p| p.id() == *id);
-                parents.push((*id, at.map(|at| found.swap_remove(at))));
-            }
-        }
-        for post in posts
+        let mut page = page(self, ask).await?;
+        for post in page
+            .posts
             .iter_mut()
-            .chain(parents.iter_mut().filter_map(|(_, p)| p.as_mut()))
+            .chain(page.parents.iter_mut().filter_map(|(_, p)| p.as_mut()))
         {
             self.complete(post).await?;
         }
-        Ok(Page {
-            parent: page.parent,
-            clock: page.clock,
-            head: page.head,
-            floor: page.floor,
-            from: page.from,
-            to: page.to,
-            older: page.older,
-            newer: page.newer,
-            read: page.read,
-            posts,
-            parents,
-        })
+        Ok(page)
     }
 
     /// Messages of `channel` by their IDs (1 to [`MAX_IDS`]), in the order
@@ -357,37 +442,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// longer kept, or never was in this channel.
     pub async fn posts(&mut self, channel: Id, ids: &[Id]) -> Result<(u64, Vec<Post>)> {
         self.whole_messages()?;
-        let (clock, mut posts) = self.get(channel, ids).await?;
+        let (clock, mut posts) = by_id(self, channel, ids).await?;
         for post in &mut posts {
             self.complete(post).await?;
         }
         Ok((clock, posts))
-    }
-
-    /// The same, as far as they fit.
-    async fn get(&mut self, channel: Id, ids: &[Id]) -> Result<(u64, Vec<Post>)> {
-        if ids.is_empty() || ids.len() > MAX_IDS {
-            return Err(Error::Limit);
-        }
-        let mut clock = None;
-        let mut posts = Vec::with_capacity(ids.len());
-        let mut left = ids;
-        loop {
-            let ask = Get {
-                channel,
-                messages: left.to_vec(),
-            };
-            let got = Got::decode(self.ask(wire::GET, ask.encode()).await?)?;
-            let clock = *clock.get_or_insert(got.clock);
-            for m in got.messages {
-                let at = left.iter().position(|id| *id == m.id);
-                left = &left[at.ok_or(Error::Invalid)? + 1..];
-                posts.push(Post::verify(self.group, channel, m)?);
-            }
-            if !got.more || left.is_empty() {
-                return Ok((clock, posts));
-            }
-        }
     }
 
     /// Read what a message is missing.
@@ -395,7 +454,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         let channel = post.channel;
         let chosen = post.answer.as_ref().and_then(|a| a.chosen);
         if let (true, Some(chosen)) = (post.partial.answer, chosen) {
-            let mut reply = self.get(channel, &[chosen.message]).await?.1.pop();
+            let mut reply = by_id(self, channel, &[chosen.message]).await?.1.pop();
             if let Some(reply) = &mut reply {
                 (reply.replies, reply.answer) = (None, None);
                 reply.partial.answer = false;
@@ -420,16 +479,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// The words of a message that are too long to come with it.
     pub async fn long_words(&mut self, post: &Post) -> Result<String> {
-        let Ok(said) = &post.said else {
-            return Err(Error::Gone);
-        };
-        match &said.text {
-            Text::Whole(text) => Ok(text.clone()),
-            Text::Long { length, sha256, .. } => {
-                let t = self.ready().await?;
-                body::read_whole(t, post.channel, post.id(), *length, *sha256).await
-            }
-        }
+        words(self.ready().await?, post).await
     }
 
     /// Change a message: sign its new `state` as the change `id` of the time
@@ -625,6 +675,7 @@ mod tests {
             reactions: Vec::new(),
             replies: None,
             answer: None,
+            question: None,
             partial: Partial::default(),
         };
         let read = |m: Current| Post::verify(group, channel, m);

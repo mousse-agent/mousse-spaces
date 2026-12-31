@@ -1,8 +1,8 @@
 //! The listener owns challenges and creator provisioning. No remote path
 //! accepts an acting member id, a local key file, or an arbitrary store command.
 use crate::{
-    apply::new_key, files, random_id, Connection, Created, Error, Id, NameRule, Principal,
-    ReadPlace, Receipt, Result, Service, Session,
+    apply::new_key, bots::Question, files, random_id, Connection, Created, Error, Id, NameRule,
+    Principal, ReadPlace, Receipt, Result, Service, Session,
 };
 use rusqlite::{
     params, OptionalExtension,
@@ -10,8 +10,8 @@ use rusqlite::{
 };
 use spaces_core::{
     wire::{
-        directory, identity::Records, messages, Action, Login, Message, Mutation, Pending,
-        PendingState, Proof, MAX,
+        bots::Reply, directory, identity::Records, messages, Action, Login, Message, Mutation,
+        Pending, PendingState, Proof, MAX,
     },
     Command,
     Error::*,
@@ -896,8 +896,7 @@ impl RemoteSession<'_> {
         extra: Extra<'_>,
         now: u64,
     ) -> Result<Ack> {
-        self.0
-            .send_records(signed, meta, extra, None, None, None, now)
+        self.0.send_records(signed, meta, extra, now)
     }
     /// See [`Session::body_read`].
     pub fn body_read(
@@ -1053,17 +1052,6 @@ impl RemoteSession<'_> {
     /// A bot's `answer` right at the current revision. Members only.
     pub fn answer_right(&self, bot: Id) -> Result<spaces_core::wire::roles::RightRead> {
         self.0.answer_right(bot)
-    }
-
-    /// Send, naming the mention a bot's reply answers (see `Session::send_reply`).
-    pub fn send_reply(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        reply_to: Option<Id>,
-        now: u64,
-    ) -> Result<Ack> {
-        self.0.send_reply(signed, meta, reply_to, now)
     }
 
     pub fn channel_roster(
@@ -1438,77 +1426,22 @@ impl Session<'_> {
     }
 
     pub fn send_with(&self, signed: &[u8], meta: Option<&[u8]>, now: u64) -> Result<Ack> {
-        self.send_reply(signed, meta, None, now)
+        self.send_records(signed, meta, Extra::default(), now)
     }
 
-    /// Send, naming the mention a bot's reply answers. A bot's reply commits
-    /// only if that mention's author may ask it now, checked in the
-    /// committing transaction; a missing right denies. In a Group whose
-    /// genesis names a keeper, that right must also be confirmed at the
-    /// server's verified head, and with no [`crate::Answers`] it is not
-    /// (see [`Self::send_reply_answered`]).
-    pub fn send_reply(
+    /// A person's send, with everything it can carry. A retry with the same
+    /// records answers the first receipt, any other is `id_conflict`.
+    pub fn send_records(
         &self,
         signed: &[u8],
         meta: Option<&[u8]>,
-        reply_to: Option<Id>,
+        extra: Extra<'_>,
         now: u64,
     ) -> Result<Ack> {
-        self.send_reply_full(signed, meta, reply_to, None, None, now)
+        self.take(signed, meta, extra, None, now)
     }
 
-    /// [`Self::send_reply`], with the server's confirmed rights (its gate)
-    /// asked inside the committing transaction.
-    pub fn send_reply_answered(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        reply_to: Option<Id>,
-        answers: Option<&mut dyn crate::Answers>,
-        now: u64,
-    ) -> Result<Ack> {
-        self.send_reply_full(signed, meta, reply_to, answers, None, now)
-    }
-
-    /// [`Self::send_reply`] with the owner's answer authorization a personal
-    /// bot's reply needs (`wire::answer`, PENDING REVIEW).
-    pub fn send_authorized(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        reply_to: Option<Id>,
-        authorization: Option<&[u8]>,
-        now: u64,
-    ) -> Result<Ack> {
-        self.send_reply_full(signed, meta, reply_to, None, authorization, now)
-    }
-
-    /// A bot reply with both: the server's confirmed rights for a Group bot
-    /// (`answers`) and its owner's authorization for a personal bot.
-    #[allow(clippy::too_many_arguments)]
-    pub fn send_reply_full(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        reply_to: Option<Id>,
-        answers: Option<&mut dyn crate::Answers>,
-        authorization: Option<&[u8]>,
-        now: u64,
-    ) -> Result<Ack> {
-        self.send_records(
-            signed,
-            meta,
-            Extra::default(),
-            reply_to,
-            answers,
-            authorization,
-            now,
-        )
-    }
-
-    /// A send with the mentions extension (`wire::mentions`, Stage W): the
-    /// mentions beyond the annotation's, bound to it. The server accepts one
-    /// only from a connection that declared `unbounded-v1`.
+    /// [`Self::send_records`] with the mentions extension.
     pub fn send_extended(
         &self,
         signed: &[u8],
@@ -1520,20 +1453,47 @@ impl Session<'_> {
             extension,
             ..Extra::default()
         };
-        self.send_records(signed, meta, extra, None, None, None, now)
+        self.send_records(signed, meta, extra, now)
     }
 
-    /// Any send, with everything it can carry. A retry with the same records
-    /// answers the first receipt, any other is `id_conflict`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn send_records(
+    /// [`Self::send_records`] with files (`files-v1`): the signed file record
+    /// and the upload IDs in record order. The message commits only when every
+    /// upload is complete and matches its entry; else nothing does.
+    pub fn send_files(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        let extra = Extra {
+            files: Some((record, uploads)),
+            ..Extra::default()
+        };
+        self.send_records(signed, meta, extra, now)
+    }
+
+    /// A bot's reply ([`crate::BotSession::send`]).
+    pub fn send_reply(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        extra: Extra<'_>,
+        reply: &Reply,
+        rights: Option<&mut dyn crate::Answers>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.take(signed, Some(meta), extra, Some((reply, rights)), now)
+    }
+
+    /// Take a message, a person's or a bot's reply.
+    fn take(
         &self,
         signed: &[u8],
         meta: Option<&[u8]>,
         extra: Extra<'_>,
-        reply_to: Option<Id>,
-        answers: Option<&mut dyn crate::Answers>,
-        authorization: Option<&[u8]>,
+        reply: Option<(&Reply, Option<&mut dyn crate::Answers>)>,
         now: u64,
     ) -> Result<Ack> {
         let records = Records::of(
@@ -1633,21 +1593,16 @@ impl Session<'_> {
             // after a retry of an already committed message has been answered.
             // Bots never post in an admins-only channel.
             crate::channel_prefs::check_post(db, &actor, m.channel)?;
-            // A bot's reply invokes the bots it names under this root.
-            let mut root = None;
-            if let Principal::Bot(me) = actor {
-                root = Some(crate::rights::check_reply(
-                    db,
-                    self.group,
-                    me,
-                    m.channel,
-                    reply_to,
-                    answers,
-                    authorization,
-                    now,
-                )?);
-            }
             let parent = context.as_ref().and_then(|c| c.parent);
+            let question = match (&actor, reply) {
+                (Principal::Bot(me), Some((reply, rights))) => {
+                    let q = Question::to_answer(db, *me, m.channel, parent, reply, now)?;
+                    crate::rights::check_reply(db, self.group, &q, reply, rights, now)?;
+                    Some((q, reply.version))
+                }
+                (Principal::Bot(_), None) => return Err(Denied.into()),
+                _ => None,
+            };
             if let Some(parent) = parent {
                 crate::current::check_parent(db, m.channel, parent)?;
             }
@@ -1656,18 +1611,6 @@ impl Session<'_> {
             }
             if let Some(x) = &extension {
                 crate::bots::check_mentions(db, m.channel, &x.mentions)?;
-            }
-            // A bot that this reply starts must be able to read it: its feed
-            // row, with the root, fits one reply page.
-            if let (Principal::Bot(me), Some(root)) = (&actor, root) {
-                let targets = annotation
-                    .iter()
-                    .flat_map(|a| &a.mentions)
-                    .chain(extension.iter().flat_map(|x| &x.mentions));
-                let bytes = signed.len()
-                    + meta.map_or(0, <[u8]>::len)
-                    + extra.extension.map_or(0, <[u8]>::len);
-                crate::bots::check_row(db, root, *me, targets, bytes)?;
             }
             // A backward clock adjustment cannot invalidate an authorized retry.
             if m.created > now.saturating_add(120_000) {
@@ -1695,11 +1638,32 @@ impl Session<'_> {
                     context.as_ref().is_some_and(|c| c.also)
                 ],
             )?;
+            let ack = Ack {
+                id: m.id,
+                seq: counter(seq)?,
+                committed: now,
+            };
             if let (Some(a), Some(raw)) = (&annotation, meta) {
-                crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?, root)?;
+                db.execute(
+                    "INSERT INTO message_meta VALUES(?,?,?)",
+                    params![m.id, a.bot, raw],
+                )?;
             }
-            if let (Some(x), Some(raw)) = (&extension, extra.extension) {
-                crate::bots::record_extension(db, x, raw, &actor, root)?;
+            if let Some(raw) = extra.extension {
+                db.execute(
+                    "INSERT INTO message_mentions VALUES(?,?)",
+                    params![m.id, raw],
+                )?;
+            }
+            // A bot's reply starts the bots it names under the same root.
+            let root = question.as_ref().map_or(m.id, |(q, _)| q.root);
+            let named = annotation.iter().map(|a| &a.mentions);
+            for bots in named.chain(extension.iter().map(|x| &x.mentions)) {
+                crate::bots::ask(db, m.id, bots, root, bot)?;
+            }
+            if let Some((question, version)) = question {
+                question.answered(db, m.id, version)?;
+                crate::bots::keep_receipt(db, question.bot, digest, &ack)?;
             }
             if let Some(raw) = extra.context {
                 db.execute(
@@ -1734,32 +1698,8 @@ impl Session<'_> {
                     crate::read_state::follow(db, member, m.channel, parent, seq)?;
                 }
             }
-            Ok(Ack {
-                id: m.id,
-                seq: counter(seq)?,
-                committed: now,
-            })
+            Ok(ack)
         })
-    }
-
-    /// A person's send with files (`files-v1`): the signed file record and
-    /// the upload IDs in record order. The message commits only when every
-    /// upload is complete and matches its entry; else nothing does. A retry
-    /// with the same message and the same record answers the first receipt;
-    /// with another record (or none) it is `id_conflict`.
-    pub fn send_files(
-        &self,
-        signed: &[u8],
-        meta: Option<&[u8]>,
-        record: &[u8],
-        uploads: &[Id],
-        now: u64,
-    ) -> Result<Ack> {
-        let extra = Extra {
-            files: Some((record, uploads)),
-            ..Extra::default()
-        };
-        self.send_records(signed, meta, extra, None, None, None, now)
     }
 
     pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {

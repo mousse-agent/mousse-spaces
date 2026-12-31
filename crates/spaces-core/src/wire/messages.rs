@@ -67,6 +67,14 @@ pub struct Answer {
     pub reply: Option<Box<Current>>,
 }
 
+/// What a bot's message answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub message: Id,
+    /// The question's words were others when the bot read them.
+    pub changed: bool,
+}
+
 /// What a reply had no room for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Partial {
@@ -94,6 +102,7 @@ pub struct Current {
     pub reactions: Vec<(String, Vec<Id>)>,
     pub replies: Option<Replies>,
     pub answer: Option<Answer>,
+    pub question: Option<Question>,
     pub partial: Partial,
 }
 
@@ -153,7 +162,7 @@ impl Current {
                 .as_ref()
                 .map_or(0, |r| 64 + 40 * r.writers.len())
             + answer
-            + 128
+            + 160
     }
 
     /// Leave out what makes it larger than `room`: first who reacted, then
@@ -234,6 +243,10 @@ impl Current {
         }
         put(&mut fields, 20, self.partial.reactions);
         put(&mut fields, 21, self.partial.answer);
+        if let Some(q) = &self.question {
+            fields.push((22, bytes(&q.message)));
+            put(&mut fields, 23, q.changed);
+        }
         Map(fields)
     }
 
@@ -326,6 +339,11 @@ impl Current {
             reactions,
             replies,
             answer,
+            question: match (optional_id(&mut f, 22)?, set(&mut f, 23)?) {
+                (Some(message), changed) => Some(Question { message, changed }),
+                (None, false) => None,
+                (None, true) => return Err(Invalid),
+            },
             partial: Partial {
                 reactions: set(&mut f, 20)?,
                 answer: set(&mut f, 21)?,
@@ -815,6 +833,10 @@ mod tests {
             ],
             replies: None,
             answer: None,
+            question: Some(Question {
+                message: [6; 16],
+                changed: true,
+            }),
             partial: Partial::default(),
         }
     }

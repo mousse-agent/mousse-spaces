@@ -403,8 +403,6 @@ pub(crate) struct Features {
     /// Resumable watch negotiation (optional cursors, revision/read baselines,
     /// `reset_required`, and channel visibility diffs).
     pub(crate) watch_resume: bool,
-    /// The client reads `allowed` (field 7) on bot mention rows.
-    pub(crate) roles: bool,
     /// PENDING architecture review (D7): the client reads a bot's signed
     /// kind (roster bot key 7, `right.read` key 8).
     pub(crate) personal: bool,
@@ -830,6 +828,11 @@ fn failure(
         // Files (`files-v1`): a request to fix, or an upload or message gone.
         Some(Error::Request) => ("invalid_request", 0),
         Some(Error::Gone) => ("gone", 0),
+        // What a bot answers has other words by now, or is gone, or it
+        // answered already.
+        Some(Error::QuestionChanged) => ("question_changed", 0),
+        Some(Error::QuestionRemoved) => ("question_removed", 0),
+        Some(Error::QuestionAnswered) => ("question_answered", 0),
         // A device sealed to an epoch it no longer reads (sealed abilities).
         Some(Error::UpdateRequired) => ("update_required", 0),
         // Preserve policy outcomes such as a valid invite reaching capacity.
@@ -1088,9 +1091,6 @@ impl Engine {
                         watch_resume: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_WATCH_RESUME)),
-                        roles: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_ROLES)),
                         personal: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PERSONAL)),

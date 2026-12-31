@@ -214,11 +214,9 @@ was reclaimed), `storage_unavailable` (the disk is full or failing), `id_conflic
 - Format floor: the first stored file record raises the Group file's format floor (#152's mechanism; files took
   floor 2, the next value after W), so an older server build never serves a message without its files.
 - Wire feature `files-v1`. Commands `file.begin`, `file.part`, `file.read`; `send` body gains field 3: the signed file
-  record, and field 4: the upload IDs in record order. History rows carry the record in field 7 and bot
-  `mentions` rows in field 10, only to connections with `files-v1`; bot history carries it only on messages that
-  mention that bot (D10). Those numbers follow the fields already taken: history row 5 (W mentions extension) and
-  6 (long body); `mentions` row 7 (`roles_ok`), 8 (W mentions extension) and 9 (the bot-asks root message). Live
-  events carry no file record.
+  record, and field 4: the upload IDs in record order. History rows carry the record in field 7, only to
+  connections with `files-v1`; a bot gets it only on messages that mention it (D10). That number follows the
+  fields already taken: 5 (W mentions extension) and 6 (long body). Live events carry no file record.
 - Backpressure: each `file.part` reply carries the bytes stored; the server reads the next frame only after
   storing the last, so a slow disk slows the sender instead of growing memory.
 - Store (D3): `file_uploads` (one row per upload: member, device, channel, sha256, size, name, type, bytes received,

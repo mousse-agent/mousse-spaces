@@ -282,7 +282,7 @@ impl Session<'_> {
             // A bot gets the files of the message that asked it, and no others.
             if let Principal::Bot(bot) = actor {
                 let asked: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM mentions WHERE message=? AND bot=?)",
+                    "SELECT EXISTS(SELECT 1 FROM mentions WHERE message=? AND bot=? AND NOT dropped)",
                     params![message, bot],
                     |r| r.get(0),
                 )?;
@@ -426,7 +426,7 @@ pub(crate) fn readable(alias: &str, actor: &Principal) -> String {
         Principal::Person { .. } => "true".into(),
         Principal::Bot(bot) => format!(
             "EXISTS(SELECT 1 FROM mentions WHERE mentions.message={alias}.id
-                AND mentions.bot=x'{}')",
+                AND mentions.bot=x'{}' AND NOT mentions.dropped)",
             hex::encode(bot)
         ),
     }

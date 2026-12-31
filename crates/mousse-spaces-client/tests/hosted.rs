@@ -1277,7 +1277,9 @@ async fn hosted_bot_lifecycle_and_reauth() {
         "botId": bot_id,
         "opId": "rep-unasked",
         "channelId": channel,
-        "text": "nobody asked"
+        "text": "nobody asked",
+        "replyTo": "11".repeat(16),
+        "version": "0"
     });
     assert_eq!(
         p.call("groups.bots.reply", &unasked).1["error"],
@@ -1318,7 +1320,8 @@ async fn hosted_bot_lifecycle_and_reauth() {
             "opId": "rep-1",
             "channelId": channel,
             "text": "hi from hosted bot",
-            "replyTo": ask_id
+            "replyTo": ask_id,
+            "version": "0"
         }),
     );
     assert_eq!(replied["result"]["sequence"], "2", "{replied}");
@@ -1365,7 +1368,8 @@ async fn hosted_bot_lifecycle_and_reauth() {
             "opId": "rep-denied",
             "channelId": channel,
             "text": "should be denied",
-            "replyTo": ask_id
+            "replyTo": ask_id,
+            "version": "0"
         }),
     );
     assert_eq!(denied_reply["error"], "access_denied", "{denied_reply}");
