@@ -7,16 +7,14 @@
 //! limits is sorted by bot without repeats.
 //!
 //! - `bot.limits.set`, a signed command ([`super::Action::SetBotLimits`]):
-//!   `{1: expected limits version, 2: [limit, ...]}`, at most
-//!   [`MAX_LIMITS`] limits. Personal: it takes no Group revision and the
+//!   `{1: expected limits version, 2: [limit, ...]}`. The store refuses
+//!   more than [`MAX_LIMITS`] limits or listed bots as `limit`; the frame
+//!   bounds what is read. Personal: it takes no Group revision and the
 //!   reply is `{1: limits version}`.
 //! - `bot.limits.read`: request `{}`, reply `{1: limits version, 2: [limit,
 //!   ...]}` with the limits of the caller's own bots. Devices only.
 use super::{bytes, count, ensure, pack, Fields, Invalid, Result, Value::*};
-use crate::{
-    rights::{BotLimit, MAX_LIMITS},
-    Id,
-};
+use crate::{rights::BotLimit, Id};
 
 pub const READ: &str = "bot.limits.read";
 
@@ -46,11 +44,11 @@ pub(super) fn value(limits: &[BotLimit]) -> super::Value {
     )
 }
 
-/// Field `field` as limits: at most `most` of them, each as the module
-/// documents.
-pub(super) fn read(f: &mut Fields, field: u64, most: usize) -> Result<Vec<BotLimit>> {
+/// Field `field` as limits, each as the module documents. How many is
+/// bounded by the frame; the store refuses more than
+/// [`crate::rights::MAX_LIMITS`].
+pub(super) fn read(f: &mut Fields, field: u64) -> Result<Vec<BotLimit>> {
     let values = f.array(field)?;
-    ensure(values.len() <= most)?;
     let mut limits: Vec<BotLimit> = Vec::with_capacity(values.len());
     for value in values {
         let Array(pair) = value else {
@@ -61,7 +59,6 @@ pub(super) fn read(f: &mut Fields, field: u64, most: usize) -> Result<Vec<BotLim
         };
         let bot = id(bot)?;
         ensure(limits.last().is_none_or(|last| last.bot < bot))?;
-        ensure(listed.len() <= MAX_LIMITS)?;
         let mut may_ask: Vec<Id> = Vec::with_capacity(listed.len());
         for listed in listed {
             let listed = id(listed)?;
@@ -93,7 +90,7 @@ impl BotLimits {
     /// [`Self::decode`] of a reply already read into fields.
     pub fn from_fields(mut f: Fields) -> Result<Self> {
         let version = count(&mut f, 1)?;
-        let limits = read(&mut f, 2, usize::MAX)?;
+        let limits = read(&mut f, 2)?;
         f.finish()?;
         Ok(Self { version, limits })
     }

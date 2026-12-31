@@ -1342,7 +1342,7 @@ impl Action {
             "role.remove" => Self::RemoveRole(p.fixed(1)?),
             "bot.limits.set" => Self::SetBotLimits {
                 expected: count(&mut p, 1)?,
-                limits: bot_limits::read(&mut p, 2, crate::rights::MAX_LIMITS)?,
+                limits: bot_limits::read(&mut p, 2)?,
             },
             "personal.rights.version" => Self::PersonalRightsVersion {
                 bot: p.fixed(1)?,
