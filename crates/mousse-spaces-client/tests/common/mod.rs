@@ -116,6 +116,19 @@ impl Loopback {
         self.run(server.without_guarded_echo())
     }
 
+    /// [`Self::serve`] as a server from before bot limits: no
+    /// `bot-limits-v1` echo.
+    #[allow(dead_code)]
+    pub async fn serve_without_bot_limits(
+        &self,
+        addr: SocketAddr,
+        store: Service,
+        creator: PublicKey,
+    ) -> Running {
+        let server = self.bind(addr, store, Some(creator)).await;
+        self.run(server.without_bot_limits_echo())
+    }
+
     /// Serve at `addr` with a known creator.
     pub async fn serve(&self, addr: SocketAddr, store: Service, creator: PublicKey) -> Running {
         self.run(self.bind(addr, store, Some(creator)).await)
@@ -170,6 +183,17 @@ pub async fn serve_legacy(store: Service) -> Running {
         .bind(ANY_PORT, store, Some(key(2).public_key()))
         .await
         .without_unbounded_echo();
+    loopback.run(server)
+}
+
+/// [`serve`] as a server from before bot limits: no `bot-limits-v1` echo.
+#[allow(dead_code)]
+pub async fn serve_without_bot_limits(store: Service) -> Running {
+    let loopback = Loopback::new();
+    let server = loopback
+        .bind(ANY_PORT, store, Some(key(2).public_key()))
+        .await
+        .without_bot_limits_echo();
     loopback.run(server)
 }
 

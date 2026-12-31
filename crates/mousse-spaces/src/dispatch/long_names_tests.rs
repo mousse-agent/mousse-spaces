@@ -115,6 +115,7 @@ fn fixture_with(extra: u8) -> Fixture {
         unbounded: false,
         parts: true,
         guarded: true,
+        bot_limits: true,
     };
     Fixture {
         _dir: dir,

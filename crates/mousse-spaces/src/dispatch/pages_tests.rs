@@ -76,6 +76,7 @@ fn fixture(bots: u16) -> Fixture {
         unbounded: false,
         parts: true,
         guarded: true,
+        bot_limits: true,
     };
     Fixture {
         _dir: dir,
@@ -340,6 +341,7 @@ fn role_fixture(n: u8) -> Fixture {
         unbounded: false,
         parts: true,
         guarded: true,
+        bot_limits: true,
     };
     Fixture {
         _dir: dir,

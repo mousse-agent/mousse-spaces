@@ -1279,6 +1279,7 @@ mod tests {
             unbounded: false,
             parts: true,
             guarded: true,
+            bot_limits: true,
         })
     }
 

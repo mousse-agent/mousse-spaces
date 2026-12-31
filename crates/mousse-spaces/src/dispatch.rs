@@ -46,6 +46,9 @@ pub(crate) struct Engine {
     /// Echo `guarded-send-v1`. On for every server; only tests turn it off,
     /// to act as a server from before it.
     pub guarded: bool,
+    /// Echo `bot-limits-v1` and serve `bot.limits.read`. On for every
+    /// server; only tests turn it off, to act as a server from before it.
+    pub bot_limits: bool,
 }
 pub(crate) enum Backend {
     /// Self-hosted: a provisioned or paired creator key; never accepts a
@@ -1207,9 +1210,11 @@ impl Engine {
                 if self.guarded {
                     echoed.push(Text(wire::FEATURE_GUARDED_SEND.into()));
                 }
-                // Always: `bot.limits.set` and `bot.limits.read` are served
-                // (no client declares it).
-                echoed.push(Text(wire::FEATURE_BOT_LIMITS.into()));
+                // `bot.limits.set` and `bot.limits.read` are served (no
+                // client declares it).
+                if self.bot_limits {
+                    echoed.push(Text(wire::FEATURE_BOT_LIMITS.into()));
+                }
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
@@ -1568,7 +1573,7 @@ impl Engine {
                         }
                     },
                     // Only the caller's own bots' limits, and only to a device.
-                    wire::bot_limits::READ => {
+                    wire::bot_limits::READ if self.bot_limits => {
                         Fields::decode(&r.body)?.finish()?;
                         let (version, limits) = session.bot_limits()?;
                         let body = wire::bot_limits::BotLimits { version, limits }.encode();

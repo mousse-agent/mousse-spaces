@@ -59,6 +59,7 @@ impl Harness {
             unbounded: false,
             parts: true,
             guarded: true,
+            bot_limits: true,
         };
         Self {
             _dir: dir,

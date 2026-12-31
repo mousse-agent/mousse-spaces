@@ -74,6 +74,7 @@ fn fixture() -> Fixture {
         unbounded: true,
         parts: true,
         guarded: true,
+        bot_limits: true,
     };
     Fixture {
         _dir: dir,
