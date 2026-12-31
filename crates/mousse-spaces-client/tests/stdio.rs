@@ -290,7 +290,8 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     let opened = p.call("groups.open", &target);
     assert_eq!(
         opened["result"]["messages"],
-        json!([{"messageId":message,"sequence":"1","memberId":hex::encode(guest),"text":"first"}])
+        json!([{"messageId":message,"sequence":"1","memberId":hex::encode(guest),"text":"first",
+            "created":page.rows[0].message.created,"committed":page.rows[0].committed}])
     );
     assert_eq!(
         p.call("groups.channels.info", &target)["result"]["unread"],
@@ -7026,7 +7027,7 @@ async fn a_record_that_disagrees_with_the_message_names_nothing() {
     let put = |name: &str, channel: [u8; 16], record: &[u8], seq: Option<i64>| {
         database(dir)
             .execute(
-                "INSERT INTO drafts VALUES(?,?,?,?,?)",
+                "INSERT INTO drafts(scope,client_id,channel,record,seq) VALUES(?,?,?,?,?)",
                 rusqlite::params![handle.as_str().unwrap(), name, channel, record, seq],
             )
             .unwrap();
@@ -7040,7 +7041,7 @@ async fn a_record_that_disagrees_with_the_message_names_nothing() {
     // The same ID under another handle, as after leaving and joining again with a new key.
     database(dir)
         .execute(
-            "INSERT INTO drafts VALUES('left','again',?,?,NULL)",
+            "INSERT INTO drafts(scope,client_id,channel,record,seq) VALUES('left','again',?,?,NULL)",
             rusqlite::params![general, forged(3, [6; 32]).outline()],
         )
         .unwrap();

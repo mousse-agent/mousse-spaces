@@ -26,7 +26,7 @@ mod genesis;
 mod hosted;
 mod join;
 mod servers;
-pub(crate) use files::FileChecks;
+pub(crate) use files::{has_column, FileChecks};
 pub use join::preview_hosted_join;
 #[cfg(test)]
 mod abilities_live;
@@ -600,6 +600,8 @@ fn message_json(
         "messageId": hex::encode(row.message.id),
         "sequence": row.seq.to_string(),
         "memberId": hex::encode(row.message.member),
+        "created": row.message.created,
+        "committed": row.committed,
         "text": text.as_deref().unwrap_or(&row.message.text)
     });
     if let Some(token) = sent {
