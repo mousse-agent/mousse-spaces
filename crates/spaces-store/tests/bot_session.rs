@@ -2166,8 +2166,7 @@ fn a_guarded_send_of_a_person_commits_only_at_the_revision_it_names() {
     let (raw, meta) = a.signed(a.message(JO, a.design, 7), JO, vec![], None);
     let id = Message::verify(&raw).unwrap().0.id;
     let jo = a.person(JO);
-    let guarded =
-        |rev| jo.send_guarded(&raw, meta.as_deref(), None, None, None, Some(rev), 1);
+    let guarded = |rev| jo.send_guarded(&raw, meta.as_deref(), None, None, None, Some(rev), 1);
     assert!(matches!(guarded(checked), Err(Policy(Stale))));
     assert_eq!(jo.sent(id).unwrap(), None);
     assert_eq!(a.revision(), now);
