@@ -201,7 +201,9 @@ impl Atlas {
     /// Jo's message `id` in General mentioning these bots.
     fn says(&self, id: u8, mentions: &[Id]) {
         let (raw, meta) = self.signed(JO, self.jo, id, mentions, None);
-        self.person(JO).send_with(&raw, Some(&meta), 1).unwrap();
+        self.person(JO)
+            .send_with(&raw, Some(meta.as_slice()), 1)
+            .unwrap();
     }
     /// Bot key `n` (Jo's bot `bot`) answers message `to` as message `id`,
     /// naming these bots.
@@ -401,7 +403,7 @@ fn a_limit_holds_for_bots_named_only_in_the_mentions_extension() {
         .signed_with(&key(BUILD))
         .unwrap();
     a.bot(BUILD)
-        .send_extended(&raw, &meta, Some(&ext), Some([1; 16]), None, None, 1)
+        .send_extended(&raw, &meta, Some(ext.as_slice()), Some([1; 16]), None, None, 1)
         .unwrap();
     for (id, k) in &others {
         let rows = a
