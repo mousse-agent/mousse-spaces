@@ -239,7 +239,28 @@ fn binding<'a>(groups: &'a [Binding], handle: &str) -> Result<&'a Binding> {
     groups.iter().find(|g| g.handle == handle).ok_or(DENIED)
 }
 
+/// A connection to a Group whose server has everything this app does.
+///
+/// Whatever writes connects here before it keeps or sends anything. An older
+/// server would take the first half of some actions and refuse the second: a
+/// file and not its message, an offer that its reader can't read.
 async fn connect<'a>(groups: &'a [Binding], handle: &str) -> Result<Client<'a, Binding>> {
+    let client = connect_to_any(groups, handle).await?;
+    up_to_date(&client)?;
+    Ok(client)
+}
+
+fn up_to_date(client: &Client<'_, Binding>) -> Result<()> {
+    if client.supports_changes() {
+        Ok(())
+    } else {
+        Err(spaces_client::Error::ServerUpdateRequired.into())
+    }
+}
+
+/// [`connect`], to an older server too: only to look at the Group, to leave
+/// it, and to finish what is whole already.
+async fn connect_to_any<'a>(groups: &'a [Binding], handle: &str) -> Result<Client<'a, Binding>> {
     opened(login(binding(groups, handle)?).await?)
 }
 
@@ -608,7 +629,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::Info => {
             let req: Info = object(input)?;
             let group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
-            let mut client = connect(&profile.groups, &group_id).await?;
+            let mut client = connect_to_any(&profile.groups, &group_id).await?;
             let directory_view = client.group_directory().await?;
             let local = unread::Local::read(&profile.db, &group_id)?;
             let counts = unread::ask(&mut client, &local, &directory_view.channels).await?;
@@ -624,7 +645,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::ChannelInfo => {
             let req: Channel = object(input)?;
             let id = fixed(&req.channel_id)?;
-            let mut client = connect(&profile.groups, &req.group_id).await?;
+            let mut client = connect_to_any(&profile.groups, &req.group_id).await?;
             let info = client.channel_info(id).await?;
             let local = unread::Local::read(&profile.db, &req.group_id)?;
             let channel = std::slice::from_ref(&info.summary);

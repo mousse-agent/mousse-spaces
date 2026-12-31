@@ -3,8 +3,7 @@ mod common;
 #[cfg(unix)]
 use common::protect;
 use common::{
-    key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, serve_legacy, serve_relayed,
-    Loopback, Relay,
+    key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, serve_relayed, Loopback, Relay,
 };
 use serde_json::{json, Value};
 use spaces_client::{messages::Text, Trust};
@@ -9386,10 +9385,9 @@ async fn observing_a_personal_bots_calendar_compares_with_its_sealed_pin_only() 
     task.await.unwrap().unwrap();
 }
 
-/// One Group of key 3 on a server that echoes `unbounded-v1` or not.
+/// One Group of key 3.
 async fn mentions_group(
     dir: &Path,
-    unbounded: bool,
 ) -> (
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<std::io::Result<()>>,
@@ -9398,11 +9396,7 @@ async fn mentions_group(
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
-    let (e, stop, task) = if unbounded {
-        serve(store).await
-    } else {
-        serve_legacy(store).await
-    };
+    let (e, stop, task) = serve(store).await;
     provision(dir, &e, 9, &[(g.group, 3)]);
     (stop, task, hex::encode(g.general))
 }
@@ -9445,7 +9439,7 @@ async fn forty_mentions_send_once_and_every_reader_gets_one_merged_list() {
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (stop, task, general) = mentions_group(dir, true).await;
+    let (stop, task, general) = mentions_group(dir).await;
     tokio::task::block_in_place(|| {
         let mut p = Pipe::start(dir);
         p.hello();
@@ -9507,42 +9501,6 @@ async fn forty_mentions_send_once_and_every_reader_gets_one_merged_list() {
     task.await.unwrap().unwrap();
 }
 
-/// Against a server without the echo the watch says so, and a send over
-/// the old 32 is refused before anything is sent; 32 still go.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_old_server_gets_no_send_over_32_mentions() {
-    let profile = tempfile::tempdir().unwrap();
-    let dir = profile.path();
-    #[cfg(unix)]
-    protect(dir, 0o700);
-    let (stop, task, general) = mentions_group(dir, false).await;
-    tokio::task::block_in_place(|| {
-        let mut p = Pipe::start(dir);
-        p.hello();
-        let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-        let bots = register_bots(&mut p, &handle, 33);
-        let watch = json!({"groupId":handle,"channelIds":[general],"limits":true});
-        let ack = p.call("groups.watch", &watch);
-        assert_eq!(
-            ack["result"]["limits"],
-            json!({"unbounded":false,"longBody":true}),
-            "{ack}"
-        );
-        let send = json!({"groupId":handle,"channelId":general,"clientMessageId":"too-many",
-            "text":"Too many","mentions":bots});
-        let (refused, _) = call_watching(&mut p, "groups.send", &send);
-        assert_eq!(refused["error"], "update_required", "{refused}");
-        let send = json!({"groupId":handle,"channelId":general,"clientMessageId":"fine",
-            "text":"Fine","mentions":bots[..32]});
-        let (sent, _) = call_watching(&mut p, "groups.send", &send);
-        assert_eq!(sent["result"]["sequence"], "1", "{sent}");
-        p.0.stdin.take();
-        let _ = p.0.wait();
-    });
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-}
-
 /// `groups.watch` reports `limits` and `groups.changed` reason `capabilities`
 /// only to a parent that asked with `limits: true`. Strict readers (desktop's
 /// exact watch shape) break on any key they don't know, so a watch without the
@@ -9560,10 +9518,10 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     let g = atlas_with_jo(data.path());
     let server = Loopback::new();
     let store = || Service::open(data.path()).unwrap();
-    // First a server from before `unbounded-v1`.
-    let (e, stop, task) = server
-        .serve_legacy("127.0.0.1:0".parse().unwrap(), store(), key(2).public_key())
-        .await;
+    // First a server from before `parts-v1`.
+    let any = "127.0.0.1:0".parse().unwrap();
+    let older = mousse_spaces::Server::without_parts_echo;
+    let (e, stop, task) = server.serve_older(any, store(), older).await;
     let addr = e.address.loopback().unwrap();
     provision(plain_dir.path(), &e, 9, &[(g.group, 3)]);
     provision(asking_dir.path(), &e, 10, &[(g.group, 4)]);
@@ -9600,11 +9558,11 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     let (events, reply) = answer(&mut asking, "groups.watch", &asking_watch);
     assert_eq!(
         reply["result"]["limits"],
-        json!({"unbounded":false,"longBody":true})
+        json!({"unbounded":true,"longBody":false})
     );
     assert!(!capabilities(&events), "nothing changed yet");
 
-    // The same server comes back echoing `unbounded-v1`.
+    // The same server comes back echoing `parts-v1`.
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     let (_, stop, task) = server.serve(addr, store(), key(2).public_key()).await;

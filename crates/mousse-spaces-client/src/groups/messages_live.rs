@@ -676,3 +676,93 @@ async fn a_file_of_a_message_that_came_only_live_is_checked() {
     drop(watch);
     stopped(running).await;
 }
+
+/// Every row a database holds.
+fn rows(db: &rusqlite::Connection) -> Vec<String> {
+    let tables = "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name";
+    let mut tables = db.prepare(tables).unwrap();
+    let names = tables.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    let mut all = Vec::new();
+    for name in names.map(Result::unwrap) {
+        let mut rows = db.prepare(&format!("SELECT * FROM {name}")).unwrap();
+        let columns = rows.column_count();
+        let mut rows = rows.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let values = (0..columns).map(|n| row.get_ref(n).unwrap());
+            all.push(format!("{name} {:?}", values.collect::<Vec<_>>()));
+        }
+    }
+    all
+}
+
+/// Half of what a person does can't stay behind on a server that doesn't take
+/// the rest: a file without its message, an offer nobody can read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_from_before_the_update_is_only_looked_at_and_left() {
+    let room = Room::new();
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let store = Service::open(room.data.path()).unwrap();
+    let older = mousse_spaces::Server::before_changes;
+    let running = room.loopback.serve_older(any, store, older).await;
+    let mut mina = room.person(&running.0, MINA).await;
+    let mut jo = room.person(&running.0, JO).await;
+    let (group, channel) = (mina.handle.clone(), mina.general.clone());
+    let look = json!({"groupId": group}).to_string();
+    let list = mina.profile.request(Operation::List, "{}").await.unwrap();
+    assert_eq!(list["groups"][0]["name"], "Atlas");
+    let info = mina.profile.request(Operation::Info, &look).await.unwrap();
+    assert_eq!(info["revision"], "2");
+
+    let server = room.data.path().join("spaces");
+    let server = server.join(hex::encode(room.group)).join("space.sqlite");
+    let server = rusqlite::Connection::open(server).unwrap();
+    let before = (rows(&mina.profile.db), rows(&server));
+    let expected = json!({"groupId": group, "opId": "op", "expectedRevision": "2"});
+    let with = |more: Value| {
+        let mut input = expected.clone();
+        let more = more.as_object().unwrap().clone();
+        input.as_object_mut().unwrap().extend(more);
+        input
+    };
+    let writes = [
+        (
+            Operation::FilesBegin,
+            json!({"groupId": group, "channelId": channel, "name": "plan.txt",
+                "type": "text/plain", "size": "4", "sha256": hex::encode([1; 32])}),
+        ),
+        (
+            Operation::TransferOffer,
+            with(json!({"successorMemberId": room.jo})),
+        ),
+        (
+            Operation::Send,
+            json!({"groupId": group, "channelId": channel, "clientMessageId": "m",
+                "text": "Friday", "mentions": []}),
+        ),
+        (
+            Operation::ChannelCreate,
+            with(json!({"name": "Plans", "memberIds": [room.mina], "botIds": []})),
+        ),
+        (Operation::BotsRegister, with(json!({"name": "Notes"}))),
+        (
+            Operation::Permissions,
+            with(json!({"membersCanAddChannels": true, "membersCanInvite": true})),
+        ),
+    ];
+    for (op, input) in writes {
+        let answer = mina.profile.request(op, &input.to_string()).await;
+        let answer = answer.map_err(|e| e.code());
+        assert_eq!(answer, Err("server_update_required"), "{input}");
+    }
+    assert_eq!((rows(&mina.profile.db), rows(&server)), before);
+    let works = mina.profile.request(Operation::Features, &look).await;
+    assert_eq!(works.unwrap()["methods"], json!(["groups.features"]));
+
+    let leave = json!({"groupId": jo.handle, "opId": "bye", "expectedRevision": "2"}).to_string();
+    let left = jo.profile.request(Operation::Leave, &leave);
+    assert_eq!(left.await.unwrap()["revision"], "3");
+    let delete = json!({"groupId": group, "opId": "end", "expectedRevision": "3"}).to_string();
+    let gone = mina.profile.request(Operation::Delete, &delete);
+    gone.await.unwrap();
+    stopped(running).await;
+}

@@ -524,7 +524,10 @@ fn a_hosted_group_is_no_file_of_the_server_before_any_more() {
     drop(db);
     for (app, version) in [(now, version + 16), (BEFORE, version), (now, version % 16)] {
         let sql = format!("PRAGMA application_id={app}; PRAGMA user_version={version}");
-        Connection::open(&file).unwrap().execute_batch(&sql).unwrap();
+        Connection::open(&file)
+            .unwrap()
+            .execute_batch(&sql)
+            .unwrap();
         assert!(!opens(), "{app:x} {version}");
     }
 }

@@ -1,6 +1,6 @@
 //! Signed Group edits with a durable journal. A command is committed locally
 //! before it is sent. Only an explicit retry with the same opId resends it.
-use super::{connect, connect_anew, counter, fixed, object, Profile};
+use super::{connect, connect_anew, connect_to_any, counter, fixed, object, up_to_date, Profile};
 use crate::{
     profile::{Binding, Home},
     Failure, Result, DENIED, INVALID, STORAGE,
@@ -233,8 +233,16 @@ pub(super) async fn execute_with(
         keep_receipt(db, scope, op, receipt.id)?;
         return Ok(receipt);
     }
-    let mut client = connect(groups, scope).await?;
+    let mut client = connect_to_any(groups, scope).await?;
     let action = action.ok_or(STORAGE)?;
+    let leaves = match &action {
+        Action::RemoveMember(who) => *who == client.member(),
+        Action::DeleteGroup => true,
+        _ => false,
+    };
+    if !leaves {
+        up_to_date(&client)?;
+    }
     // Without a reviewed revision, sign at this session's own.
     // Asked in any case: a device without access saves nothing.
     let current = client.revision().await?;
@@ -1035,7 +1043,7 @@ pub(super) async fn depart(profile: &mut Profile, input: &str, delete: bool) -> 
     } else if delete {
         Some(Action::DeleteGroup)
     } else {
-        let client = connect(&profile.groups, &req.group_id).await?;
+        let client = connect_to_any(&profile.groups, &req.group_id).await?;
         let me = client.member();
         drop(client);
         Some(Action::RemoveMember(me))
