@@ -1,0 +1,262 @@
+//! `groups.bots.limits.read` and `groups.bots.limits.set` on a self-hosted
+//! server: offered in `groups.features` only where the server keeps bot
+//! limits, `unsupported` elsewhere; a set is journaled under its opId, so
+//! the same input answers as the first time and other input conflicts.
+mod common;
+
+use common::key;
+use mousse_spaces_client::{Enrollment, Id, Operation, Profile};
+use serde_json::{json, Value};
+use spaces_core::Command;
+use spaces_store::Service;
+
+const MINA: u8 = 3;
+const JO: u8 = 4;
+const BUILD: u8 = 20;
+const NOTES: u8 = 21;
+
+fn folder() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    root
+}
+
+async fn call(p: &mut Profile, op: &str, input: Value) -> Result<Value, String> {
+    let op: Operation = serde_json::from_value(json!(op)).unwrap();
+    p.request(op, &input.to_string())
+        .await
+        .map_err(|e| e.code().to_owned())
+}
+
+/// Atlas: Mina (owner) and Jo, with Jo's bots Build and Notes, in a store
+/// at `data`.
+struct Seeded {
+    group: Id,
+    build: String,
+    notes: String,
+}
+
+fn seed(data: &std::path::Path) -> Seeded {
+    let mut store = Service::open(data).unwrap();
+    let g = store.create(&key(MINA), [1; 16], "Atlas", "Mina").unwrap();
+    let owner = store.session(g.group, &key(MINA)).unwrap();
+    owner
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                key: key(JO).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap();
+    let jo = store.session(g.group, &key(JO)).unwrap();
+    let mut bot = |op: u8, rev, n: u8, name: &str| {
+        let id = jo
+            .apply(
+                [op; 16],
+                rev,
+                Command::RegisterBot {
+                    name: name.into(),
+                    key: key(n).public_key(),
+                },
+            )
+            .unwrap()
+            .id;
+        hex::encode(id)
+    };
+    let build = bot(3, 2, BUILD, "Build");
+    let notes = bot(4, 3, NOTES, "Notes");
+    Seeded {
+        group: g.group,
+        build,
+        notes,
+    }
+}
+
+async fn open(
+    root: &std::path::Path,
+    profile: Id,
+    endpoint: &spaces_client::Endpoint,
+    group: Id,
+    n: u8,
+) -> (Profile, Value) {
+    let enrolled = vec![Enrollment {
+        group,
+        signer: Box::new(key(n)),
+    }];
+    let mut p = Profile::open(root, profile, endpoint.clone(), enrolled).unwrap();
+    let handle = call(&mut p, "groups.list", json!({})).await.unwrap()["groups"][0]["groupId"]
+        .clone();
+    (p, handle)
+}
+
+#[tokio::test]
+async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
+    let data = folder();
+    let s = seed(data.path());
+    let running = common::serve(Service::open(data.path()).unwrap()).await;
+    let jo_root = folder();
+    let (mut jo, handle) = open(jo_root.path(), [8; 16], &running.0, s.group, JO).await;
+
+    let features = call(&mut jo, "groups.features", json!({"groupId":handle}))
+        .await
+        .unwrap();
+    let methods = features["methods"].as_array().unwrap();
+    for name in ["groups.bots.limits.read", "groups.bots.limits.set"] {
+        assert!(methods.contains(&json!(name)), "{features}");
+    }
+    let read = |p: &mut Profile| {
+        let handle = handle.clone();
+        async move {
+            call(p, "groups.bots.limits.read", json!({"groupId":handle}))
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        read(&mut jo).await,
+        json!({"groupId":handle,"version":"0","bots":[]})
+    );
+    let set = |op: &str, expected: &str, bots: Value| {
+        json!({"groupId":handle,"opId":op,"expectedVersion":expected,"bots":bots})
+    };
+    // Repeats are folded and the bot itself dropped.
+    let first = set(
+        "a",
+        "0",
+        json!([{"botId":s.build,"mayAsk":[s.notes,s.notes,s.build]}]),
+    );
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", first.clone()).await,
+        Ok(json!({"groupId":handle,"version":"1"}))
+    );
+    // Another set names only Notes and leaves Build's limit.
+    let second = set("b", "1", json!([{"botId":s.notes,"mayAsk":[]}]));
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", second).await.unwrap()["version"],
+        "2"
+    );
+    let mut bots = vec![
+        json!({"botId":s.build,"mayAsk":[s.notes]}),
+        json!({"botId":s.notes,"mayAsk":[]}),
+    ];
+    bots.sort_by_key(|b| b["botId"].as_str().unwrap().to_owned());
+    assert_eq!(
+        read(&mut jo).await,
+        json!({"groupId":handle,"version":"2","bots":bots})
+    );
+    // The first set again, as after a lost answer: its own version.
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", first).await.unwrap()["version"],
+        "1"
+    );
+    let status = call(
+        &mut jo,
+        "groups.commands.status",
+        json!({"groupId":handle,"opId":"a"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["result"]["version"], "1");
+    // The same opId with other input conflicts.
+    let other = set("a", "2", json!([{"botId":s.build,"mayAsk":[]}]));
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", other).await,
+        Err("id_conflict".into())
+    );
+    // A stale version is refused and frees its opId.
+    let stale = set("c", "0", json!([{"botId":s.build,"mayAsk":[]}]));
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", stale).await,
+        Err("stale_revision".into())
+    );
+    let fresh = set("c", "2", json!([{"botId":s.build,"mayAsk":[]}]));
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", fresh).await.unwrap()["version"],
+        "3"
+    );
+    // An ID that was never a bot here is invalid; more than 64 limits is
+    // `limit` before anything is sent.
+    let unknown = set(
+        "d",
+        "3",
+        json!([{"botId":s.build,"mayAsk":[hex::encode([0x99u8; 16])]}]),
+    );
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", unknown).await,
+        Err("invalid_request".into())
+    );
+    let many: Vec<Value> = (0..65u8)
+        .map(|n| json!({"botId":hex::encode([n; 16]),"mayAsk":[]}))
+        .collect();
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", set("e", "3", json!(many))).await,
+        Err("limit".into())
+    );
+    let twice = json!([{"botId":s.build,"mayAsk":[]},{"botId":s.build,"mayAsk":[]}]);
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", set("f", "3", twice)).await,
+        Err("invalid_request".into())
+    );
+
+    // Mina, the Group's owner, reads none of Jo's limits and sets none.
+    let mina_root = folder();
+    let (mut mina, mina_handle) =
+        open(mina_root.path(), [7; 16], &running.0, s.group, MINA).await;
+    assert_eq!(
+        call(
+            &mut mina,
+            "groups.bots.limits.read",
+            json!({"groupId":mina_handle})
+        )
+        .await,
+        Ok(json!({"groupId":mina_handle,"version":"0","bots":[]}))
+    );
+    let theirs = json!({"groupId":mina_handle,"opId":"m","expectedVersion":"0",
+        "bots":[{"botId":s.build,"mayAsk":[s.notes]}]});
+    assert_eq!(
+        call(&mut mina, "groups.bots.limits.set", theirs).await,
+        Err("access_denied".into())
+    );
+    assert_eq!(read(&mut jo).await["version"], "3");
+}
+
+#[tokio::test]
+async fn a_server_without_bot_limits_offers_neither_method() {
+    let data = folder();
+    let s = seed(data.path());
+    let running = common::serve_without_bot_limits(Service::open(data.path()).unwrap()).await;
+    let root = folder();
+    let (mut jo, handle) = open(root.path(), [8; 16], &running.0, s.group, JO).await;
+    let features = call(&mut jo, "groups.features", json!({"groupId":handle}))
+        .await
+        .unwrap();
+    let methods = features["methods"].as_array().unwrap();
+    assert!(!methods.contains(&json!("groups.bots.limits.read")));
+    assert!(!methods.contains(&json!("groups.bots.limits.set")));
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.read", json!({"groupId":handle})).await,
+        Err("unsupported".into())
+    );
+    let set = json!({"groupId":handle,"opId":"a","expectedVersion":"0",
+        "bots":[{"botId":s.build,"mayAsk":[]}]});
+    assert_eq!(
+        call(&mut jo, "groups.bots.limits.set", set).await,
+        Err("unsupported".into())
+    );
+    // Nothing was journaled: on a server that keeps limits the same opId
+    // would still be free.
+    assert_eq!(
+        call(
+            &mut jo,
+            "groups.commands.status",
+            json!({"groupId":handle,"opId":"a"})
+        )
+        .await,
+        Err("unknown_operation".into())
+    );
+}
