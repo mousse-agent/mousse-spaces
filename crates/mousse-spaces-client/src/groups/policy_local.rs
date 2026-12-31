@@ -535,6 +535,7 @@ mod tests {
                     head: 0,
                     floor: 0,
                     max_read: None,
+                    unread_replies: 0,
                 }],
                 members: vec![
                     person(OWNER, "owner"),

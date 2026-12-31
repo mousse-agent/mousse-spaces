@@ -772,7 +772,13 @@ async fn a_pending_resend_after_access_is_revoked_stays_denied() {
         .unwrap();
     assert_eq!(saved, None, "no receipt saved");
     let mut reader = endpoint.open(&owner_key, g.group).await.unwrap();
-    assert_eq!(reader.history(design, None).await.unwrap().rows.len(), 1);
+    let list = spaces_core::wire::messages::List {
+        channel: design,
+        parent: None,
+        at: spaces_core::wire::messages::At::Newest,
+        limit: 50,
+    };
+    assert_eq!(reader.list(&list).await.unwrap().posts.len(), 1);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
@@ -1232,6 +1238,10 @@ async fn a_message_larger_than_a_frame_comes_back_alone_and_paging_moves_past_it
             .collect()
     };
     assert_eq!(ids(&opened), [newer["messageId"].clone()]);
+    assert_eq!(
+        (&opened["from"], &opened["older"]),
+        (&newer["sequence"], &json!(true))
+    );
     // Older from there: the large message, whole and alone.
     let page = call(
         &mut mina,
@@ -1274,25 +1284,36 @@ async fn a_message_larger_than_a_frame_comes_back_alone_and_paging_moves_past_it
     .await
     .unwrap();
     assert_eq!(ids(&opened), [newest["messageId"].clone()]);
-    // A continuation whose only unread message is the large one gets it.
+    // So does the page after the one before it, and the page around another.
     let next = call(
         &mut mina,
-        Operation::Open,
+        Operation::History,
         json!({"groupId": handle, "channelId": general, "after": newer["sequence"]}),
     )
     .await
     .unwrap();
     assert_eq!(ids(&next), [newest["messageId"].clone()]);
+    let around = call(
+        &mut mina,
+        Operation::History,
+        json!({"groupId": handle, "channelId": general, "around": big["messageId"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&around), [big["messageId"].clone()]);
+    assert_eq!(
+        (&around["older"], &around["newer"]),
+        (&json!(true), &json!(true))
+    );
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
 
-/// The desktop's page rules hold when files-v1 trims the server's pages:
-/// an `open` with `after` answers every new message up to `head` or
-/// `limit`, never part; `open` and `history` are contiguous up to `head` or
-/// `before - 1` and never empty while older messages remain; at most 12.
+/// Two messages that no page holds together: followed from either end, the
+/// pages give every message once, and what a page says it covers is what the
+/// next one goes on from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn page_rules_hold_when_large_file_records_trim_the_server_pages() {
+async fn pages_that_a_frame_cuts_short_join_without_a_gap_or_a_double() {
     let data = tempfile::tempdir().unwrap();
     let mut store = Service::open(data.path()).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
@@ -1334,70 +1355,43 @@ async fn page_rules_hold_when_large_file_records_trim_the_server_pages() {
     }
     let seqs = |page: &Value| -> Vec<u64> {
         let rows = page["messages"].as_array().unwrap();
-        assert!(rows.len() <= 12, "{} rows", rows.len());
-        rows.iter()
-            .map(|m| m["sequence"].as_str().unwrap().parse().unwrap())
-            .collect()
+        let seqs = rows.iter().map(|m| m["sequence"].as_str().unwrap());
+        seqs.map(|s| s.parse().unwrap()).collect()
     };
-    let open = |after: Option<&str>| {
-        let mut req = json!({"groupId": handle, "channelId": general});
-        if let Some(after) = after {
-            req["after"] = json!(after);
-        }
-        req
-    };
-
-    // Without `after`: short (the server page stops before 6) but contiguous
-    // up to head and not empty.
-    let first = call(&mut mina, Operation::Open, open(None)).await.unwrap();
-    assert_eq!(first["head"], json!("9"));
-    let shown = seqs(&first);
-    assert!(!shown.is_empty() && shown.len() < 9, "{shown:?}");
-    assert_eq!(*shown.last().unwrap(), 9);
-    assert!(shown.windows(2).all(|w| w[1] == w[0] + 1), "{shown:?}");
-
-    // With `after`: every new message up to head, or limit; never part.
-    for after in 0..=9u64 {
-        let answer = call(&mut mina, Operation::Open, open(Some(&after.to_string()))).await;
-        match answer {
-            Ok(page) => assert_eq!(seqs(&page), (after + 1..=9).collect::<Vec<_>>(), "{after}"),
-            Err(code) => {
-                assert_eq!(code, "limit", "{after}");
-                // Refused only when the new messages outrun one server page.
-                assert!(after < *shown.first().unwrap() - 1, "{after}");
-            }
-        }
-    }
-
-    // `history`: contiguous down from `before - 1`, never empty while older
-    // messages remain, and every message once when followed to the start.
-    let mut seen = shown.clone();
-    let mut before = *shown.first().unwrap();
-    while before > 1 {
-        let page = call(
-            &mut mina,
-            Operation::History,
-            json!({"groupId": handle, "channelId": general, "before": before.to_string()}),
-        )
+    let list = json!({"groupId": handle, "channelId": general});
+    let mut page = call(&mut mina, Operation::Open, list.clone())
         .await
         .unwrap();
-        let got = seqs(&page);
-        assert!(!got.is_empty(), "empty before {before}");
-        assert_eq!(*got.last().unwrap(), before - 1, "{got:?}");
-        assert!(got.windows(2).all(|w| w[1] == w[0] + 1), "{got:?}");
-        before = got[0];
-        seen.splice(0..0, got);
+    let mut seen = seqs(&page);
+    assert!(!seen.is_empty() && seen.len() < 9, "{seen:?}");
+    assert_eq!((&page["head"], page.get("newer")), (&json!("9"), None));
+    while page["older"] == true {
+        let mut ask = list.clone();
+        ask["before"] = page["from"].clone();
+        page = call(&mut mina, Operation::History, ask).await.unwrap();
+        seen.splice(0..0, seqs(&page));
+    }
+    assert_eq!(seen, (1..=9).collect::<Vec<_>>());
+
+    let mut ask = list.clone();
+    ask["after"] = json!("0");
+    let mut seen = Vec::new();
+    loop {
+        page = call(&mut mina, Operation::History, ask.clone())
+            .await
+            .unwrap();
+        seen.extend(seqs(&page));
+        if page["newer"] != true {
+            break;
+        }
+        ask["after"] = page["to"].clone();
     }
     assert_eq!(seen, (1..=9).collect::<Vec<_>>());
     // Before the first message: nothing older, an empty page.
-    let none = call(
-        &mut mina,
-        Operation::History,
-        json!({"groupId": handle, "channelId": general, "before": "1"}),
-    )
-    .await
-    .unwrap();
-    assert!(seqs(&none).is_empty());
+    let mut ask = list.clone();
+    ask["before"] = json!("1");
+    let none = call(&mut mina, Operation::History, ask).await.unwrap();
+    assert!(seqs(&none).is_empty() && none.get("older").is_none());
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }

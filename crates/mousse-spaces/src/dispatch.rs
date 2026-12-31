@@ -517,6 +517,8 @@ pub(crate) enum State {
         read_member: Option<Id>,
         /// The parts so far of a command too large for one frame.
         upload: Option<Upload>,
+        /// The channels so far of a watch of more than fit one frame.
+        watching: Vec<stream::Watching>,
     },
     /// A verified account-device login whose list follows in `list.part`
     /// frames, until the hello challenge's expiry.
@@ -1297,6 +1299,7 @@ impl Engine {
                     features,
                     read_member,
                     upload,
+                    ..
                 },
             ) if proof.group() == r.group => {
                 // Private frames, and the bot keys that rest on them, exist
@@ -2053,6 +2056,7 @@ impl Engine {
                         features,
                         read_member: None,
                         upload: None,
+                        watching: Vec::new(),
                     },
                     Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
                     Admitted::Departed(live) => State::Departed(proof, Some(live)),
@@ -2213,6 +2217,7 @@ impl Engine {
             features,
             read_member: None,
             upload: None,
+            watching: Vec::new(),
         };
         Ok(("ok", body))
     }

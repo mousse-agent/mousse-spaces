@@ -1190,6 +1190,12 @@ impl Profile {
                 reply_seq INTEGER CHECK(reply_seq>0),
                 PRIMARY KEY(scope,op_id)
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS removals (
+                scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
+                message BLOB NOT NULL CHECK(length(message)=16),
+                record BLOB NOT NULL, again INTEGER NOT NULL CHECK(again IN (0,1)),
+                PRIMARY KEY(scope,message)
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS baselines (scope TEXT PRIMARY KEY) STRICT;
             CREATE TABLE IF NOT EXISTS names (scope TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
             CREATE TABLE IF NOT EXISTS server_trusts (

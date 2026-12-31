@@ -1798,10 +1798,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         outline.rebuild(self.author(), text)
     }
 
-    /// Whether a history row is the message this device prepared as `outline`:
-    /// the same signed record but for its text, which an outline does not hold.
-    pub fn is_outlined(&self, outline: &Outline, row: &Row) -> bool {
-        outline.is(&self.author(), row)
+    /// Whether a message is the one this device prepared as `outline`.
+    pub fn is_outlined(&self, outline: &Outline, post: &messages::Post) -> bool {
+        outline.is(&self.author(), post)
     }
 
     fn author(&self) -> outline::Author<'_, K> {

@@ -52,7 +52,7 @@ echoes `hello-names-v1`.
 
 ## Bridge operation names
 
-Reactions add 2 names (`groups.reactions`, `groups.react`) and files add 3 (`groups.files.begin`, `.part`,
+Reactions add one name (`groups.react`) and files add 3 (`groups.files.begin`, `.part`,
 `.read`). New fields on existing operations (such as `files` on `groups.send`) add no name. There is no count limit:
 desktops before mousse 8203424e refused more than 128 names, but they bundle their own client and never see a newer
 list. Every desktop also refuses the whole list unless each name matches `^groups(\.[a-z][a-z0-9_]*)+$`,
@@ -64,11 +64,8 @@ has at most 64 characters and is unique: no hyphens. Server `hello` features (`f
 
 1. A person may put several emojis on one message. A write names one of them and says on or off, so two devices of
    one person never undo each other. Repeating a write changes nothing and does not raise the version.
-2. `version` is a decimal string that only grows, per message. It also grows when a reaction is removed, including
-   by loss of access. `"0"` means only that nobody ever reacted: once raised, the version is kept when the last
-   reaction goes (`"version":"4","reactions":[]`) and across restarts. The version row is deleted only with the
-   message. A restore of an older Group file can lower it, so a client drops every version it holds for a Group on
-   `reset_required` or a watch `reset`, and reads again.
+2. A reaction changes the message it is on, like an edit does: the message's `clock` grows and it is told live,
+   whole. It also changes when a reaction goes by loss of access.
 3. Who can read the channel may react (D2). Bots may not react in v1.
 4. A person's reactions go when they lose read access to the channel, are removed or leave. They go with the message
    when it expires or the Group is deleted.
@@ -80,41 +77,7 @@ has at most 64 characters and is unique: no hyphens. Server `hello` features (`f
 
 ### Bridge operations (stdio, desktop to `mousse-spaces-client`)
 
-Both are announced together in `CAPABILITIES` and, per Group, in `groups.features` `methods`, only when the
-Group's server echoed the wire feature `reactions-v1`. Without it either call answers `update_required`.
-
-```jsonc
-// groups.reactions: read
-{"groupId":"…","channelId":"…","messageIds":["<hex>", …]}            // 1..64, no duplicates
-→ {"groupId":"…","channelId":"…","messages":[
-     {"messageId":"<hex>","version":"7","reactions":[{"emoji":"👍","memberIds":["<hex>", …]}]}
-   ]}
-// Every message asked about that is still readable is returned, also with "reactions":[] and "version":"0".
-// One left out is gone or no longer readable. memberIds is never empty; a member appears once under an emoji.
-// Reactions are ordered by first reaction time, memberIds by reaction time.
-// The bridge pages the server reply (by message, then by rows) and returns it whole. A version change between
-// pages re-reads that message; if changes keep restarting the read the call answers `busy`, which may be retried.
-
-// groups.react: write
-{"groupId":"…","channelId":"…","messageId":"<hex>","emoji":"👍","on":true}     // false takes it off
-→ {"groupId":"…","channelId":"…","messageId":"<hex>","version":"8","reactions":[…]}
-```
-
-Errors: `invalid_request` (bad emoji, bad IDs, more than 64 IDs), `access_denied` (no read access to the channel),
-`gone` (the message expired, was removed or does not exist), `update_required` (server without `reactions-v1`),
-`storage_unavailable` (the disk is full or failing).
-
-### Live
-
-`groups.watch` input gains `"reactions": true`. Only then, and only for channels the watch covers:
-
-```jsonc
-{"ev":"groups.changed","groupId":"…","channelId":"…","reason":"reaction","messageId":"<hex>","version":"8","watchId":"7"}
-```
-
-The event carries no emoji or members: the client reads `groups.reactions` for that message. A watch that did not opt
-in, or whose server lacks `reactions-v1`, never gets it. After a renewed watch (`resume`) the client re-reads the
-messages it shows, since events during the gap are not replayed.
+`groups.react` writes one, and the reactions are in every message. Both are in the client's README under "Messages".
 
 ### Server
 

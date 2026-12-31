@@ -36,6 +36,7 @@ fn channel_info_binds_target_caller_and_exact_selection() {
             head: 7,
             floor: 0,
             max_read: None,
+            unread_replies: 3,
         },
         member_ids: vec![[2; 16], [3; 16]],
         bot_ids: vec![],
@@ -49,7 +50,7 @@ fn channel_info_binds_target_caller_and_exact_selection() {
     assert!(decode([5; 16], [2; 16]).is_err());
     assert!(decode([1; 16], [4; 16]).is_err());
     let parsed = decode([1; 16], [2; 16]).unwrap();
-    assert_eq!(parsed.summary.head, 7);
+    assert_eq!((parsed.summary.head, parsed.summary.unread_replies), (7, 3));
     assert!(parsed.can_manage && !parsed.admins_only && parsed.muted);
     let mut malformed = parsed;
     malformed.member_ids.reverse();
@@ -196,6 +197,7 @@ fn names_past_the_old_writer_limit_read_in_every_list() {
         head: 0,
         floor: 0,
         max_read: None,
+        unread_replies: 0,
     };
     let member = |name: &str| Member {
         id: [1; 16],
@@ -244,6 +246,7 @@ fn a_page_of_long_names_fits_its_frame_and_ends_at_its_cursor() {
                 head: u64::MAX >> 1,
                 floor: 1,
                 max_read: Some(1),
+                unread_replies: 1,
             })
             .collect(),
         next: None,

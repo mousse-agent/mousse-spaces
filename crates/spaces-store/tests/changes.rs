@@ -279,8 +279,10 @@ impl Atlas {
     }
     /// Unread for person `n`: in the main list after a number, and replies.
     fn unread(&self, n: u8, after: u64) -> (u64, u64) {
-        let asked = [(self.general, after)];
-        self.person(n).unread_counts(&asked).unwrap()[0]
+        let session = self.person(n);
+        let channel = session.channel_info(self.general).unwrap();
+        let main = session.unread_counts(&[(self.general, after)]).unwrap();
+        (main[0], channel.summary.unread_replies)
     }
     /// Three days later the Group starts to keep messages for one.
     fn keep_a_day(&self) {
@@ -726,6 +728,31 @@ fn a_page_covers_its_numbers_though_replies_take_some() {
     assert_eq!((replies.count, replies.last_seq), (2, 5));
     let writers = [(a.member(MINA), None), (a.member(KIM), None)];
     assert_eq!(replies.writers, writers);
+}
+
+#[test]
+fn the_newest_page_names_where_replies_wait() {
+    let a = atlas();
+    for id in 1..=10 {
+        a.says(MINA, id, "Who comes?", With::default());
+    }
+    // Jo answers all of them, the third one last.
+    for (n, parent) in [1, 2, 4, 5, 6, 7, 8, 9, 10, 3].into_iter().enumerate() {
+        a.replies(JO, 20 + n as u8, parent);
+    }
+    let waiting = |n: u8| {
+        let page = a.page(n, None, At::Newest, 1);
+        page.unread.iter().map(|id| id[0]).collect::<Vec<_>>()
+    };
+    assert_eq!(waiting(MINA), [3, 10, 9, 8, 7, 6, 5, 4]);
+    assert_eq!((waiting(JO), waiting(KIM)), (vec![], vec![]));
+    // Read under the third, and under the tenth nothing is left to read.
+    let mina = a.person(MINA);
+    mina.advance_read(a.general, Some([3; 16]), 20).unwrap();
+    saved(a.remove(JO, 28));
+    assert_eq!(waiting(MINA), [9, 8, 7, 6, 5, 4, 2, 1]);
+    // Any other page is without them.
+    assert!(a.page(MINA, None, At::After(0), 50).unread.is_empty());
 }
 
 #[test]

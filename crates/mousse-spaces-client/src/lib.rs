@@ -246,12 +246,23 @@ pub enum Operation {
     ChannelCreate,
     #[serde(rename = "groups.channels.update")]
     ChannelUpdate,
-    #[serde(rename = "groups.reactions")]
-    Reactions,
-    #[serde(rename = "groups.react")]
-    React,
     #[serde(rename = "groups.history")]
     History,
+    /// Whole messages by their IDs.
+    #[serde(rename = "groups.messages.get")]
+    MessagesGet,
+    /// This member read a list up to a number.
+    #[serde(rename = "groups.messages.read")]
+    MessagesRead,
+    #[serde(rename = "groups.messages.edit")]
+    MessagesEdit,
+    #[serde(rename = "groups.messages.remove")]
+    MessagesRemove,
+    /// The reply that answers a question.
+    #[serde(rename = "groups.messages.answer")]
+    MessagesAnswer,
+    #[serde(rename = "groups.react")]
+    React,
     #[serde(rename = "groups.permissions")]
     Permissions,
     #[serde(rename = "groups.retention")]
@@ -372,7 +383,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 131] = [
+pub const CAPABILITIES: [&str; 133] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -441,8 +452,13 @@ pub const CAPABILITIES: [&str; 131] = [
     "groups.channels.create",
     "groups.channels.update",
     "groups.history",
-    // Per Group only where its server echoed `reactions-v1` (`groups.features`).
-    "groups.reactions",
+    // These come together. `groups.features` lists them per Group.
+    "groups.messages.get",
+    "groups.messages.read",
+    "groups.messages.edit",
+    "groups.messages.remove",
+    "groups.messages.answer",
+    "groups.bots.check",
     "groups.react",
     "groups.permissions",
     "groups.join.preview",
@@ -454,8 +470,6 @@ pub const CAPABILITIES: [&str; 131] = [
     "groups.pass.supply",
     "groups.issuers.set",
     "groups.watch",
-    "groups.watch.mentions",
-    "groups.watch.resume",
     "groups.unwatch",
     "groups.devices",
     "groups.account",
@@ -472,7 +486,6 @@ pub const CAPABILITIES: [&str; 131] = [
     "groups.bots.approve",
     "groups.bots.remove",
     "groups.bots.look",
-    "groups.messages.meta",
     "groups.messages.sent",
     "groups.bots.list",
     "groups.bots.pending",

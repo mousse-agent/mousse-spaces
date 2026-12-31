@@ -319,6 +319,12 @@ impl Profile {
                 | Operation::RequestsMine
                 | Operation::Open
                 | Operation::History
+                | Operation::MessagesGet
+                | Operation::MessagesRead
+                | Operation::MessagesEdit
+                | Operation::MessagesRemove
+                | Operation::MessagesAnswer
+                | Operation::React
                 | Operation::Send
                 | Operation::FilesBegin
                 | Operation::FilesPart

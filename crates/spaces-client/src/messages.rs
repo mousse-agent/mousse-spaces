@@ -16,7 +16,7 @@ use spaces_core::{
         mentions,
         messages::{
             self as wire, At, Content, Current, Get, Got, List, Listing, Partial, Place, Question,
-            Replies, Watched, MAX_IDS,
+            Replies, Watched, MAX_IDS, WATCH_PART,
         },
         reactions::valid_emoji,
         Fields, Hash, SpaceSigner,
@@ -252,6 +252,9 @@ pub struct Page {
     /// What the replies among them answer, where it isn't one of them.
     /// `None`: it is no longer kept.
     pub parents: Vec<(Id, Option<Post>)>,
+    /// With the newest page of the main list: where replies are unread for
+    /// the reader, newest reply first, at most 8.
+    pub unread: Vec<Id>,
 }
 
 /// What became of a change. None of it is an error.
@@ -353,6 +356,7 @@ pub(crate) async fn page(on: &mut impl Reader, ask: &List) -> Result<Page> {
         read: page.read,
         posts,
         parents,
+        unread: page.unread,
     })
 }
 
@@ -482,26 +486,24 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         words(self.ready().await?, post).await
     }
 
-    /// Change a message: sign its new `state` as the change `id` of the time
-    /// `created`, and send it. `text` has the new words, if it is an edit;
-    /// this binds them. The same input is the same change to the server, so
-    /// one whose answer was lost may be sent again.
-    pub async fn change(
-        &mut self,
+    /// Sign the new `state` of a message, as the change `id` of the time
+    /// `created`. `text` has the new words, if it is an edit; this binds them.
+    /// The same input is the same change to the server, so one whose answer
+    /// was lost may be sent again.
+    pub fn sign_change(
+        &self,
         channel: Id,
         id: Id,
         created: u64,
         target: Target,
         state: State,
         text: &str,
-    ) -> Result<Outcome> {
-        self.whole_messages()?;
-        let (message, edit) = (target.message, matches!(state, State::Words(_)));
+    ) -> Result<Vec<u8>> {
         let state = match state {
             State::Words(words) => State::Words(words.of(text)),
             other => other,
         };
-        let signed = Change {
+        let change = Change {
             group: self.group,
             channel,
             id,
@@ -510,15 +512,23 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             created,
             target,
             state,
-        }
-        .signed_with(self.device)?;
+        };
+        Ok(change.signed_with(self.device)?)
+    }
+
+    /// Send a change ([`Self::sign_change`]), with the new words of an edit.
+    pub async fn change(&mut self, signed: &[u8], text: &str) -> Result<Outcome> {
+        self.whole_messages()?;
+        let (change, _) = Change::verify(signed)?;
+        let (channel, message) = (change.channel, change.target.message);
+        let edit = matches!(change.state, State::Words(_));
         let long = edit && text.len() > MESSAGE;
         let upload = match long {
             true => Some(self.upload_text(channel, text).await?),
             false => None,
         };
         let words = (edit && !long).then_some(text.as_bytes());
-        let body = wire::change(&signed, words, upload);
+        let body = wire::change(signed, words, upload);
         check_send_frame(self.group, &body, true)?;
         let answer = self.ask(wire::CHANGE, body).await?;
         self.became(channel, message, answer).await
@@ -578,14 +588,24 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     ) -> Result<(Subscription, Vec<Watched>)> {
         self.whole_messages()?;
         let mut transport = self.transport.into_inner();
-        let request = random()?;
-        let body = wire::watch(channels, revision);
-        transport.write(wire::WATCH, request, body).await?;
-        let (now, watched) = wire::decode_watching(transport.read(request, "ok").await?)?;
-        let asked = channels.iter().map(|(id, _)| id);
-        ensure(watched.iter().map(|w| &w.channel).eq(asked) && revision.is_none_or(|r| r <= now))?;
+        let mut request = Id::default();
+        let mut from = revision;
+        let mut watched: Vec<Watched> = Vec::with_capacity(channels.len());
+        let parts = channels.chunks(WATCH_PART);
+        let last = parts.len().checked_sub(1).ok_or(Error::Invalid)?;
+        for (n, part) in parts.enumerate() {
+            request = random()?;
+            let body = wire::watch(part, from, n < last);
+            transport.write(wire::WATCH, request, body).await?;
+            let (now, found) = wire::decode_watching(transport.read(request, "ok").await?)?;
+            let asked = part.iter().map(|(id, _)| id);
+            ensure(found.iter().map(|w| &w.channel).eq(asked) && from.is_none_or(|r| r <= now))?;
+            // What changes between two parts is told again.
+            from = from.or(Some(now));
+            watched.extend(found);
+        }
         let places = watched.iter().map(|w| (w.channel, w.place)).collect();
-        let revision = revision.unwrap_or(now);
+        let revision = from.ok_or(Error::Invalid)?;
         let sub = Subscription::watching(
             transport,
             request,
@@ -597,15 +617,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok((sub, watched))
     }
 
-    /// Whether this server counts what is unread ([`Self::unread_counts`]).
-    pub fn counts_unread(&self) -> bool {
+    /// Whether this server is new enough for everything about messages.
+    pub fn supports_changes(&self) -> bool {
         self.transport.server_changes
     }
 
     /// For each `(channel, after)`: how much is unread for this member in the
-    /// main list above that number, and among the replies that count for
-    /// them. A channel they cannot see counts 0. At most `ID_PAGE` at once.
-    pub async fn unread_counts(&mut self, asked: &[(Id, u64)]) -> Result<Vec<(u64, u64)>> {
+    /// main list above that number. A channel they cannot see counts 0. At
+    /// most `ID_PAGE` at once.
+    pub async fn unread_counts(&mut self, asked: &[(Id, u64)]) -> Result<Vec<u64>> {
         use spaces_core::wire::unread;
         self.whole_messages()?;
         if asked.is_empty() || asked.len() > ID_PAGE as usize {

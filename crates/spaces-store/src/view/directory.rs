@@ -11,19 +11,20 @@ use spaces_core::{
 fn summary(db: &Connection, actor: &Principal, channel: Channel) -> Result<ChannelSummary> {
     let head = u64::try_from(crate::retention::head(db, channel.id)?)
         .map_err(|_| crate::Error::Invalid)?;
-    let max_read = match actor {
-        Principal::Person { id, .. } => {
-            crate::read_state::place(db, *id, channel.id, None)?.map(|(seq, _)| seq)
-        }
-        Principal::Bot(_) => None,
-    };
+    let floor = crate::retention::floor(db, channel.id, crate::retention::now())?;
+    let (mut max_read, mut unread_replies) = (None, 0);
+    if let Principal::Person { id, .. } = actor {
+        max_read = crate::read_state::place(db, *id, channel.id, None)?.map(|(seq, _)| seq);
+        unread_replies = crate::unread::all_replies(db, *id, channel.id, floor)?;
+    }
     Ok(ChannelSummary {
         id: channel.id,
         name: channel.name,
         is_general: channel.general,
-        floor: crate::retention::floor(db, channel.id, crate::retention::now())?,
+        floor,
         head,
         max_read,
+        unread_replies,
     })
 }
 

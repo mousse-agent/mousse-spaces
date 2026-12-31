@@ -17,7 +17,7 @@ use spaces_core::{
 };
 use spaces_store::RemoteSession;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -25,18 +25,23 @@ use std::{
 const BATCH: usize = 1 << 20;
 
 /// One channel of a watch, as its device was told of it.
-pub(super) struct Watching {
+pub(crate) struct Watching {
     pub(super) channel: Id,
     pub(super) place: Place,
     pub(super) floor: u64,
 }
 
 impl Engine {
-    pub(super) fn try_watch(&self, state: &State, r: &Frame) -> Result<(Vec<u8>, Subscription)> {
+    /// The subscription starts with the last part of a watch.
+    pub(super) fn try_watch(
+        &self,
+        state: &mut State,
+        r: &Frame,
+    ) -> Result<(Vec<u8>, Option<Subscription>)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let group = r.group.ok_or(wire::Invalid)?;
         ensure(state.group() == Some(group))?;
-        let (asked, last) = messages::decode_watch(&r.body)?;
+        let (asked, last, more) = messages::decode_watch(&r.body)?;
         let session = self.live_session(state, now)?;
         // The changes of the Group since its last revision are told again,
         // unless the server has none that old, or never got that far.
@@ -49,29 +54,38 @@ impl Engine {
             .into_iter()
             .map(|(channel, place)| Ok(session.watch(channel, place, now)?))
             .collect::<Result<Vec<_>>>()?;
+        let (member_id, private) = (session.read_positions(&[])?.0, told(&session)?);
         let body = messages::watching(revision, &watched);
-        let watching = |w: messages::Watched| Watching {
+        let State::Active { watching, .. } = state else {
+            return Err(wire::Invalid.into());
+        };
+        watching.extend(watched.into_iter().map(|w| Watching {
             channel: w.channel,
             place: w.place,
             floor: w.floor,
-        };
+        }));
+        let mut seen = HashSet::with_capacity(watching.len());
+        ensure(watching.iter().all(|w| seen.insert(w.channel)))?;
+        if more {
+            return Ok((body, None));
+        }
         let sub = Subscription {
             request: r.id,
             group,
             channels: Vec::new(),
             revision: last,
-            member_id: session.read_positions(&[])?.0,
+            member_id,
             last_reads: Vec::new(),
             read_sync: true,
             watch_resume: true,
-            stream: watched.into_iter().map(watching).collect(),
+            stream: std::mem::take(watching),
             next_channel: 0,
             visible_channels: None,
             log: Some(None),
-            private: Some(told(&session)?),
+            private: Some(private),
             reactions: None,
         };
-        Ok((body, sub))
+        Ok((body, Some(sub)))
     }
 }
 

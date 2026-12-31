@@ -925,6 +925,11 @@ async fn session(
             }
             drop(held);
             drop(open);
+            if sub.is_none() && !matches!(next, State::Closed) {
+                // The next part of a long watch follows.
+                state = next;
+                continue;
+            }
             if let (Some(sub), Some(fence), Some(wake)) = (sub, fence, wake) {
                 let read_wake = sub
                     .member_id()

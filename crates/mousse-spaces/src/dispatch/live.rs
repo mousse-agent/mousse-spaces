@@ -225,7 +225,8 @@ impl Engine {
         }
     }
 
-    /// Handle `subscribe` or `message.watch`. On success the socket carries only events from now on.
+    /// Handle `subscribe` or `message.watch`. With a subscription the socket carries only events from
+    /// now on. Without one, more parts of the watch follow, or `state` is closed.
     pub fn subscribe(&self, state: &mut State, r: Frame) -> (Frame, Option<Subscription>) {
         let established =
             matches!(&*state, State::Active { proof, .. } if proof.group() == r.group);
@@ -233,9 +234,10 @@ impl Engine {
             self.try_watch(state, &r)
         } else {
             self.try_subscribe(state, &r)
+                .map(|(body, sub)| (body, Some(sub)))
         };
         let (kind, body, sub) = match started {
-            Ok((body, sub)) => ("ok", body, Some(sub)),
+            Ok((body, sub)) => ("ok", body, sub),
             Err(err) => {
                 let (code, retry) = if err.is::<super::ResetRequired>() {
                     ("reset_required", 0)

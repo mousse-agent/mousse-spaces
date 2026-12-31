@@ -2,11 +2,14 @@
 //! beside it, its reactions, who replied and the answer chosen under it, all
 //! read in one transaction. So a reader never puts a message together from
 //! parts, and [`Current::clock`] says which of two states is the newer.
-use crate::{read_state, retention, stream, Connection, Error, Id, Principal, Result, Session};
+use crate::{
+    read_state, retention, stream, unread, Connection, Error, Id, Principal, Result, Session,
+};
 use rusqlite::{params, OptionalExtension, TransactionBehavior::Deferred};
 use spaces_core::{
     wire::messages::{
-        Answer, At, Content, Current, Got, List, Listing, Partial, Question, Replies, Stated, ROOM,
+        Answer, At, Content, Current, Got, List, Listing, Partial, Question, Replies, Stated,
+        MAX_UNREAD, ROOM,
     },
     Error::Limit,
 };
@@ -175,9 +178,7 @@ fn replies(
         last_committed: counter(committed)?,
         writers,
         unread: match actor {
-            Principal::Person { id, .. } => {
-                crate::unread::replies(db, *id, channel, message, floor)?
-            }
+            Principal::Person { id, .. } => unread::replies(db, *id, channel, message, floor)?,
             Principal::Bot(_) => None,
         },
     }))
@@ -355,10 +356,13 @@ impl Session<'_> {
                 )?;
             }
             parents.retain(|(id, _)| page.messages.iter().all(|m| m.id != *id));
-            let read = match &actor {
-                Principal::Person { id, .. } => read_state::place(db, *id, channel, parent)?,
-                Principal::Bot(_) => None,
-            };
+            let (mut read, mut waiting) = (None, Vec::new());
+            if let Principal::Person { id, .. } = &actor {
+                read = read_state::place(db, *id, channel, parent)?;
+                if parent.is_none() && ask.at == At::Newest {
+                    waiting = unread::with_unread_replies(db, *id, channel, floor, MAX_UNREAD)?;
+                }
+            }
             Ok(Listing {
                 parent,
                 clock: stream::clock(db, channel)?,
@@ -371,6 +375,7 @@ impl Session<'_> {
                 read: read.map(|(seq, _)| seq),
                 messages: page.messages,
                 parents,
+                unread: waiting,
             })
         })
     }

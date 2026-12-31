@@ -9,8 +9,8 @@
 //! Requests: [`LIST`], [`GET`], [`CHANGE`] and [`WATCH`]. The socket that
 //! watches gets `event` frames of kind [`EVENT`].
 use super::{
-    bytes, count, ensure, optional_bytes, optional_id, pack, text, Fields, Invalid, Result, Value,
-    ROWS,
+    bytes, count, ensure, optional_bytes, optional_count, optional_id, pack, text, Fields, Invalid,
+    Result, Value, ROWS,
 };
 use crate::Id;
 use Value::*;
@@ -23,6 +23,9 @@ pub const WATCH: &str = "message.watch";
 pub const EVENT: &str = "messages";
 /// Most message IDs in one [`Get`].
 pub const MAX_IDS: usize = 64;
+/// Most channels in one [`WATCH`], so that its reply fits a frame too. A
+/// longer watch comes in parts.
+pub const WATCH_PART: usize = 1000;
 
 /// A signed change (`wire::change`) with what the server adds to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,13 +109,6 @@ pub struct Current {
     pub partial: Partial,
 }
 
-fn optional_count(f: &mut Fields, n: u64) -> Result<Option<u64>> {
-    match f.optional(n) {
-        None => Ok(None),
-        Some(Uint(v)) if v <= super::MAX => Ok(Some(v)),
-        Some(_) => Err(Invalid),
-    }
-}
 /// A flag that is 1 or left out.
 fn set(f: &mut Fields, n: u64) -> Result<bool> {
     match f.optional(n) {
@@ -442,7 +438,14 @@ pub struct Listing {
     /// they stand now, `None` once no longer kept. One already among the
     /// messages, or one there was no room for, is not here.
     pub parents: Vec<(Id, Option<Current>)>,
+    /// With the newest page of the main list: the messages of the channel
+    /// under which replies are unread for the reader, newest reply first, up
+    /// to [`MAX_UNREAD`]. They can be older than everything here.
+    pub unread: Vec<Id>,
 }
+
+/// Most messages named in [`Listing::unread`].
+pub const MAX_UNREAD: usize = 8;
 
 impl Listing {
     pub fn encode(&self) -> Vec<u8> {
@@ -464,6 +467,9 @@ impl Listing {
         put(&mut fields, 8, self.newer);
         fields.extend(self.read.map(|seq| (9, Uint(seq))));
         fields.extend(self.parent.map(|parent| (10, bytes(&parent))));
+        if !self.unread.is_empty() {
+            fields.push((12, Array(self.unread.iter().map(|id| bytes(id)).collect())));
+        }
         pack(fields)
     }
 
@@ -477,8 +483,17 @@ impl Listing {
             e.finish()?;
             Ok(entry)
         });
+        let mut unread = Vec::new();
+        if let Some(value) = f.optional(12) {
+            let Array(ids) = value else {
+                return Err(Invalid);
+            };
+            unread = ids.into_iter().map(id).collect::<Result<_>>()?;
+            ensure((1..=MAX_UNREAD).contains(&unread.len()))?;
+        }
         let listing = Self {
             parents: parents.collect::<Result<_>>()?,
+            unread,
             messages: from_rows(f.array(1)?)?,
             clock: count(&mut f, 2)?,
             head: count(&mut f, 3)?,
@@ -652,9 +667,10 @@ impl Place {
     }
 }
 
-/// [`WATCH`]: 1 [{1 channel, 2 place}], 2 the Group revision to go on from. A
-/// channel without a place starts now.
-pub fn watch(channels: &[(Id, Option<Place>)], revision: Option<u64>) -> Vec<u8> {
+/// [`WATCH`]: 1 [{1 channel, 2 place}], 2 the Group revision to go on from,
+/// 3 more channels follow in another [`WATCH`]. A channel without a place
+/// starts now. The watch begins with the last part.
+pub fn watch(channels: &[(Id, Option<Place>)], revision: Option<u64>, more: bool) -> Vec<u8> {
     let channels = channels.iter().map(|(channel, place)| {
         let mut entry = vec![(1, bytes(channel))];
         entry.extend(place.map(|place| (2, Bytes(place.encode()))));
@@ -662,27 +678,27 @@ pub fn watch(channels: &[(Id, Option<Place>)], revision: Option<u64>) -> Vec<u8>
     });
     let mut fields = vec![(1, Array(channels.collect()))];
     fields.extend(revision.map(|revision| (2, Uint(revision))));
+    put(&mut fields, 3, more);
     pack(fields)
 }
-/// The parts of a [`WATCH`].
-pub type Watch = (Vec<(Id, Option<Place>)>, Option<u64>);
+/// What a [`WATCH`] says.
+pub type Watch = (Vec<(Id, Option<Place>)>, Option<u64>, bool);
 pub fn decode_watch(body: &[u8]) -> Result<Watch> {
     let mut f = Fields::decode(body)?;
-    let mut seen = std::collections::HashSet::new();
     let channels = f.array(1)?.into_iter().map(|entry| {
         let mut e = Fields::from_value(entry)?;
         let channel = e.fixed(1)?;
         let place = optional_bytes(&mut e, 2)?.map(|raw| Place::decode(&raw));
         e.finish()?;
-        ensure(seen.insert(channel))?;
         Ok((channel, place.transpose()?))
     });
     let watch = (
         channels.collect::<Result<Vec<_>>>()?,
         optional_count(&mut f, 2)?,
+        set(&mut f, 3)?,
     );
     f.finish()?;
-    ensure(!watch.0.is_empty())?;
+    ensure((1..=WATCH_PART).contains(&watch.0.len()))?;
     Ok(watch)
 }
 

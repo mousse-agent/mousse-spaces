@@ -8,7 +8,7 @@ use super::history::{Back, Pages};
 use crate::{Result, STORAGE};
 use mousse_net_core::identity::PublicKey;
 use rusqlite::{params, Connection, OptionalExtension};
-use spaces_client::Row;
+use spaces_client::messages::{Post, Said, Text};
 use spaces_core::Id;
 
 /// A transfer message seen in a channel, as its signed message verified.
@@ -114,9 +114,18 @@ fn drop_channel(db: &Connection, scope: &str, channel: &Id) -> Result<()> {
     Ok(())
 }
 
-fn kept(row: &Row, prefixes: &[&str]) -> bool {
-    row.meta.as_ref().is_none_or(|m| m.bot.is_none())
-        && prefixes.iter().any(|p| row.message.text.starts_with(p))
+/// The text of a transfer message: one a person sent, in its first words.
+fn kept<'a>(post: &'a Post, prefixes: &[&str]) -> Option<&'a str> {
+    let Ok(Said {
+        text: Text::Whole(text),
+        edited: None,
+        ..
+    }) = &post.said
+    else {
+        return None;
+    };
+    let known = post.wrote.bot.is_none() && prefixes.iter().any(|p| text.starts_with(p));
+    known.then_some(text)
 }
 
 /// Read what `channel` holds past its last complete scan, going on with an
@@ -153,26 +162,26 @@ pub(super) async fn sync<P: Pages>(
         };
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let pass = *top.get_or_insert(page.head);
-        // Newest first: below `done` everything was read before.
+        // Up to `done` everything was read before.
         let mut reached = false;
-        for row in &page.rows {
-            if row.seq <= done {
+        for post in &page.posts {
+            if post.seq <= done {
                 reached = true;
                 continue;
             }
-            if kept(row, prefixes) {
-                let m = &row.message;
+            if let Some(text) = kept(post, prefixes) {
+                let wrote = &post.wrote;
                 tx.execute(
                     "INSERT OR IGNORE INTO transfer_seen(scope,channel,seq,id,member,author,text)
                      VALUES(?,?,?,?,?,?,?)",
                     params![
                         scope,
                         channel,
-                        int(row.seq)?,
-                        m.id,
-                        m.member,
-                        m.author.as_bytes().as_slice(),
-                        m.text
+                        int(post.seq)?,
+                        post.id(),
+                        wrote.member,
+                        wrote.author.as_bytes().as_slice(),
+                        text
                     ],
                 )?;
             }
@@ -183,10 +192,8 @@ pub(super) async fn sync<P: Pages>(
                 params![scope, channel, int(page.floor)?],
             )?;
         }
-        if let Some(oldest) = page.rows.iter().map(|r| r.seq).min() {
-            low = Some(oldest);
-        }
-        let finished = reached || page.older().is_none();
+        low = Some(page.from);
+        let finished = reached || page.from <= done.saturating_add(1) || !page.older;
         if finished {
             done = done.max(pass);
             (top, low) = (None, None);
@@ -339,7 +346,9 @@ mod tests {
     fn a_long_channel_is_read_once_and_then_only_what_is_new() {
         let mut db = Connection::open_in_memory().unwrap();
         let mut c = Channel::new(1_200);
-        offers(&mut c, &[3, 600, 1_190]);
+        offers(&mut c, &[3, 600, 900, 1_190]);
+        // Words that only an edit made an offer are none.
+        c.edited = Some(900);
         assert_eq!(run(&mut c, &mut db), Ok(100));
         assert_eq!(found(&db), [1_190, 600, 3]);
         assert_eq!(sent(&db, "g", &CH, &id(600)), Ok(Some(600)));
@@ -371,7 +380,7 @@ mod tests {
         // the old pass and then reads up to its own head, 1,212.
         c.head = 1_212;
         offers(&mut c, &[1_205]);
-        assert_eq!(run(&mut c, &mut db), Ok(100 - 39 + 2));
+        assert_eq!(run(&mut c, &mut db), Ok(100 - 39 + 1));
         assert_eq!(found(&db), [1_205, 1_100, 5]);
         assert_eq!(run(&mut c, &mut db), Ok(1));
     }

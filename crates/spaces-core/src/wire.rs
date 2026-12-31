@@ -203,6 +203,14 @@ pub fn optional_bytes(f: &mut Fields, n: u64) -> Result<Option<Vec<u8>>> {
         Some(_) => Err(Invalid),
     }
 }
+fn optional_count(f: &mut Fields, n: u64) -> Result<Option<u64>> {
+    match f.optional(n) {
+        None => Ok(None),
+        Some(Uint(v)) if v <= MAX => Ok(Some(v)),
+        Some(_) => Err(Invalid),
+    }
+}
+
 pub fn optional_id(f: &mut Fields, n: u64) -> Result<Option<Id>> {
     match f.optional(n) {
         None => Ok(None),
