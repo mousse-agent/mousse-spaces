@@ -525,7 +525,8 @@ fn a_set_checks_the_owners_version_and_answers_a_retry_from_its_receipt() {
     // The first set's answer was lost: resent, and read by status, it
     // answers its own version, not the current one.
     assert_eq!(jo.apply_signed(&first, AT).unwrap().0.revision, 1);
-    assert_eq!(jo.command_status(&first).unwrap().0.revision, 1);
+    let remote = a.store.remote(&proof(a.group, &key(JO), Login::Open)).unwrap();
+    assert_eq!(remote.command_status(&first).unwrap().0.revision, 1);
     // The same operation with other content conflicts.
     assert!(matches!(
         a.set_limits(JO, a.jo, 51, 2, &[(a.build, vec![])]),
@@ -539,7 +540,7 @@ fn a_set_checks_the_owners_version_and_answers_a_retry_from_its_receipt() {
     );
     // A status for an operation never used finds nothing.
     let unused = a.limits_record(JO, a.jo, 54, 2, &[(a.build, vec![])]);
-    assert!(denied(jo.command_status(&unused)));
+    assert!(denied(remote.command_status(&unused)));
 }
 
 #[test]
