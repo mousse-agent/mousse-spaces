@@ -25,7 +25,7 @@ fn counter(n: i64) -> Result<u64> {
 }
 
 fn split(raw: &[u8]) -> Result<Vec<Id>> {
-    if raw.len() % 16 != 0 {
+    if !raw.len().is_multiple_of(16) {
         return Err(crate::Error::Invalid);
     }
     raw.chunks_exact(16)
