@@ -684,7 +684,7 @@ values. So the gate is per owner, in the owner stream, ahead of the server-store
   `approvals-uncapped` (approval cards) and `bot-text-uncapped` (personal bot name, about and skills).
 - **Who announces.** The desktop declares the abilities in `hello` (`abilities`) once its readers
   take larger values; the helper announces the known ones and names them in its reply. A desktop that
-  declares nothing writes nothing. A device writes on a Group's first verified watch in each process, and
+  declares nothing writes nothing. A device writes after a Group's first verified watch in each process, and
   only when its latest record says something else or was sealed to other devices than the ones enrolled now.
 - **Host API.** A stdio host declares with `groups.abilities {"abilities":[...]}`, which returns
   `{"abilities":[...]}`, the known names it took. `hello`'s `abilities` field does the same and keeps working. Older
@@ -694,10 +694,14 @@ values. So the gate is per owner, in the owner stream, ahead of the server-store
   belongs to that profile, is kept in memory only, and applies at each Group's next watch. Declaring an empty list
   withdraws at the next watch. A profile that never declared writes nothing.
 - **Host-visible gate.** A `groups.watch` that asks with `uncapped: true` gets
-  `uncapped: {approvals: bool, botText: bool}` on every reply: whether every device enrolled now announced
+  `uncapped: {approvals: bool, botText: bool}`: whether every device enrolled now announced
   `approvals-uncapped` and `bot-text-uncapped`. When the values changed since the Group's last opted-in watch, it
-  also gets a `groups.changed` with reason `uncapped` carrying the new `uncapped` on that watch's own stream. The
-  value is read when the watch opens or reopens. While a flag is true, a host may drop its own copy of those caps;
+  also gets a `groups.changed` with reason `uncapped` carrying the new `uncapped` on that watch's own stream. Over
+  stdio the watch answers before it announces and reads, so its reply says `uncapped` only where nothing has to be
+  read (`false`, private work not offered). Otherwise the event follows on every such watch, also when the values are
+  the same, and with `false` when they cannot be read. Until then they are unknown: a host decides nothing for good on
+  a missing `uncapped`. For a library host, `Profile::watch` answers with the values as read then, and
+  `Profile::start_watch` as over stdio. While a flag is true, a host may drop its own copy of those caps;
   the writer still decides. Without the opt-in the reply and events keep their shape, because `limits` readers check
   key by key.
 - **Reading.** A device's latest entry is what it says now: a newer record with fewer abilities withdraws

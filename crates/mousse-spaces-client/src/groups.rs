@@ -77,7 +77,7 @@ use crate::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
-use spaces_client::{ChannelSummary, Client, GroupDirectory};
+use spaces_client::{Ahead, ChannelSummary, Client, GroupDirectory};
 use spaces_core::{
     wire::{messages::Place, MAX},
     Id,
@@ -1209,7 +1209,70 @@ pub(crate) async fn announce_drafts(profile: &mut Profile, group: &str) -> Resul
     approval_trigger::announce(profile, group).await
 }
 
+/// What a started watch still owes its Group. None of it decides what the
+/// watch tells, so it is done after the watch answered, one at a time
+/// ([`Profile::settle`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Owed {
+    /// Announce what the host declared, once per Group and session, and read
+    /// what all of the owner's devices take (`asked`: tell the watch).
+    Abilities { group: String, asked: bool },
+    /// Raise the approval cards of requests that came while no watch ran.
+    Cards { group: String },
+}
+
+/// Do what [`Owed::Abilities`] says: (approvals, bot text). What cannot be read
+/// keeps the old caps, and the Group's next watch owes it again.
+pub(crate) async fn settle_abilities(profile: &mut Profile, group: &str) -> (bool, bool) {
+    let due = !profile.announced_in.contains(group);
+    let wanted = profile.declared.clone().filter(|_| due);
+    let settled = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        abilities::settle(&profile.db, &profile.groups, group, wanted),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    if settled.is_some() && profile.declared.is_some() {
+        profile.announced_in.insert(group.to_owned());
+    }
+    settled.unwrap_or_default()
+}
+
+/// A watch's `uncapped`.
+pub(crate) fn gates((approvals, bot_text): (bool, bool)) -> Value {
+    json!({"approvals": approvals, "botText": bot_text})
+}
+
+pub(crate) fn uncapped_notice(group: &str, uncapped: &Value) -> Value {
+    json!({"ev":"groups.changed","reason":"uncapped","groupId":group,"uncapped":uncapped})
+}
+
+/// [`start_watch`], with the owner's abilities settled before the answer. A
+/// change since this Group's last opted-in watch is a notice as well.
 pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {
+    let (mut reply, mut watch, owed) = start_watch(profile, input).await?;
+    for owed in owed {
+        if let Owed::Abilities { group, asked } = owed {
+            let now = Box::pin(settle_abilities(profile, &group)).await;
+            if asked {
+                reply["uncapped"] = gates(now);
+            }
+        }
+    }
+    if let Some(now) = reply.get("uncapped") {
+        let before = profile.uncapped.insert(watch.handle.clone(), now.clone());
+        if before.is_some_and(|before| before != *now) {
+            watch.pending.push_back(uncapped_notice(&watch.handle, now));
+        }
+    }
+    Ok((reply, watch))
+}
+
+pub(crate) async fn start_watch(
+    profile: &mut Profile,
+    input: &str,
+) -> Result<(Value, Watch, Vec<Owed>)> {
     let mut req: WatchRequest = object(input)?;
     let channels = req
         .channel_ids
@@ -1268,21 +1331,16 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.
     let echoes = client.supports_private();
-    let has_private = echoes
-        && match client.group_directory().await {
-            Ok(d) => private::owner_unchanged(&mut client, &d).await,
-            Err(_) => false,
-        };
+    let mut has_private = false;
+    if echoes {
+        client.read_ahead(&[Ahead::Directory, Ahead::Group]).await;
+        if let Ok(d) = client.group_directory().await {
+            has_private = private::owner_unchanged(&mut client, &d).await;
+        }
+    }
     // This device can be sealed to from its first verified watch on.
     if has_private {
         private::enroll(&profile.db, &req.group_id, &mut client).await;
-        // What the host declared, announced once per Group and session.
-        let due = !profile.announced_in.contains(&req.group_id);
-        if let Some(wanted) = profile.declared.clone().filter(|_| due) {
-            if abilities::on_start(&profile.db, &profile.groups, &req.group_id, wanted).await {
-                profile.announced_in.insert(req.group_id.clone());
-            }
-        }
     }
     // Read before the connection becomes the subscription.
     let unbounded = client.supports_unbounded();
@@ -1345,24 +1403,21 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
         pending.push_back(json!({"ev":"groups.changed","reason":"capabilities",
             "groupId":req.group_id,"limits":limits}));
     }
-    // Read after this device's own record went in (`abilities::on_start`).
-    if req.uncapped {
-        let (approvals, bot_text) = if has_private {
-            abilities::state(&profile.db, &profile.groups, &req.group_id).await
-        } else {
-            (false, false)
-        };
-        let uncapped = json!({"approvals": approvals, "botText": bot_text});
-        reply["uncapped"] = uncapped.clone();
-        if profile
-            .uncapped
-            .insert(req.group_id.clone(), (approvals, bot_text))
-            .is_some_and(|before| before != (approvals, bot_text))
-        {
-            pending.push_back(json!({"ev":"groups.changed","reason":"uncapped",
-                "groupId":req.group_id,"uncapped":uncapped}));
-        }
+    // Otherwise not said before it is read (`settle_abilities`).
+    if req.uncapped && !has_private {
+        reply["uncapped"] = gates((false, false));
     }
+    let mut owed = Vec::new();
+    let announce = profile.declared.is_some() && !profile.announced_in.contains(&req.group_id);
+    if has_private && (req.uncapped || announce) {
+        owed.push(Owed::Abilities {
+            group: req.group_id.clone(),
+            asked: req.uncapped,
+        });
+    }
+    owed.push(Owed::Cards {
+        group: req.group_id.clone(),
+    });
     // Verified once subscribed on a server that echoed `private-v0`. When the
     // owner could not be proven unchanged yet (a hosted Group's genesis is
     // sent by the first list, which may come after this watch), the watch
@@ -1387,5 +1442,6 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             pending,
             private: verified,
         },
+        owed,
     ))
 }
