@@ -22,7 +22,7 @@ use spaces_store::{
     Ack, Authority, BotSession, Error::Policy, Extra, GroupLimits, ManagedStore, Refused, Service,
     Session, SoftwareKey, StageRequest,
 };
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 const MINA: u8 = 1;
 const JO: u8 = 2;
@@ -529,6 +529,39 @@ fn an_upgrade_that_fails_leaves_the_file_as_it_was() {
         .unwrap();
     let g = Group::open(&old);
     assert_eq!(g.page(g.general).messages.len(), 6);
+}
+
+/// Else something would work in new Groups only.
+#[test]
+fn an_updated_group_lacks_nothing_that_a_new_one_has() {
+    let parts = |file: PathBuf| -> BTreeSet<String> {
+        Connection::open(file)
+            .unwrap()
+            .prepare(
+                "SELECT s.type||' '||s.name||': '||iif(s.type='table',
+                    concat_ws(' ',c.name,c.type,c.\"notnull\",c.dflt_value,c.pk),s.sql)
+                 FROM sqlite_schema s LEFT JOIN pragma_table_info(s.name) c ON s.type='table'
+                 WHERE s.name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let old = Old::new();
+    let mut store = Service::open(old.root.path()).unwrap();
+    store.session(old.group, &key(MINA)).unwrap();
+    let new = store
+        .create(&key(MINA), [9; 16], "New", "Mina")
+        .unwrap()
+        .group;
+    drop(store);
+    let spaces = old.root.path().join("spaces");
+    let new = parts(spaces.join(hex::encode(new)).join("space.sqlite"));
+    assert!(new.len() > 100);
+    let missing: Vec<_> = new.difference(&parts(old.file())).cloned().collect();
+    assert_eq!(missing, Vec::<String>::new());
 }
 
 /// The server before the update looks at a hosted file's application ID and
