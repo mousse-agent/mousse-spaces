@@ -771,9 +771,11 @@ fn a_bot_disabled_with_its_runner_device_is_not_listed_and_takes_no_set() {
     assert_eq!(a.limits(JO).1, vec![limit(a.build, &[])]);
     let kept: i64 = a
         .file()
-        .query_row("SELECT count(*) FROM bot_limits WHERE bot=?", [helper], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT count(*) FROM bot_limits WHERE bot=?",
+            [helper],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(kept, 1);
     assert!(denied(a.set_limits(JO, a.jo, 63, 1, &[(helper, vec![])])));
