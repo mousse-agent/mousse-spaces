@@ -17,6 +17,7 @@ mod devices;
 mod opened;
 pub use devices::{Device, Devices};
 mod bot_keys;
+mod bot_limits;
 pub use bot_keys::BoundBot;
 mod bots;
 pub use bots::{Ask, BotIdentity, BotSession, Mention, Sent};

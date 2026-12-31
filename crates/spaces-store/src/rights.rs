@@ -206,8 +206,10 @@ pub(crate) fn set_answer_right(db: &Connection, bot: Id, right: &AnswerRight) ->
     Ok(())
 }
 
-/// A member left: out of every role and every right by name.
+/// A member left: out of every role and every right by name, and their
+/// bots' limits go.
 pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
+    crate::bot_limits::forget_owner(db, member)?;
     if marked(db)? {
         db.execute("DELETE FROM role_members WHERE member=?", [member])?;
         if crate::bots::has_table(db, "role_joins")? {
@@ -218,8 +220,9 @@ pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
     Ok(())
 }
 
-/// A bot was removed: its right goes with it.
+/// A bot was removed: its right and its limit go with it.
 pub(crate) fn forget_bot(db: &Connection, bot: Id) -> Result<()> {
+    crate::bot_limits::forget_bot(db, bot)?;
     if marked(db)? {
         db.execute("DELETE FROM bot_right_roles WHERE bot=?", [bot])?;
         db.execute("DELETE FROM bot_right_people WHERE bot=?", [bot])?;

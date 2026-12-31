@@ -70,9 +70,13 @@ const KEPT: i64 = 64;
 /// receipt at least twice that long so an operation can never commit twice.
 const REPLAY_MS: u64 = 600_000;
 
-/// Whether this device already used `op` for a mute.
+/// Whether this device already used `op` for a mute or a bot limits set
+/// (`bot_limits`), both outside the Group receipts.
 pub(crate) fn mute_op_taken(db: &Connection, key: spaces_core::PublicKey, op: Id) -> Result<bool> {
     let key = key.as_bytes().as_slice();
+    if crate::bot_limits::op_taken(db, key, op)? {
+        return Ok(true);
+    }
     if table(db, "mute_receipts")?
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM mute_receipts WHERE actor=? AND op=?)",
@@ -142,8 +146,9 @@ impl Session<'_> {
                     None => {}
                 }
             }
-            // Its receipt is gone, but the ID stays used.
-            if retired(db, key, op)? {
+            // Its receipt is gone, but the ID stays used. A bot limits set
+            // keeps its own receipts.
+            if retired(db, key, op)? || crate::bot_limits::op_taken(db, key, op)? {
                 return Err(Conflict.into());
             }
             // One operation ID per device, whatever the command kind.
@@ -222,11 +227,12 @@ impl Session<'_> {
     }
 }
 
-/// A device's mute receipts and tombstones, once it can sign no more: its
+/// A device's mute and bot limits receipts and tombstones, once it can sign no more: its
 /// key is revoked for good, so no command can reuse one of its operation
 /// IDs. `devices` selects the `devices` rows by `arg`.
 pub(crate) fn forget_signer(db: &Connection, devices: &str, arg: Id) -> Result<()> {
-    for table in ["mute_receipts", "retired_ops"] {
+    let tables = ["mute_receipts", "retired_ops"];
+    for table in tables.into_iter().chain(crate::bot_limits::SIGNER_TABLES) {
         if self::table(db, table)? {
             db.execute(
                 &format!(
