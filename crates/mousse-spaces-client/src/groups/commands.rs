@@ -105,7 +105,7 @@ pub(super) struct Receipt {
 }
 
 /// Look up a journaled command. A changed request under the same opId conflicts.
-fn journaled(
+pub(super) fn journaled(
     db: &rusqlite::Connection,
     scope: &str,
     op: &str,
@@ -167,7 +167,7 @@ async fn replay(
     })
 }
 
-fn restore(client: &Client<'_, Binding>, record: &[u8]) -> Result<PreparedCommand> {
+pub(super) fn restore(client: &Client<'_, Binding>, record: &[u8]) -> Result<PreparedCommand> {
     client.restore_command(record).map_err(|e| match e {
         spaces_client::Error::Invalid => STORAGE,
         other => other.into(),
@@ -377,6 +377,16 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
         return Err(UNKNOWN);
     };
     let mut client = connect_anew(&profile.groups, scope).await?;
+    // A bot limits set answers with the owner's limits version.
+    let kind = serde_json::from_str::<Value>(&request).map_err(|_| STORAGE)?["kind"].clone();
+    if kind == super::bot_limits::KIND {
+        return match super::bot_limits::status_of(&mut client, &record).await? {
+            Ok(version) => Ok(Some(json!({"opId":op,"state":"committed",
+                "result":super::bot_limits::answer(scope, version)}))),
+            Err(spaces_client::Error::Denied) => Err(DENIED),
+            Err(other) => Err(other.into()),
+        };
+    }
     match receipt_id(&mut client, &request, &record).await? {
         Ok(id) => {
             keep_receipt(&mut profile.db, scope, op, id)?;

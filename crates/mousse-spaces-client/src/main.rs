@@ -503,6 +503,8 @@ async fn serve(
                                     | Operation::BotsMentions
                                     | Operation::BotsReply
                                     | Operation::BotsReplyStatus
+                                    | Operation::BotsLimitsRead
+                                    | Operation::BotsLimitsSet
                                     | Operation::Retention
                                     | Operation::ChannelPosting
                                     | Operation::ChannelMute

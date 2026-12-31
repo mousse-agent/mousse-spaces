@@ -335,6 +335,12 @@ pub enum Operation {
     BotsReply,
     #[serde(rename = "groups.bots.reply.status")]
     BotsReplyStatus,
+    /// Which bots this member's bots may start (`bot-limits-v1`); listed in
+    /// `groups.features` only where the Group's server keeps them.
+    #[serde(rename = "groups.bots.limits.read")]
+    BotsLimitsRead,
+    #[serde(rename = "groups.bots.limits.set")]
+    BotsLimitsSet,
     #[serde(rename = "groups.hosted.sync")]
     HostedSync,
     #[serde(rename = "groups.hosted.clear")]
@@ -480,6 +486,9 @@ pub const CAPABILITIES: [&str; 133] = [
     "groups.bots.reply",
     "groups.bots.reply.status",
     "groups.bots.asks",
+    // Per Group only where its server echoed `bot-limits-v1` (`groups.features`).
+    "groups.bots.limits.read",
+    "groups.bots.limits.set",
     "groups.retention",
     "groups.channels.posting",
     "groups.channels.mute",

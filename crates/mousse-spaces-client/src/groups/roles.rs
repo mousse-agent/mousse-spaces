@@ -531,6 +531,10 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     if super::reactions::offered(&client) {
         methods.extend(super::reactions::METHODS);
     }
+    // Only when this Group's server keeps bot limits (`bot-limits-v1`).
+    if client.supports_bot_limits() {
+        methods.extend(super::bot_limits::METHODS);
+    }
     let mut personal = false;
     if let Some(d) = d.as_ref().filter(|_| client.supports_roles()) {
         methods.extend(["groups.roles.list", "groups.rights.read"]);

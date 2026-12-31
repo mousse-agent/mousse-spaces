@@ -17,6 +17,7 @@ mod roles;
 pub use roles::METHODS as PERMISSION_METHODS;
 mod account;
 mod bot_binds;
+mod bot_limits;
 mod bots;
 mod commands;
 mod creation;
@@ -948,6 +949,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         }
         Operation::Audience => boxed(move || audience::audience(profile, input)).await,
         Operation::Features => boxed(move || roles::features(profile, input)).await,
+        Operation::BotsLimitsRead => boxed(move || bot_limits::read(profile, input)).await,
+        Operation::BotsLimitsSet => boxed(move || bot_limits::set(profile, input)).await,
         Operation::RolesList => boxed(move || roles::list(profile, input)).await,
         Operation::RolesSave => boxed(move || roles::save(profile, input)).await,
         Operation::RolesRemove => boxed(move || roles::remove(profile, input)).await,
