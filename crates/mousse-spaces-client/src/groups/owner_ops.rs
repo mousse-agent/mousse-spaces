@@ -117,14 +117,17 @@ pub(super) async fn session(profile: &mut Profile, input: &str) -> Result<Value>
     // expiring pass answers `pass_required` (with `pass.needed`) before
     // anything is read or written, so the desktop can renew it. Every other
     // failure stays closed.
-    let mut client = connect(&profile.groups, handle).await.map_err(|e| {
+    let closed = |e| {
         if e == crate::profile::PASS_REQUIRED {
             e
         } else {
             CANNOT_CHECK
         }
-    })?;
-    let d = client.group_directory().await.map_err(|_| CANNOT_CHECK)?;
+    };
+    let opened = connect(&profile.groups, handle).await;
+    let mut client = opened.map_err(closed)?;
+    let read = client.group_directory().await;
+    let d = read.map_err(|e| closed(e.into()))?;
     let member = client.member();
     // The member the login was bound to must be the one the verified
     // directory names as this reader, in this Group.

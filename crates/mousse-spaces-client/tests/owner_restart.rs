@@ -436,8 +436,8 @@ async fn receipts_and_publications_survive_a_killed_client_and_end_with_the_owne
     // The Group's owner changes (Mina hands it to Sam): a new receipt is refused.
     let op_id = [42u8; 16];
     let successor_key = key(5);
-    let successor = e.open(&successor_key, g.group).await.unwrap();
-    let acceptance = successor.accept_ownership(op_id).unwrap();
+    let mut successor = e.open(&successor_key, g.group).await.unwrap();
+    let acceptance = successor.accept_ownership(op_id).await.unwrap();
     drop(successor);
     let owner_key = key(3);
     let mut owner = e.open(&owner_key, g.group).await.unwrap();

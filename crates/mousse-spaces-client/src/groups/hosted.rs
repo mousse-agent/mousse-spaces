@@ -273,6 +273,7 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     profile.initializing.remove(&op);
     enroll_hosted_signer(
         &mut profile.groups,
+        &profile.connections,
         profile.profile_id,
         created.group,
         key,
@@ -512,7 +513,9 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
                 return Err(UNAVAILABLE);
             }
             if let Some(b) = profile.groups.iter().find(|b| b.hosts(space)) {
+                let pass = supplied.pass.clone();
                 b.hosted().ok_or(crate::DENIED)?.supply(supplied)?;
+                b.kept.renew(pass);
             } else {
                 let op = recovery_op.ok_or(crate::DENIED)?;
                 // Only persist the signed destination after all pass checks.
@@ -860,6 +863,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
             let signer = store.open(&alias).map_err(|_| crate::STORAGE)?;
             enroll_hosted_signer(
                 &mut profile.groups,
+                &profile.connections,
                 profile.profile_id,
                 space,
                 signer,
@@ -895,6 +899,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
             if !profile.groups.iter().any(|g| g.hosts(space)) {
                 enroll_hosted_signer(
                     &mut profile.groups,
+                    &profile.connections,
                     profile.profile_id,
                     space,
                     signer,
@@ -946,6 +951,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
         let signer = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
         enroll_hosted_signer(
             &mut profile.groups,
+            &profile.connections,
             profile.profile_id,
             space,
             Box::new(signer),

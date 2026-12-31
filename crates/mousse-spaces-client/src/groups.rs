@@ -147,20 +147,52 @@ enum Login<'a> {
     Refused,
 }
 
-/// Log in to one enrolled Group, at its own server and no other. A hosted Group uses the node and `open`
+/// A connection to one enrolled Group: the one kept since the last request
+/// ([`Binding::kept`]), or else a new one ([`sign_in`]). The server checks
+/// access on every request, not here: a caller that acts on this alone, with
+/// no request after it, asks for `revision` first.
+async fn login(entry: &Binding) -> Result<Login<'_>> {
+    let (endpoint, pass) = match &entry.home {
+        Home::Plus(hosted) => {
+            let s = hosted.usable()?;
+            (s.endpoint.into(), Some((hosted, s.pass, s.expires)))
+        }
+        Home::Private(server) => (server.clone(), None),
+    };
+    let kept = entry.kept.take(&endpoint, entry, entry.group, entry);
+    let Some(mut client) = kept.await else {
+        return sign_in(entry).await;
+    };
+    if let Some((hosted, pass, expires)) = pass {
+        // A pass that came while the connection was in use.
+        if client.pass_ends().is_none_or(|end| end < expires) && client.reauth(pass).await.is_err()
+        {
+            // A sign-in finds out why.
+            return sign_in(entry).await;
+        }
+        if hosted.is_fresh() && client.pass_ends() == Some(expires) {
+            hosted.accepted();
+        }
+    }
+    Ok(Login::Open(Ok(client)))
+}
+
+/// Log in to one enrolled Group, at its own server and no other, on a new
+/// connection. A hosted Group uses the node and `open`
 /// pass its parent supplied; without a live pass this fails with
 /// `pass_required` and raises `pass.needed`. A node that refuses a pass it
 /// may have accepted before is treated the same way, so the parent fetches
 /// a fresh one. A node that refuses a fresh pass twice in a row does not
 /// admit this device (revoked, reinstalled, or enrollment off): that is
 /// `access_denied`, and no further pass is asked for.
-async fn login(entry: &Binding) -> Result<Login<'_>> {
+async fn sign_in(entry: &Binding) -> Result<Login<'_>> {
     let hosted = match &entry.home {
         Home::Plus(hosted) => hosted,
         Home::Private(server) => {
+            let opened = server.open_with_signer(entry, entry.group).await;
             return Ok(Login::Open(
-                server.open_with_signer(entry, entry.group).await,
-            ))
+                opened.map(|client| client.keep(&entry.kept, server, entry)),
+            ));
         }
     };
     let s = hosted.usable()?;
@@ -183,15 +215,47 @@ async fn login(entry: &Binding) -> Result<Login<'_>> {
         }
         Err(_) => {}
     }
-    Ok(Login::Open(opened))
+    Ok(Login::Open(opened.map(|client| {
+        client.keep(&entry.kept, &s.endpoint, entry)
+    })))
 }
 
-async fn connect<'a>(groups: &'a [Binding], handle: &str) -> Result<Client<'a, Binding>> {
-    let entry = groups.iter().find(|g| g.handle == handle).ok_or(DENIED)?;
-    match login(entry).await? {
+/// For a client that found its kept connection lost.
+impl spaces_client::SignIn<Binding> for Binding {
+    fn sign_in(&self) -> spaces_client::SigningIn<'_, Binding> {
+        use spaces_client::Error;
+        Box::pin(async {
+            match sign_in(self).await {
+                Ok(Login::Open(opened)) => opened,
+                Ok(Login::Refused) | Err(PASS_REQUIRED) => Err(Error::PassRequired),
+                Err(DENIED) => Err(Error::Denied),
+                Err(UNAVAILABLE) => Err(Error::Transport),
+                Err(_) => Err(Error::StorageUnavailable),
+            }
+        })
+    }
+}
+
+fn opened(login: Login<'_>) -> Result<Client<'_, Binding>> {
+    match login {
         Login::Open(opened) => Ok(opened?),
         Login::Refused => Err(PASS_REQUIRED),
     }
+}
+
+fn binding<'a>(groups: &'a [Binding], handle: &str) -> Result<&'a Binding> {
+    groups.iter().find(|g| g.handle == handle).ok_or(DENIED)
+}
+
+async fn connect<'a>(groups: &'a [Binding], handle: &str) -> Result<Client<'a, Binding>> {
+    opened(login(binding(groups, handle)?).await?)
+}
+
+/// A new connection, where the sign-in itself is asked for: a live watch has
+/// one of its own, a saved command's receipt may be of a device that left, and
+/// a device whose account list ran out opens with the next one instead.
+async fn connect_anew<'a>(groups: &'a [Binding], handle: &str) -> Result<Client<'a, Binding>> {
+    opened(sign_in(binding(groups, handle)?).await?)
 }
 
 /// True until a newly enrolled device has seen this Group's channels once.
@@ -1553,7 +1617,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             None
         }
     };
-    let connected = connect(&profile.groups, &req.group_id).await;
+    let connected = connect_anew(&profile.groups, &req.group_id).await;
     let mut client = match connected {
         Ok(client) => client,
         Err(f) => return Err(refused(profile, &req.group_id, f).await),

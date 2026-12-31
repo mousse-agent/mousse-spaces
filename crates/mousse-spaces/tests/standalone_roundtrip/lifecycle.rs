@@ -63,11 +63,11 @@ async fn leave_transfer_and_delete_follow_group_roles() {
 
     // Leaving removes the member's grants, devices and the bots they own.
     // A lost reply to the leave is still recovered by status, and nothing else.
-    let leaver = e.open(&jo, g.group).await.unwrap();
+    let mut leaver = e.open(&jo, g.group).await.unwrap();
     let leave = leaver
         .prepare_command([7; 16], Action::RemoveMember(jo_id))
         .unwrap();
-    let left_at = leaver.revision() + 1;
+    let left_at = leaver.revision().await.unwrap() + 1;
     lose_reply(leaver, &leave, e, &mina, g.group).await;
     // Later Group changes stay invisible to the departed device.
     let mut owner = e.open(&mina, g.group).await.unwrap();
@@ -76,7 +76,7 @@ async fn leave_transfer_and_delete_follow_group_roles() {
         .await
         .unwrap();
     let mut departed = e.open(&jo, g.group).await.unwrap();
-    assert_eq!(departed.revision(), left_at);
+    assert_eq!(departed.revision().await.unwrap(), left_at);
     assert_eq!(departed.command_status(&leave).await, Ok(None));
     let mut departed = e.open(&jo, g.group).await.unwrap();
     assert!(matches!(
@@ -90,8 +90,8 @@ async fn leave_transfer_and_delete_follow_group_roles() {
     assert!(info.bot_ids.is_empty());
 
     // Only the owner transfers, and only with the successor's fresh consent.
-    let successor = e.open(&sam, g.group).await.unwrap();
-    let forged = owner.accept_ownership([8; 16]).unwrap();
+    let mut successor = e.open(&sam, g.group).await.unwrap();
+    let forged = owner.accept_ownership([8; 16]).await.unwrap();
     assert_eq!(
         owner
             .command(
@@ -105,7 +105,7 @@ async fn leave_transfer_and_delete_follow_group_roles() {
         Err(Error::Denied)
     );
     let mut owner = e.open(&mina, g.group).await.unwrap();
-    let other_op = successor.accept_ownership([10; 16]).unwrap();
+    let other_op = successor.accept_ownership([10; 16]).await.unwrap();
     assert_eq!(
         owner
             .command(
@@ -119,7 +119,7 @@ async fn leave_transfer_and_delete_follow_group_roles() {
         Err(Error::Denied)
     );
     let mut owner = e.open(&mina, g.group).await.unwrap();
-    let acceptance = successor.accept_ownership([11; 16]).unwrap();
+    let acceptance = successor.accept_ownership([11; 16]).await.unwrap();
     let draft = owner
         .prepare_command(
             [11; 16],
@@ -181,16 +181,20 @@ async fn lose_reply(
     observer: &SoftwareKey,
     group: Id,
 ) {
-    let expected = sender.revision() + 1;
+    let expected = sender.revision().await.unwrap() + 1;
     let _unread = sender.transmit_command(saved).await.unwrap();
     timeout(Duration::from_secs(10), async {
         loop {
             match e.open(observer, group).await {
-                Ok(c) if c.revision() >= expected => return,
+                Ok(mut c) => {
+                    if c.revision().await.unwrap() >= expected {
+                        return;
+                    }
+                }
                 // After deletion the observer can no longer open.
                 Err(_) => return,
-                _ => tokio::time::sleep(Duration::from_millis(20)).await,
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await

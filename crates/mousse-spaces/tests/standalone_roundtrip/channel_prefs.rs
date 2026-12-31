@@ -61,7 +61,7 @@ async fn admins_only_posting_and_personal_mutes() {
     let draft = early.prepare(design, "Before").unwrap();
     let mut admin = e.open(&sam, g.group).await.unwrap();
     assert_eq!(admin.command([7; 16], posting(true)).await, Ok(None));
-    assert_eq!(admin.revision(), 6);
+    assert_eq!(admin.revision().await.unwrap(), 6);
     assert!(admin.channel_info(design).await.unwrap().admins_only);
     assert!(matches!(
         early.transmit(&draft).await.unwrap().acknowledge().await,
@@ -86,7 +86,7 @@ async fn admins_only_posting_and_personal_mutes() {
     let _unread = member.transmit_command(&mute).await.unwrap();
     let mut member = e.open(&jo, g.group).await.unwrap();
     assert_eq!(member.command_status(&mute).await, Ok(Some(design)));
-    assert_eq!(member.revision(), 6);
+    assert_eq!(member.revision().await.unwrap(), 6);
     assert!(member.channel_info(design).await.unwrap().muted);
     let mut admin = e.open(&sam, g.group).await.unwrap();
     assert!(!admin.channel_info(design).await.unwrap().muted);

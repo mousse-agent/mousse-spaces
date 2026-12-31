@@ -24,11 +24,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         loop {
             let body = joiner.request().encode();
-            let f = self
-                .ready()
-                .await?
-                .exchange("reactions", body, "ok")
-                .await?;
+            let f = self.ask("reactions", body).await?;
             if joiner.take(wr::Page::decode(f)?)? {
                 return Ok(joiner.done);
             }
@@ -51,7 +47,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             emoji: emoji.map(str::to_owned),
         }
         .encode();
-        let f = self.ready().await?.exchange("react", body, "ok").await?;
+        let f = self.ask("react", body).await?;
         let (entry, incomplete) = Entry::decode_react(f)?;
         if entry.message != message {
             return Err(Error::Invalid);

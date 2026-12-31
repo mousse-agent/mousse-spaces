@@ -1,7 +1,7 @@
 //! Unread counts from a server that leaves out the member's own messages from
 //! every one of its devices (`channel.unread`). Without that server, or when
 //! it refuses, `summary` takes this device's own sends off instead.
-use super::{awaiting_baseline, login, Binding, Login};
+use super::{awaiting_baseline, Binding, Login};
 use crate::{Result, DENIED};
 use rusqlite::Connection;
 use spaces_client::{ChannelSummary, Client, Error};
@@ -104,7 +104,7 @@ fn needs_check(error: &Error) -> bool {
 /// knows, whether this device can still read the Group. `DENIED` only on a
 /// refusal; when it cannot tell, the directory already read stands.
 async fn still_member(entry: &Binding) -> Result<()> {
-    let mut client = match login(entry).await {
+    let mut client = match super::sign_in(entry).await {
         Ok(Login::Open(Ok(client))) => client,
         Ok(Login::Open(Err(Error::Denied)) | Login::Refused) => return Err(DENIED),
         Err(error) if error == DENIED => return Err(DENIED),

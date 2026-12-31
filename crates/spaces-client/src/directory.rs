@@ -23,13 +23,6 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
         self.group
     }
 
-    fn check_revision(&self, revision: u64) -> Result<()> {
-        if revision != self.revision {
-            return Err(Error::Stale);
-        }
-        Ok(())
-    }
-
     /// The most rows of `list` this server gives at once.
     fn page_limit(&self, list: List) -> u64 {
         if self.transport.large_rosters {
@@ -44,9 +37,7 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
             return Err(Error::Limit);
         }
         let fields = self
-            .ready()
-            .await?
-            .exchange(T::LIST.verb(), T::LIST.request(after, limit), "ok")
+            .ask(T::LIST.verb(), T::LIST.request(after, limit))
             .await?;
         let page = Page::decode(fields, after, limit)?;
         self.check_revision(page.revision)?;
@@ -88,9 +79,7 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
     pub async fn channel_state(&mut self, channel: Id) -> Result<ChannelInfo> {
         let lists = !self.transport.large_rosters;
         let fields = self
-            .ready()
-            .await?
-            .exchange("channel.info", ChannelInfo::request(channel, lists), "ok")
+            .ask("channel.info", ChannelInfo::request(channel, lists))
             .await?;
         let info = ChannelInfo::decode(fields, channel, self.member, lists)?;
         self.check_revision(info.revision)?;
@@ -131,11 +120,7 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
         let mut after = None;
         loop {
             let body = ChannelRoster::request(channel, list, after);
-            let fields = self
-                .ready()
-                .await?
-                .exchange("channel.roster", body, "ok")
-                .await?;
+            let fields = self.ask("channel.roster", body).await?;
             let page = ChannelRoster::decode(fields, after)?;
             self.check_revision(page.revision)?;
             ids.extend(page.ids);

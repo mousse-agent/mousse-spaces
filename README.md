@@ -221,6 +221,20 @@ are removed. Unknown, removed and unrelated requests return `access_denied`.
 Approval status requires a matching active device and an approval recorded by
 this version. Older approvals have no pending ID binding. Use `open` for them.
 
+### Keeping a connection between requests
+
+A `Client` closes its connection when it is dropped. With
+`client.keep(&kept, &endpoint, &again)` it goes to `kept` instead, unless an
+answer on it is missing or was an error, and `kept.take(..)` hands it to the
+next `Client` of the same device and Group. `Kept` holds one connection, open
+with pings, and shows a hosted server a newer pass with `renew(pass)`. The
+server checks access on every request, so a removed device is refused on the
+next one. A kept connection may be lost without a sign: the first read on it
+is then asked once more after `again` signed in, and anything else is sent
+only once the server was heard.
+Places made with `Kept::among(&connections)` close together with
+`connections.keep(false)`, and keep nothing until `connections.keep(true)`.
+
 ### Recovering an administrative command
 
 For a recoverable member operation, call `Client::prepare_command(op, action)`
@@ -434,7 +448,8 @@ The server has 64 sign-in slots. Other connections wait, even if they are
 for a different Group. There is no fixed limit on signed-in or live devices.
 When sizing the file descriptor limit (`ulimit -n`, `LimitNOFILE=`), count
 one per socket and allow for each open database and its `-wal` and `-shm`
-files. If the system runs out of descriptors, new sockets wait and connected
+files. A device usually has two sockets for each of its Groups: one that
+watches and one kept between requests. An idle one takes about 30 KB of memory. If the system runs out of descriptors, new sockets wait and connected
 devices stay. A socket has no limit on how many requests it sends; it has one
 outstanding request at a time, a 60-second idle timeout and a 5-second write timeout.
 A server takes any number of Groups. A Group has no limit on people, bots,

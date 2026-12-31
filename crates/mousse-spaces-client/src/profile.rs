@@ -5,7 +5,7 @@ use crate::{
 use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
-use spaces_client::Address;
+use spaces_client::{Address, Connections, Kept};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -44,6 +44,10 @@ pub(crate) struct Binding {
     pub(crate) public: PublicKey,
     signer: Box<dyn SpaceSigner>,
     pub(crate) home: Home,
+    /// This device's connection to this Group between two requests. It ends
+    /// with the binding: when the Group is left, the account signs out or the
+    /// profile closes.
+    pub(crate) kept: Kept,
 }
 
 impl Binding {
@@ -496,6 +500,7 @@ pub struct Profile {
     /// key. Empty for a profile with only hosted Groups.
     pub(crate) servers: Vec<Arc<Endpoint>>,
     pub(crate) groups: Vec<Binding>,
+    pub(crate) connections: Connections,
     pub(crate) db: Connection,
     pub(crate) profile_id: Id,
     /// DER roots for hosted nodes; `None` uses the public WebPKI roots.
@@ -671,6 +676,7 @@ fn reviewed_server<'a>(servers: &'a [Arc<Endpoint>], reviewed: &str) -> Option<&
 /// Bind one enrolled Group under its stable, profile-scoped handle.
 fn enroll(
     groups: &mut Vec<Binding>,
+    connections: &Connections,
     profile_id: Id,
     endpoint: &Arc<Endpoint>,
     group: Id,
@@ -685,6 +691,7 @@ fn enroll(
             public,
             signer,
             home: Home::Private(endpoint.clone()),
+            kept: Kept::among(connections),
         },
     )
 }
@@ -779,6 +786,7 @@ pub(crate) fn hosted_handle(profile_id: Id, group: Id, public: &PublicKey) -> St
 }
 
 pub(crate) fn hosted_binding_signer(
+    connections: &Connections,
     profile_id: Id,
     group: Id,
     signer: Box<dyn SpaceSigner>,
@@ -804,6 +812,7 @@ pub(crate) fn hosted_binding_signer(
         public,
         signer,
         home: Home::Plus(Box::new(hosted)),
+        kept: Kept::among(connections),
     }
 }
 
@@ -813,6 +822,7 @@ pub(crate) fn hosted_binding_signer(
 /// Space moves.
 pub(crate) fn enroll_hosted_signer(
     groups: &mut Vec<Binding>,
+    connections: &Connections,
     profile_id: Id,
     group: Id,
     signer: Box<dyn SpaceSigner>,
@@ -821,11 +831,12 @@ pub(crate) fn enroll_hosted_signer(
 ) -> Result<()> {
     push(
         groups,
-        hosted_binding_signer(profile_id, group, signer, pins, joined),
+        hosted_binding_signer(connections, profile_id, group, signer, pins, joined),
     )
 }
 
 fn hosted_binding(
+    connections: &Connections,
     profile_id: Id,
     group: Id,
     secret: &[u8; 32],
@@ -834,6 +845,7 @@ fn hosted_binding(
 ) -> Result<Binding> {
     let signer = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
     Ok(hosted_binding_signer(
+        connections,
         profile_id,
         group,
         Box::new(signer),
@@ -1237,11 +1249,12 @@ impl Profile {
         // the same Group finds its place free.
         let retired = departed(&db)?;
         let mut groups: Vec<Binding> = Vec::new();
+        let connections = Connections::default();
         for (server, PrivateServer { enrollments, .. }) in servers.iter().zip(provisioned) {
             for Enrollment { group, signer } in enrollments {
                 let handle = private_handle(profile_id, server, group, &signer.public_key());
                 if !retired.contains(&handle) {
-                    enroll(&mut groups, profile_id, server, group, signer)?;
+                    enroll(&mut groups, &connections, profile_id, server, group, signer)?;
                 }
             }
         }
@@ -1270,7 +1283,14 @@ impl Profile {
             {
                 continue;
             }
-            enroll(&mut groups, profile_id, server, group, Box::new(key))?;
+            enroll(
+                &mut groups,
+                &connections,
+                profile_id,
+                server,
+                group,
+                Box::new(key),
+            )?;
         }
         // Hosted creations and approved applicants use the original device key.
         let hosted: Vec<(Id, [u8; 32], bool)> = db
@@ -1284,8 +1304,14 @@ impl Profile {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (group, secret, joined) in hosted {
-            let binding =
-                hosted_binding(profile_id, group, &Zeroizing::new(secret), &pins, joined)?;
+            let binding = hosted_binding(
+                &connections,
+                profile_id,
+                group,
+                &Zeroizing::new(secret),
+                &pins,
+                joined,
+            )?;
             if retired.contains(&binding.handle) || groups.iter().any(|g| g.hosts(group)) {
                 continue;
             }
@@ -1294,6 +1320,7 @@ impl Profile {
         let mut profile = Self {
             servers,
             groups,
+            connections,
             db,
             profile_id,
             hosted_roots: None,
@@ -1375,6 +1402,7 @@ impl Profile {
             }
             enroll_hosted_signer(
                 &mut self.groups,
+                &self.connections,
                 self.profile_id,
                 group,
                 signer,
@@ -1422,6 +1450,8 @@ impl Profile {
         for b in &self.groups {
             if let Some(h) = b.hosted() {
                 h.drop_unpinned();
+                // Its pass may be from an issuer that is no longer pinned.
+                b.kept.close();
             }
         }
         let pins = self.plus_issuers.clone();
@@ -1535,6 +1565,7 @@ impl Profile {
         if self.on_server(server, group).is_none() {
             enroll(
                 &mut self.groups,
+                &self.connections,
                 self.profile_id,
                 server,
                 group,
@@ -1612,16 +1643,17 @@ mod binding_tests {
         };
         let (a, b) = (server(1), server(2));
         let mut groups = Vec::new();
-        enroll(&mut groups, [0; 16], &a, [5; 16], key(3)).unwrap();
-        enroll(&mut groups, [0; 16], &b, [5; 16], key(3)).unwrap();
+        let all = Connections::default();
+        enroll(&mut groups, &all, [0; 16], &a, [5; 16], key(3)).unwrap();
+        enroll(&mut groups, &all, [0; 16], &b, [5; 16], key(3)).unwrap();
         assert_ne!(groups[0].handle, groups[1].handle);
         assert!(groups[0].on(&a.server) && groups[1].on(&b.server));
         assert_eq!(
-            enroll(&mut groups, [0; 16], &a, [5; 16], key(4)),
+            enroll(&mut groups, &all, [0; 16], &a, [5; 16], key(4)),
             Err(crate::FULL)
         );
         let pins = Pins::default();
-        let hosted = |n| hosted_binding([0; 16], [5; 16], &[n; 32], &pins, false).unwrap();
+        let hosted = |n| hosted_binding(&all, [0; 16], [5; 16], &[n; 32], &pins, false).unwrap();
         push(&mut groups, hosted(3)).unwrap();
         assert_eq!(push(&mut groups, hosted(4)), Err(crate::FULL));
         let found: Vec<bool> = groups.iter().map(|g| g.hosts([5; 16])).collect();

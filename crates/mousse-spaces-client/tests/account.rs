@@ -352,6 +352,17 @@ async fn an_existing_operation_on_a_suspended_device_is_access_denied() {
     let reply = call(desktop, refresh).await.unwrap();
     assert_eq!(reply["freshUntil"], json!(fresh_until));
     desktop.request(Operation::Devices, &devices).await.unwrap();
+
+    // Its list runs out while its connection is kept: the next one opens it.
+    w.file()
+        .execute("UPDATE account_devices SET fresh_until=1", [])
+        .unwrap();
+    let refresh = json!({"action":"refresh","groupId":w.handle,
+        "list":b64(&list(4, w.not_after, &[endpoint_of(&k)])),"chain":chain()});
+    let desktop = &mut w.desktop;
+    let reply = call(desktop, refresh).await.unwrap();
+    assert_eq!(reply["freshUntil"], json!(fresh_until));
+    desktop.request(Operation::Devices, &devices).await.unwrap();
 }
 
 /// A list of 3,000 computers does not fit in a login frame: `redeem` sends

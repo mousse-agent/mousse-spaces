@@ -7,10 +7,15 @@ use spaces_core::{
     },
     Id,
 };
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::{
     net::{lookup_host, TcpStream},
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 use tokio_rustls::{
     client::TlsStream,
@@ -22,16 +27,53 @@ use tokio_rustls::{
 };
 use tokio_tungstenite::{
     client_async_with_config,
-    tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig, Message},
+    tungstenite::{
+        client::IntoClientRequest,
+        protocol::{frame::coding::CloseCode, WebSocketConfig},
+        Message,
+    },
     WebSocketStream,
 };
 
 /// Keep idle subscribed sockets alive across proxies (e.g. Cloudflare's ~100 s idle timeout).
 const KEEPALIVE: Duration = Duration::from_secs(25);
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How soon a connection that was not used for a while must show that it
+/// still reaches the server. A ping is answered between two requests, so this
+/// is one round trip, whatever the server has to do for the request.
+const PROOF: Duration = Duration::from_secs(3);
+/// Heard this recently, a connection needs no proof. The parts of a file go
+/// one after another and would each wait for a round trip more.
+const RECENT: Duration = Duration::from_secs(1);
+/// The server closes a connection it did not hear for 60 s.
+const IDLE: Duration = Duration::from_secs(55);
+
+/// When the server was last heard. Some clocks stand still while the computer
+/// sleeps, so the time of day is looked at too.
+struct Heard(Instant, SystemTime);
+impl Heard {
+    fn now() -> Self {
+        Self(Instant::now(), SystemTime::now())
+    }
+    fn ago(&self) -> Duration {
+        self.0.elapsed().max(self.1.elapsed().unwrap_or_default())
+    }
+}
+
 type Socket = WebSocketStream<TlsStream<TcpStream>>;
 pub(crate) struct Transport {
     socket: Socket,
+    /// Answers still to come.
+    owed: u32,
+    /// An answer was an error, or none came: nothing more is asked here.
+    ended: bool,
+    /// Taken from [`crate::Kept`], and nothing heard on it since: whether it
+    /// still reaches the server is not known.
+    unheard: bool,
+    /// When the server was last heard.
+    heard: Heard,
+    /// The feature names its `hello` carried.
+    names: Option<&'static [&'static str]>,
     group: Option<Id>,
     pub(crate) server_read_sync: bool,
     /// The server serves rosters of any size.
@@ -557,13 +599,15 @@ impl Transport {
         .await
     }
 
-    /// A connection with no Group, for the creator code exchange.
-    pub(crate) async fn connect_only(endpoint: &Endpoint) -> Result<Self> {
-        let socket = timeout(TIMEOUT, connect(endpoint))
-            .await
-            .map_err(|_| Error::Transport)??;
-        Ok(Self {
+    /// A connection before its `hello`: nothing asked or offered yet.
+    fn new(socket: Socket) -> Self {
+        Self {
             socket,
+            owed: 0,
+            ended: false,
+            unheard: false,
+            heard: Heard::now(),
+            names: None,
             group: None,
             server_read_sync: false,
             large_rosters: false,
@@ -589,7 +633,15 @@ impl Transport {
             named: false,
             server_bot_asks: false,
             features_asked: false,
-        })
+        }
+    }
+
+    /// A connection with no Group, for the creator code exchange.
+    pub(crate) async fn connect_only(endpoint: &Endpoint) -> Result<Self> {
+        let socket = timeout(TIMEOUT, connect(endpoint))
+            .await
+            .map_err(|_| Error::Transport)??;
+        Ok(Self::new(socket))
     }
 
     /// Connect and send `hello`, declaring `names` as optional features when given.
@@ -611,34 +663,7 @@ impl Transport {
         let socket = timeout(TIMEOUT, connect_via(endpoint, dial))
             .await
             .map_err(|_| Error::Transport)??;
-        let mut t = Self {
-            socket,
-            group: None,
-            server_read_sync: false,
-            large_rosters: false,
-            large_commands: false,
-            unread_own: false,
-            server_unbounded: false,
-            server_long_names: false,
-            server_role_pages: false,
-            server_sealed: false,
-            server_private_pages: false,
-            server_live_reauth: false,
-            server_watch_resume: false,
-            server_device_request_pages: false,
-            server_watch_changes: false,
-            server_roles: false,
-            server_private: false,
-            server_owner_stream: false,
-            server_personal: false,
-            server_reactions: false,
-            server_files: false,
-            server_parts: false,
-            server_account: false,
-            named: false,
-            server_bot_asks: false,
-            features_asked: false,
-        };
+        let mut t = Self::new(socket);
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
         if let Some(names) = names {
             hello.push((3, Array(names.iter().map(|n| Text((*n).into())).collect())));
@@ -656,7 +681,7 @@ impl Transport {
         let client = random()?;
         let server = legacy::Server::of(endpoint);
         let declare = endpoint.declare_features && !legacy::is_legacy(&server);
-        let known = declare && wide::knows(&server);
+        let few = declare && legacy::takes_few(&server);
         let hello = |names: Option<&'static [&'static str]>| async move {
             // Boxed: the TLS connect future is large and debug builds on
             // Windows have small thread stacks.
@@ -673,20 +698,15 @@ impl Transport {
         let order = names::order();
         // Boxed: negotiating holds one connection while it opens the next,
         // which would double this future on small debug-build stacks.
-        let negotiating = names::negotiate(order, declare, known, hello);
+        let negotiating = names::negotiate(order, declare, few, hello);
         let negotiated = Box::pin(negotiating).await?;
-        // Remember a server that took the whole list; forget one that no
-        // longer does. Kept by address and signing key, never across keys.
-        if declare && order.len() > spaces_core::wire::OLD_HELLO_NAMES {
-            let took_all = negotiated.sent.is_some_and(|s| s.len() == order.len());
-            if took_all {
-                wide::remember(legacy::Server::of(endpoint));
-            } else if known {
-                wide::forget(&server);
-            }
-        }
         let (mut t, challenge, server_features) = negotiated.value;
-        let fell_back = declare && negotiated.sent.is_none();
+        let refused = match negotiated.sent {
+            _ if !declare => None,
+            None => Some(legacy::Takes::None),
+            Some(sent) if sent.len() < order.len() && !negotiated.wide => Some(legacy::Takes::Few),
+            Some(_) => None,
+        };
         // A name this client declares counts only if this hello carried it.
         let has_feature = |name: &str| {
             declare
@@ -731,6 +751,7 @@ impl Transport {
             return Err(Error::InvalidName);
         }
         t.group = group;
+        t.names = negotiated.sent;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;
         t.named = account_login(&login);
@@ -745,8 +766,8 @@ impl Transport {
         let response = response?;
         // Only a fallback whose signed challenge and login both verified
         // marks the server as older, and only for a while.
-        if fell_back {
-            legacy::remember(server);
+        if let Some(takes) = refused {
+            legacy::remember(server, takes);
         }
         Ok((t, response))
     }
@@ -762,7 +783,12 @@ impl Transport {
         if raw.len() > FRAME || (matches!(kind, "command" | "status") && raw.len() > CONTROL) {
             return Err(Error::Invalid);
         }
-        timeout(TIMEOUT, self.socket.send(Message::Binary(raw.into())))
+        self.owed += 1;
+        self.push(Message::Binary(raw.into())).await
+    }
+
+    async fn push(&mut self, message: Message) -> Result<()> {
+        timeout(TIMEOUT, self.socket.send(message))
             .await
             .map_err(|_| Error::Transport)?
             .map_err(|_| Error::Transport)
@@ -773,11 +799,27 @@ impl Transport {
     }
 
     async fn read_bounded(&mut self, id: Id, expected: &str, limit: usize) -> Result<Fields> {
-        let Some(Ok(Message::Binary(data))) = timeout(TIMEOUT, self.socket.next())
-            .await
-            .map_err(|_| Error::Transport)?
-        else {
-            return Err(Error::Transport);
+        let answer = self.answer(id, expected, limit).await;
+        match &answer {
+            Ok(_) => self.owed = self.owed.saturating_sub(1),
+            Err(_) => self.ended = true,
+        }
+        answer
+    }
+
+    /// The next answer. On a connection not heard since it was taken, the
+    /// server must be heard within [`PROOF`]; the answer itself may take as
+    /// long as on any other.
+    async fn answer(&mut self, id: Id, expected: &str, limit: usize) -> Result<Fields> {
+        let asked = Instant::now();
+        let data = loop {
+            let wait = if self.unheard { PROOF } else { TIMEOUT };
+            let next = timeout_at(asked + wait, self.next()).await;
+            match next.map_err(|_| Error::Transport)?? {
+                Message::Binary(data) => break data,
+                Message::Ping(_) | Message::Pong(_) => {}
+                _ => return Err(Error::Transport),
+            }
         };
         if data.len() > limit {
             return Err(Error::Invalid);
@@ -811,6 +853,99 @@ impl Transport {
             }),
             kind if kind == expected => Ok(fields),
             _ => Err(Error::Invalid),
+        }
+    }
+
+    /// What the server sends next. That it closed the connection is no sign
+    /// that it is still there: a sign-in then tells why.
+    async fn next(&mut self) -> Result<Message> {
+        match self.socket.next().await {
+            Some(Ok(Message::Close(_)) | Err(_)) | None => Err(Error::Transport),
+            Some(Ok(message)) => {
+                self.unheard = false;
+                self.heard = Heard::now();
+                Ok(message)
+            }
+        }
+    }
+
+    /// Whether another request may go on this connection: every answer came,
+    /// and none was an error. A request dropped halfway still owes one.
+    pub(crate) fn settled(&self) -> bool {
+        self.owed == 0 && !self.ended
+    }
+
+    /// Whether a new connection would offer the server the same names. False
+    /// after the host declared another one, and for a server that did not
+    /// take them all.
+    pub(crate) fn offers_all(&self) -> bool {
+        self.names == Some(names::order())
+    }
+
+    /// Taken for a new request. False when the server has closed it by now:
+    /// this computer slept, so its ping never went out.
+    pub(crate) fn taken(&mut self) -> bool {
+        self.unheard = true;
+        self.heard.ago() < IDLE
+    }
+
+    /// Whether this was taken from [`crate::Kept`] and never heard since.
+    pub(crate) fn unheard(&self) -> bool {
+        self.unheard
+    }
+
+    /// Ask on a connection that may be lost: the ping before the request is
+    /// answered at once, however long the answer itself takes.
+    pub(crate) async fn exchange_unheard(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
+        let ping = self.socket.feed(Message::Ping(Default::default()));
+        if ping.await.is_err() {
+            self.ended = true;
+            return Err(Error::Transport);
+        }
+        self.exchange(kind, body, "ok").await
+    }
+
+    /// Hear the server before something that must not be sent twice, unless
+    /// it was heard just now.
+    pub(crate) async fn prove(&mut self) -> Result<()> {
+        if self.heard.ago() < RECENT {
+            self.unheard = false;
+        }
+        if !self.unheard {
+            return Ok(());
+        }
+        let heard = async {
+            self.push(Message::Ping(Default::default())).await?;
+            let next = timeout(PROOF, self.next()).await;
+            match next.map_err(|_| Error::Transport)?? {
+                Message::Ping(_) | Message::Pong(_) => Ok(()),
+                _ => Err(Error::Transport),
+            }
+        }
+        .await;
+        self.ended |= heard.is_err();
+        heard
+    }
+
+    /// Hold the connection open between requests. Ends when it is lost: the
+    /// server closed it, or left a ping without an answer. May be dropped and
+    /// called again at any point.
+    pub(crate) async fn idle(&mut self) {
+        loop {
+            // Quiet for a while, then a ping that must be answered.
+            if let Ok(message) = timeout(KEEPALIVE, self.next()).await {
+                match message {
+                    Ok(Message::Ping(_) | Message::Pong(_)) => continue,
+                    _ => return,
+                }
+            }
+            if self.push(Message::Ping(Default::default())).await.is_err() {
+                return;
+            }
+            match timeout(TIMEOUT, self.next()).await {
+                Ok(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => return,
+            }
         }
     }
 
@@ -871,7 +1006,6 @@ async fn recv_event_or_reply<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     let deadline = reply_id.map(|_| tokio::time::Instant::now() + keepalive);
     let ping = tokio::time::sleep(keepalive);
     tokio::pin!(ping);
@@ -898,8 +1032,12 @@ where
                 }
                 Some(Ok(Message::Close(Some(close)))) => {
                     return Err(match close.code {
-                        CloseCode::Policy if close.reason == "update_required" => Error::UpdateRequired,
-                        CloseCode::Policy if close.reason == "reset_required" => Error::ResetRequired,
+                        CloseCode::Policy if close.reason == "update_required" => {
+                            Error::UpdateRequired
+                        }
+                        CloseCode::Policy if close.reason == "reset_required" => {
+                            Error::ResetRequired
+                        }
                         CloseCode::Policy => Error::Denied,
                         _ => Error::Transport,
                     })
@@ -967,13 +1105,10 @@ fn echoes(features: &Option<spaces_core::wire::Value>, name: &str) -> bool {
 }
 
 /// The feature names declared in `hello` field 3, and how many a server
-/// gets: the first `hello` carries at most [`OLD_HELLO_NAMES`] of [`ORDER`],
-/// as older servers refuse more. Only when that same `hello`'s challenge
-/// echoes `hello-names-v1` does a second one carry all of them. A server
-/// that took all of them is remembered ([`super::wide`]) and gets them in
-/// its first `hello` from then on, one connection each. An older server
-/// sees more than [`OLD_HELLO_NAMES`] only if it was rolled back since,
-/// which costs one refused `hello`, forgets it and falls back.
+/// gets: all of them in its one `hello`. A server from before
+/// `hello-names-v1` refuses more than [`OLD_HELLO_NAMES`] and then gets the
+/// first of them, all of [`ORDER`]. It is remembered for a while
+/// ([`super::legacy`]) and asked with those at once.
 pub(crate) mod names {
     use crate::Result;
     use spaces_core::wire::{self, OLD_HELLO_NAMES};
@@ -983,8 +1118,8 @@ pub(crate) mod names {
     /// `hello-names-v1`. A new name joins the end, after these in this order
     /// (docs/groups-wire-caps.md section 3): `unbounded-v1`,
     /// `device-request-pages`, the watch-changes feature, `files-v1`,
-    /// `reactions-v1`, `account-devices`, then the names that ride only the
-    /// second `hello` ([`ORDER_ALL`]): `parts-v1`, `long-names-v1` (only for
+    /// `reactions-v1`, `account-devices`, then the names an old server never
+    /// gets ([`ORDER_ALL`]): `parts-v1`, `long-names-v1` (only for
     /// a host that opted in, [`ORDER_LONG_NAMES`]), `sealed-unbounded-v1`,
     /// `sealed-long-v1`. This first list stays within [`OLD_HELLO_NAMES`], so
     /// today's names reach an old server unchanged.
@@ -1007,14 +1142,13 @@ pub(crate) mod names {
         wire::account::FEATURE_ACCOUNT_DEVICES,
     ];
 
-    // The first `hello` toward a server not known to take more carries the
-    // first [`OLD_HELLO_NAMES`] names: all of [`ORDER`], so none of today's
-    // first names is ever left out for an old server.
+    // A server that takes [`OLD_HELLO_NAMES`] names gets all of [`ORDER`], so
+    // none of the first names is ever left out for an old server.
     const _: () = assert!(ORDER.len() == OLD_HELLO_NAMES && ORDER_ALL.len() == ORDER.len() + 1);
 
     /// [`ORDER`] and `parts-v1` (Stage L long bodies): the names a server
-    /// that echoed `hello-names-v1` gets in the second `hello`. A server older
-    /// than that predates files, so it has no long bodies to lose.
+    /// with `hello-names-v1` gets. A server older than that predates files, so
+    /// it has no long bodies to lose.
     pub(crate) const ORDER_ALL: &[&str] = &[
         wire::FEATURE_RETENTION_FLOOR,
         wire::FEATURE_LIVE_ANNOTATIONS,
@@ -1166,78 +1300,51 @@ pub(crate) mod names {
         /// The names the answered `hello` carried; `None` when it carried no
         /// field 3.
         pub(crate) sent: Option<&'static [&'static str]>,
+        /// The challenge echoed `hello-names-v1`.
+        pub(crate) wide: bool,
     }
 
-    /// Say `hello` for one connection. Without `declare`, one `hello` with no
-    /// field 3. Otherwise:
-    /// 0. if `known` (this server took the whole list before), a `hello`
-    ///    with all of `order`; if it is refused (rolled back since), the
-    ///    steps below, without asking for the whole list again;
-    /// 1. a `hello` with the first [`OLD_HELLO_NAMES`] of `order`; if it is
-    ///    refused (a server from before feature names), one `hello` with no
-    ///    field 3;
-    /// 2. if names were left out and that challenge echoes `hello-names-v1`,
-    ///    one immediate `hello` with all of them. If that one fails (a
-    ///    rollback in between), the first answer is used.
-    ///
-    /// So a known server takes one `hello`. The long list goes only to a
-    /// server known to take it or one whose fresh echo just said it does.
+    /// Say `hello` for one connection: with all of `order`; if that is refused,
+    /// with the first [`OLD_HELLO_NAMES`]; and if that is refused too (a server
+    /// from before feature names), with no field 3. A server known to take
+    /// `few` names gets the second at once, and without `declare` the last.
     pub(crate) async fn negotiate<T, F>(
         order: &'static [&'static str],
         declare: bool,
-        known: bool,
+        few: bool,
         mut hello: impl FnMut(Option<&'static [&'static str]>) -> F,
     ) -> Result<Negotiated<T>>
     where
         F: std::future::Future<Output = Result<Answer<T>>>,
     {
-        let mut wide_ok = true;
-        if declare && known && order.len() > OLD_HELLO_NAMES {
-            match hello(Some(order)).await {
+        let first = &order[..order.len().min(OLD_HELLO_NAMES)];
+        let all = (!few && first.len() < order.len()).then_some(order);
+        for names in all.into_iter().chain([first]).filter(|_| declare) {
+            match hello(Some(names)).await {
                 Ok(a) => {
                     return Ok(Negotiated {
                         value: a.value,
-                        sent: Some(order),
-                    })
-                }
-                // Refused since: not asked again on this connection.
-                Err(crate::Error::Denied) => wide_ok = false,
-                Err(e) => return Err(e),
-            }
-        }
-        if declare {
-            let first = &order[..order.len().min(OLD_HELLO_NAMES)];
-            match hello(Some(first)).await {
-                Ok(a) if wide_ok && a.wide && first.len() < order.len() => {
-                    // Boxed: `a` holds the first connection meanwhile.
-                    let (sent, value) = match Box::pin(hello(Some(order))).await {
-                        Ok(all) => (order, all.value),
-                        Err(_) => (first, a.value),
-                    };
-                    return Ok(Negotiated {
-                        value,
-                        sent: Some(sent),
-                    });
-                }
-                Ok(a) => {
-                    return Ok(Negotiated {
-                        value: a.value,
-                        sent: Some(first),
+                        sent: Some(names),
+                        wide: a.wide,
                     })
                 }
                 Err(crate::Error::Denied) => {}
                 Err(e) => return Err(e),
             }
         }
-        let Answer { value, .. } = hello(None).await?;
-        Ok(Negotiated { value, sent: None })
+        let a = hello(None).await?;
+        Ok(Negotiated {
+            value: a.value,
+            sent: None,
+            wide: a.wide,
+        })
     }
 }
 
 /// Servers, by address and signing key, that refused hello feature
-/// declarations and then verified without them. Sessions skip the
-/// declaration for them until the probe interval passes, so a server
-/// upgraded in place regains features.
+/// declarations, or more than [`names::ORDER`] of them, and then verified
+/// without. Sessions leave out what they refused until the probe interval
+/// passes, so a server upgraded in place regains features.
 pub(crate) mod legacy {
     use crate::{Address, Endpoint};
     use spaces_core::PublicKey;
@@ -1257,7 +1364,15 @@ pub(crate) mod legacy {
         }
     }
 
-    static SERVERS: Mutex<Vec<(Server, Instant)>> = Mutex::new(Vec::new());
+    /// The names an older server takes.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Takes {
+        None,
+        /// As many as [`spaces_core::wire::OLD_HELLO_NAMES`].
+        Few,
+    }
+
+    static SERVERS: Mutex<Vec<(Server, Takes, Instant)>> = Mutex::new(Vec::new());
     static INTERVAL_MS: AtomicU64 = AtomicU64::new(10 * 60 * 1000);
 
     pub(crate) fn set_interval(interval: Duration) {
@@ -1271,45 +1386,27 @@ pub(crate) mod legacy {
         at.elapsed() < Duration::from_millis(INTERVAL_MS.load(Relaxed))
     }
 
+    fn takes(server: &Server) -> Option<Takes> {
+        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        servers.retain(|(.., at)| fresh(*at));
+        let found = servers.iter().find(|(s, ..)| s == server);
+        found.map(|(_, takes, _)| *takes)
+    }
+
     pub(crate) fn is_legacy(server: &Server) -> bool {
-        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-        servers.retain(|(_, at)| fresh(*at));
-        servers.iter().any(|(s, _)| s == server)
+        takes(server) == Some(Takes::None)
     }
 
-    pub(crate) fn remember(server: Server) {
+    pub(crate) fn takes_few(server: &Server) -> bool {
+        takes(server) == Some(Takes::Few)
+    }
+
+    pub(crate) fn remember(server: Server, takes: Takes) {
         let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-        servers.retain(|(s, at)| fresh(*at) && *s != server);
+        servers.retain(|(s, _, at)| fresh(*at) && *s != server);
         if servers.len() < 256 {
-            servers.push((server, Instant::now()));
+            servers.push((server, takes, Instant::now()));
         }
-    }
-}
-
-/// Servers, by address and signing key, that took every feature name in one
-/// `hello` (after echoing `hello-names-v1`). Sessions send them the whole
-/// list first; one that refuses it is forgotten and negotiated afresh.
-pub(crate) mod wide {
-    use super::legacy::Server;
-    use std::sync::Mutex;
-
-    static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
-
-    pub(crate) fn knows(server: &Server) -> bool {
-        let servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-        servers.iter().any(|s| s == server)
-    }
-
-    pub(crate) fn remember(server: Server) {
-        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-        if !servers.contains(&server) && servers.len() < 256 {
-            servers.push(server);
-        }
-    }
-
-    pub(crate) fn forget(server: &Server) {
-        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-        servers.retain(|s| s != server);
     }
 }
 
@@ -1326,6 +1423,17 @@ fn diag(code: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A computer that slept: its clock for waiting may have stood still, the
+    /// time of day did not. And one whose time of day was set back.
+    #[test]
+    fn a_connection_unheard_through_a_sleep_is_not_used() {
+        use super::{Duration, Heard, Instant, SystemTime, IDLE};
+        let minute = Duration::from_secs(60);
+        assert!(Heard::now().ago() < IDLE);
+        assert!(Heard(Instant::now(), SystemTime::now() - minute).ago() > IDLE);
+        assert!(Heard(Instant::now(), SystemTime::now() + minute).ago() < IDLE);
+    }
+
     /// Each account-device refusal a server names stays that code; any other
     /// unknown code is still an invalid answer.
     #[test]
@@ -1413,37 +1521,29 @@ mod tests {
         Old,
         /// Takes any number and echoes `hello-names-v1`.
         New,
-        /// Echoes `hello-names-v1`, then is rolled back before the second
-        /// `hello` and refuses more than 16.
-        RolledBack,
+        /// Refuses more than 16 names this once, though it echoes
+        /// `hello-names-v1`.
+        Refuses,
     }
 
     /// Negotiate one connection with `fake`, returning each `hello`'s name
     /// count (`None`: no field 3) and the outcome. The value is the index of
-    /// the `hello` whose answer is used.
+    /// the `hello` whose answer is used. `few`: the server is remembered to
+    /// take only the first names.
     async fn negotiate_with(
         order: &'static [&'static str],
         fake: Fake,
-    ) -> (Vec<Option<usize>>, names::Negotiated<usize>) {
-        negotiate_known(order, fake, false).await
-    }
-
-    /// [`negotiate_with`] for a server remembered (`known`) to take the whole
-    /// list, or not.
-    async fn negotiate_known(
-        order: &'static [&'static str],
-        fake: Fake,
-        known: bool,
+        few: bool,
     ) -> (Vec<Option<usize>>, names::Negotiated<usize>) {
         let mut hellos = Vec::new();
-        let out = names::negotiate(order, true, known, |names: Option<&[&str]>| {
+        let out = names::negotiate(order, true, few, |names: Option<&[&str]>| {
             hellos.push(names.map(<[_]>::len));
             let n = names.map_or(0, <[_]>::len);
             let (takes, echo) = match fake {
                 Fake::BeforeNames => (names.is_none(), false),
                 Fake::Old => (n <= 16, false),
                 Fake::New => (true, true),
-                Fake::RolledBack => (n <= 16, true),
+                Fake::Refuses => (n <= 16, true),
             };
             std::future::ready(if takes {
                 Ok(names::Answer {
@@ -1465,89 +1565,39 @@ mod tests {
     ];
     const EIGHTEEN: &[&str] = NAMES.split_at(18).0;
 
-    /// With 18 or 19 names, an old server gets exactly the first 16 in one
-    /// `hello`, on every connection.
+    /// A server that takes every name gets them in one `hello`, one connection.
     #[tokio::test]
-    async fn an_old_server_gets_the_first_sixteen_names() {
-        for order in [EIGHTEEN, &NAMES] {
-            for _ in 0..2 {
-                let (hellos, out) = negotiate_with(order, Fake::Old).await;
-                assert_eq!(hellos, [Some(16)]);
-                assert_eq!(out.sent.unwrap(), &order[..16]);
-            }
+    async fn a_server_gets_every_name_in_one_hello() {
+        for order in [&NAMES[..16], EIGHTEEN, &NAMES] {
+            let (hellos, out) = negotiate_with(order, Fake::New, false).await;
+            assert_eq!(hellos, [Some(order.len())]);
+            assert_eq!((out.sent.unwrap(), out.value), (order, 0));
         }
     }
 
-    /// A server that echoes `hello-names-v1` after names were left out gets
-    /// one immediate second `hello` with all of them, on every connection:
-    /// nothing is remembered, so the first is always at most 16.
+    /// A server that refuses them gets the first 16, and once remembered only
+    /// those. One from before names gets a last `hello` without any.
     #[tokio::test]
-    async fn an_echo_brings_one_second_hello_with_every_name() {
-        for _ in 0..2 {
-            let (hellos, out) = negotiate_with(EIGHTEEN, Fake::New).await;
-            assert_eq!(hellos, [Some(16), Some(18)]);
-            assert_eq!(out.sent.unwrap(), EIGHTEEN);
-            assert_eq!(out.value, 1);
-        }
-        // Nothing left out: no second hello.
-        let (hellos, _) = negotiate_with(&NAMES[..16], Fake::New).await;
-        assert_eq!(hellos, [Some(16)]);
-    }
-
-    /// A rollback between the two `hello`s: the long one is refused and the
-    /// first answer, with 16 names, is used. No third `hello`.
-    #[tokio::test]
-    async fn a_rollback_between_the_two_hellos_keeps_the_first_sixteen() {
-        let (hellos, out) = negotiate_with(EIGHTEEN, Fake::RolledBack).await;
-        assert_eq!(hellos, [Some(16), Some(18)]);
-        assert_eq!(out.sent.unwrap(), &EIGHTEEN[..16]);
-        assert_eq!(out.value, 0);
-        // Older still: one hello with 16, then one with no names.
-        let (hellos, out) = negotiate_with(EIGHTEEN, Fake::BeforeNames).await;
-        assert_eq!(hellos, [Some(16), None]);
-        assert!(out.sent.is_none());
-    }
-
-    /// A remembered server gets every name in one `hello`, one connection.
-    /// Rolled back since, it refuses them and gets the steps a new one gets,
-    /// without the whole list again; nothing remembered for a list of 16.
-    #[tokio::test]
-    async fn a_known_server_gets_every_name_in_one_hello() {
-        let (hellos, out) = negotiate_known(EIGHTEEN, Fake::New, true).await;
-        assert_eq!(hellos, [Some(18)]);
-        assert_eq!((out.sent.unwrap(), out.value), (EIGHTEEN, 0));
-        for fake in [Fake::RolledBack, Fake::Old] {
-            let (hellos, out) = negotiate_known(EIGHTEEN, fake, true).await;
+    async fn an_older_server_gets_the_names_it_takes() {
+        for fake in [Fake::Old, Fake::Refuses] {
+            let (hellos, out) = negotiate_with(EIGHTEEN, fake, false).await;
             assert_eq!(hellos, [Some(18), Some(16)]);
             assert_eq!((out.sent.unwrap(), out.value), (&EIGHTEEN[..16], 1));
         }
-        let (hellos, out) = negotiate_known(EIGHTEEN, Fake::BeforeNames, true).await;
+        let (hellos, out) = negotiate_with(EIGHTEEN, Fake::Old, true).await;
+        assert_eq!(hellos, [Some(16)]);
+        assert_eq!(out.sent.unwrap(), &EIGHTEEN[..16]);
+        let (hellos, out) = negotiate_with(EIGHTEEN, Fake::BeforeNames, false).await;
         assert_eq!(hellos, [Some(18), Some(16), None]);
         assert!(out.sent.is_none());
-        // Sixteen or fewer: one `hello` either way.
-        let (hellos, _) = negotiate_known(&NAMES[..16], Fake::New, true).await;
-        assert_eq!(hellos, [Some(16)]);
-    }
-
-    /// Today's names fit an old server unchanged: one `hello` with all of
-    /// them, and one retry without them for a server from before names.
-    #[tokio::test]
-    async fn todays_names_reach_old_servers_unchanged() {
-        assert!(names::ORDER.len() <= spaces_core::wire::OLD_HELLO_NAMES);
-        for fake in [Fake::Old, Fake::New, Fake::RolledBack] {
-            let (hellos, out) = negotiate_with(names::ORDER, fake).await;
-            assert_eq!(hellos, [Some(names::ORDER.len())]);
-            assert_eq!(out.sent.unwrap(), names::ORDER);
-        }
-        let (hellos, _) = negotiate_with(names::ORDER, Fake::BeforeNames).await;
+        // Sixteen or fewer: never the same `hello` twice.
+        let (hellos, _) = negotiate_with(names::ORDER, Fake::BeforeNames, false).await;
         assert_eq!(hellos, [Some(names::ORDER.len()), None]);
     }
 
-    /// `long-names-v1` is [`names::ORDER`] plus one name at the end. With
-    /// `files-v1` that is 17 names: the first `hello` carries [`names::ORDER`]
-    /// whole (16), and `long-names-v1` rides the second `hello`, sent only
-    /// to a server that echoed `hello-names-v1`. A server older than that
-    /// has no long names to offer, so it loses nothing.
+    /// `long-names-v1` is [`names::ORDER_ALL`] plus one name at the end, past
+    /// the 16 an old server takes. Such a server has no long names to offer,
+    /// so it loses nothing.
     #[test]
     fn long_names_only_add_one_name_at_the_end() {
         let (last, rest) = names::ORDER_LONG_NAMES.split_last().unwrap();
@@ -1567,8 +1617,8 @@ mod tests {
     }
 
     /// `sealed-unbounded-v1` is the last name of either list, after
-    /// `long-names-v1` when both are declared, and never in the first
-    /// `hello`'s [`names::ORDER`].
+    /// `long-names-v1` when both are declared, and never in
+    /// [`names::ORDER`].
     #[test]
     fn sealed_unbounded_adds_one_name_at_the_very_end() {
         let sealed = spaces_core::wire::private::SEALED_UNBOUNDED;

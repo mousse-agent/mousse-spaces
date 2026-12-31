@@ -172,6 +172,7 @@ async fn open(
             .await?;
         let directory = client.group_directory().await?;
         let binding = hosted_binding_signer(
+            &profile.connections,
             profile.profile_id,
             r.group,
             device,
