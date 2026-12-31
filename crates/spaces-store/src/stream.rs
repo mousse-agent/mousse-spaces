@@ -117,6 +117,8 @@ impl Session<'_> {
     /// has none, or one this server never got to.
     pub fn watch(&self, channel: Id, place: Option<Place>, now: u64) -> Result<Watched> {
         self.transaction(Deferred, |db, actor| {
+    /// When the next message expires (Unix ms), if one ever does.
+    pub expires: Option<u64>,
             actor.channel(db, channel)?;
             let reset = match place {
                 Some(place) => !known(db, channel, place)?,
@@ -206,6 +208,7 @@ impl Session<'_> {
         })
     }
 }
+                expires: retention::next(db, channel, floor)?,
 
 /// The reader's places that moved after `place`, each where it is now, and
 /// whether there are more of them.
