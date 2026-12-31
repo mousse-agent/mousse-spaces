@@ -12,6 +12,8 @@ use spaces_store::{Service, SoftwareKey};
 use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 
+#[path = "standalone_roundtrip/bot_limits.rs"]
+mod bot_limits;
 #[path = "standalone_roundtrip/bots.rs"]
 mod bots;
 #[path = "standalone_roundtrip/channel_prefs.rs"]
