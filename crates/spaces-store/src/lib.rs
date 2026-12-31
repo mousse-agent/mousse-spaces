@@ -51,6 +51,7 @@ pub use message_files::{FileBytes, Upload, UPLOAD_TTL};
 pub use visibility::Changes as VisibilityChanges;
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
+mod pictures;
 mod private;
 mod private_abilities;
 pub use private_abilities::{DeviceAbilities, EpochMark};

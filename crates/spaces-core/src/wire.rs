@@ -16,6 +16,7 @@ pub mod local;
 pub mod mentions;
 pub mod messages;
 pub mod owner;
+pub mod pictures;
 pub mod private;
 pub mod reactions;
 pub mod requests;
@@ -262,11 +263,11 @@ pub fn send_fits(group: Id, body: &[u8], bound: usize) -> bool {
 }
 
 /// Requests that take the session's `send` bound: they carry words with their
-/// records, bytes of a file, or a place for each channel.
+/// records, bytes of a file or a picture, or a place for each channel.
 pub fn is_large(kind: &str) -> bool {
     matches!(
         kind,
-        "send" | "file.part" | messages::CHANGE | messages::WATCH
+        "send" | "file.part" | "command" | messages::CHANGE | messages::WATCH
     )
 }
 
@@ -1011,6 +1012,8 @@ pub enum Action {
         bot: Id,
         version: u64,
     },
+    /// `picture.set`: the signer's own picture in this Group, or none.
+    SetPicture(Option<pictures::Picture>),
 }
 impl Action {
     fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
@@ -1161,6 +1164,9 @@ impl Action {
                 "personal.rights.version",
                 pack(vec![(1, bytes(bot)), (2, Uint(*version))]),
             ),
+            Self::SetPicture(picture) => {
+                ("picture.set", pack(pictures::Picture::fields(*picture, 1)))
+            }
             Self::SetAnswerRight { bot, right } => (
                 "bot.right",
                 pack(vec![
@@ -1317,6 +1323,7 @@ impl Action {
                 bot: p.fixed(1)?,
                 version: count(&mut p, 2)?,
             },
+            "picture.set" => Self::SetPicture(pictures::Picture::read(&mut p, 1)?),
             "bot.right" => {
                 let bot = p.fixed(1)?;
                 // The only ability a Group bot's right covers so far.

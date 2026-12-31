@@ -186,7 +186,7 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | Operation | Input fields | Behavior |
 | --- | --- | --- |
 | `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. A denied Group is omitted even if access changes during the read. A Group that cannot be read right now is listed as `{groupId, name, unreachable, channels: []}`: `unreachable` is the reason (an error code) and `name` its last known name. Only faults of the profile itself fail the list. |
-| `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. |
+| `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. A member with a [picture](#pictures-of-people) has its fingerprint as `picture`. |
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
 | `groups.audience` | `groupId, channelId` | Who can read the channel now, read at one revision: `{groupId, channelId, revision, open, readers: [{memberId, name, role, because}], bots: [{botId, name, ownerMemberId}]}`. `open` is true for `#general`, which every present and later member reads. `readers` are the channel's members (`because` holds `"member"`) and the owner of each active bot in it, whose device runs the bot (`"botOwner"`), each once, ordered by ID. Nobody else is named: a Group owner outside a channel is not a reader. A change during the read is retried once, then `stale_revision`. Re-read it on `groups.changed` with reason `revision`. |
 | `groups.features` | `groupId` | `{methods}`: the permission methods that work in this Group for this person now. Only what this Group's own server supports (it echoes `roles-v1`); edits only for the owner and admins. |
@@ -211,6 +211,8 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.channels.update` | the same plus `channelId` | Replaces the name and roster. Returns `revision, channelId`. |
 | `groups.permissions` | `groupId, opId, expectedRevision, membersCanAddChannels, membersCanInvite` | Returns `revision`. |
 | `groups.retention` | `groupId, opId, expectedRevision, retentionDays` | Message retention in days, `0` for none. Returns `revision`. A server too old for retention refuses it with `access_denied`. |
+| `groups.picture.set` | `groupId, opId, expectedRevision, picture` | This member's own [picture](#pictures-of-people): `{data, follows?}`, or `null` to take it away. Returns `{revision, picture}`, the new fingerprint or `null`. |
+| `groups.picture.read` | `groupId, memberId, picture` | The bytes of the picture with that fingerprint: `{groupId, memberId, picture, data}`. `gone` when the member has another one by now, none, or left. |
 | `groups.channels.posting` | `groupId, opId, expectedRevision, channelId, adminsOnly` | Only owners and admins may post in that channel, or everyone again. Returns `revision`. |
 | `groups.channels.mute` | `groupId, opId, channelId, muted` | Mutes or unmutes the channel for this member only, signed on the session that sends it. Changes no revision. Returns `groupId, channelId, muted`. |
 | `groups.leave` | `groupId, opId, expectedRevision` | Removes your own member and revokes this device. Returns `revision`. |
@@ -332,6 +334,24 @@ Rules for a parent:
    it), `files`, `reactions`, or the chosen `answer`. Read it with
    `groups.messages.get`. Pages and replies are never partial.
 
+### Pictures of people
+
+A member may put one small picture of themselves into a Group: a still, square
+WebP file of at most 256 pixels a side and 102,400 bytes, without EXIF or XMP.
+`data` is the file in base64. `limit` says it is too large, `invalid_request`
+that it is anything else. The server keeps the newest one alone, and none of a
+person who left.
+
+`picture` is the SHA-256 of the file in 64 hex digits. `groups.info` names it
+in the member's row, and everybody connected hears `groups.changed` with reason
+`revision`. Ask for the bytes once and keep them where the host keeps messages:
+this client keeps none, and its journal has only the fingerprint.
+
+`follows` is a mark of 64 hex digits that the host chooses: whose Mousse ID the
+picture comes from. Only this member's own row has it. It tells their devices
+which picture to keep up to date, and that one without it was chosen for this
+Group. `expectedRevision` refuses the device that decided on an older state.
+
 ### Changes
 
 Save the whole request of an edit, removal or choice before its first try, and
@@ -445,7 +465,8 @@ reply is kept. Copies outside the profile, such as backups, are not reached.
 
 Group edits (`groups.invite`, `groups.pending.decide`, `groups.channels.create`,
 `groups.channels.update`, `groups.permissions`, `groups.retention`,
-`groups.channels.posting`, `groups.channels.mute`, `groups.leave`, `groups.delete`) take an `opId`
+`groups.channels.posting`, `groups.channels.mute`, `groups.picture.set`, `groups.leave`,
+`groups.delete`) take an `opId`
 (1–128 ASCII letters, digits or `-_:.`) unique within the Group handle.
 The child signs the command at the reviewed revision and journals it in
 `client.sqlite` before sending it. Every command is kept. Reusing an

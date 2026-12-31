@@ -329,6 +329,8 @@ impl Profile {
                 | Operation::FilesBegin
                 | Operation::FilesPart
                 | Operation::FilesRead
+                | Operation::PictureRead
+                | Operation::PictureSet
                 | Operation::PendingList
                 | Operation::PendingDecide
                 | Operation::Devices

@@ -454,10 +454,10 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
             &text,
             Some(expected),
             Some(action),
-            Some(commands::BotKey {
+            Some(commands::Beside::Key(commands::BotKey {
                 name: &req.name,
                 secret: &secret,
-            }),
+            })),
         )
         .await;
         match sent {

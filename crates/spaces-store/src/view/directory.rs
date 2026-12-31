@@ -2,8 +2,11 @@ use super::{revision, rows, selection, Channel, Connection, Id, Principal, Resul
 use crate::exchange::supports_enrollment;
 use rusqlite::{params, TransactionBehavior::Deferred};
 use spaces_core::{
-    wire::directory::{
-        Bot, ChannelInfo, ChannelRoster, ChannelSummary, Item, List, Member, Page, ID_PAGE,
+    wire::{
+        directory::{
+            Bot, ChannelInfo, ChannelRoster, ChannelSummary, Item, List, Member, Page, ID_PAGE,
+        },
+        pictures::Picture,
     },
     Error::{Denied, Limit},
 };
@@ -171,19 +174,26 @@ impl Session<'_> {
 
     pub fn members(&self, after: Option<Id>, limit: u64) -> Result<Page<Member>> {
         self.read_page(limit, None, |db, actor, take| {
-            if !matches!(actor, Principal::Person { .. }) {
+            let Principal::Person { id: me, .. } = actor else {
                 return Err(Denied.into());
-            }
+            };
             rows(
                 db,
-                "SELECT id,display,role FROM members WHERE active
-                AND id>ifnull(?1,x'') ORDER BY id LIMIT ?2",
-                params![after, take as i64],
+                "SELECT m.id,m.display,m.role,p.fingerprint,iif(m.id=?3,p.follows,NULL)
+                FROM members m LEFT JOIN member_pictures p ON p.member=m.id
+                WHERE m.active AND m.id>ifnull(?1,x'') ORDER BY m.id LIMIT ?2",
+                params![after, take as i64, me],
                 |r| {
+                    let fingerprint: Option<[u8; 32]> = r.get(3)?;
+                    let follows = r.get(4)?;
                     Ok(Member {
                         id: r.get(0)?,
                         name: r.get(1)?,
                         role: r.get(2)?,
+                        picture: fingerprint.map(|fingerprint| Picture {
+                            fingerprint,
+                            follows,
+                        }),
                     })
                 },
             )

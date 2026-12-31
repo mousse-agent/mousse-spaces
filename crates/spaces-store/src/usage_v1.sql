@@ -27,3 +27,4 @@ SELECT (SELECT count(*) FROM members WHERE active),
      + (SELECT coalesce(sum(271 + length(CAST(name AS BLOB))),0) FROM file_uploads)
      + (SELECT coalesce(sum(24 + length(bytes)),0) FROM file_chunks)
      + (SELECT coalesce(sum(16 + length(signed)),0) FROM message_files)
+     + (SELECT coalesce(sum(80 + length(bytes)),0) FROM member_pictures)

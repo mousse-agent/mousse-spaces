@@ -67,8 +67,8 @@ const SIGNING_IN: usize = 64;
 /// How long to wait before accepting again when the system has no room for
 /// another socket.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
-/// Largest frame a socket reads, except a file chunk or a send with its file
-/// record (`files-v1`), which may fill a whole `FRAME`.
+/// Largest frame a socket reads, except those of `files-v1` that may fill a
+/// whole `FRAME` ([`read_bound`]).
 const SMALL: usize = spaces_core::wire::SEND;
 
 /// The most bytes read for one frame of `kind` (`None`: undecodable) on a
@@ -1500,6 +1500,7 @@ fn served(kind: &str) -> bool {
             | "send"
             | "group.info"
             | "group.roster"
+            | wire::pictures::READ
             | "channel.list"
             | "channel.info"
             | "role.list"
@@ -2005,12 +2006,13 @@ mod tests {
         assert!(matches!(legacy, State::Active { .. }) && !legacy.files());
         small_everywhere(&legacy, "legacy");
 
-        // Signed in with files-v1: only a chunk or a send, and not live.
+        // Signed in with files-v1: only a chunk, a send, or a command, which
+        // may bring a picture. And not live.
         let mut files = State::New;
         session_declaring(&engine, &owner, group, &[FEATURE_FILES], &mut files, true);
         assert!(files.files());
         for kind in KINDS {
-            let want = if matches!(kind, "file.part" | "send") {
+            let want = if matches!(kind, "file.part" | "send" | "command") {
                 FRAME
             } else {
                 SMALL

@@ -1,6 +1,6 @@
--- Messages and everything that can stand beside one. Run once per Group file,
--- when it is created or upgraded (`upgrade.rs`), so no other code has to ask
--- whether a table is there. The first tables may exist in an older file.
+-- Messages, everything that can stand beside one, and the members' pictures.
+-- Run once per Group file, when it is created or upgraded (`upgrade.rs`), so no
+-- other code has to ask whether a table is there. The first tables may exist in an older file.
 
 -- A row is also the message's receipt: ID, number and digest stay as long as
 -- the message. The file-wide row number never leaves the database.
@@ -196,3 +196,11 @@ CREATE TABLE message_changes (
 CREATE UNIQUE INDEX message_state ON message_changes(message,class) WHERE signed IS NOT NULL;
 CREATE INDEX message_changes_of ON message_changes(message);
 CREATE INDEX message_answers ON message_changes(reply) WHERE reply IS NOT NULL;
+
+-- The one picture of a person who has one (`pictures.rs`).
+CREATE TABLE member_pictures (
+    member BLOB PRIMARY KEY REFERENCES members(id),
+    fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
+    follows BLOB CHECK(follows IS NULL OR length(follows)=32),
+    bytes BLOB NOT NULL
+) STRICT;

@@ -64,6 +64,7 @@ fn page_bounds_progress_and_response_extensions() {
             id: [id; 16],
             name: "Test".into(),
             role: "member".into(),
+            picture: None,
         }
         .encode()
     };
@@ -203,6 +204,7 @@ fn names_past_the_old_writer_limit_read_in_every_list() {
         id: [1; 16],
         name: name.into(),
         role: "member".into(),
+        picture: None,
     };
     let bot = |name: &str| Bot {
         id: [1; 16],
@@ -267,6 +269,7 @@ fn a_page_of_long_names_fits_its_frame_and_ends_at_its_cursor() {
             id: [1; 16],
             name: "Mina".into(),
             role: "owner".into(),
+            picture: None,
         }],
         next: Some([1; 16]),
         revision: 1,
