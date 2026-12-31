@@ -10,7 +10,7 @@ use spaces_client::{
 };
 use spaces_core::wire::{
     change::{Reference, State, Words},
-    messages::{At, Get, Got, List, Listing, Place, GET, LIST},
+    messages::{At, Get, Got, List, Listing, Place, GET, LIST, WATCH_PART},
 };
 
 /// Send a message, or a reply to `parent`. It as it stands on the server.
@@ -443,5 +443,60 @@ async fn an_older_app_is_told_to_update() {
     assert_eq!(older.open(&key(9), group).await.err(), refused);
     let adding = older.add_device(&key(5), group, jo_id).await;
     assert_eq!(adding.err(), refused);
+    server.shutdown().await;
+}
+
+/// More channels than one frame names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_watches_thousands_of_channels_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let mina = key(3);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    let session = store.session(g.group, &mina).unwrap();
+    let mut channels = vec![g.general];
+    for n in 1..=2 * WATCH_PART as u64 {
+        let mut op = [7; 16];
+        op[..8].copy_from_slice(&n.to_be_bytes());
+        let selection = spaces_core::Selection {
+            name: format!("Channel {n}"),
+            members: vec![g.owner],
+            bots: vec![],
+        };
+        let made = session.apply(op, n, Command::Create(selection));
+        channels.push(made.unwrap().id);
+    }
+    drop(session);
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    let open = || server.endpoint.open(&mina, g.group);
+    let ends = [channels[0], channels[2 * WATCH_PART]];
+
+    let from_now: Vec<_> = channels.iter().map(|id| (*id, None)).collect();
+    let (sub, watched) = open().await.unwrap().watch(&from_now, None).await.unwrap();
+    assert!(watched.iter().map(|w| &w.channel).eq(&channels));
+    drop(sub);
+
+    // Away: a message in the first part and one in the last.
+    let mut m = open().await.unwrap();
+    for channel in ends {
+        say(&mut m, channel, "While you were away", None).await;
+    }
+    let places: Vec<_> = watched.iter().map(|w| (w.channel, Some(w.place))).collect();
+    let (mut sub, _) = open().await.unwrap().watch(&places, None).await.unwrap();
+    let mut heard = Vec::new();
+    for _ in ends {
+        heard.push(messages(&mut sub).await.0[0].channel);
+    }
+    heard.sort_unstable_by_key(|id| *id != ends[0]);
+    assert_eq!(heard, ends);
+    // And live.
+    let last = say(&mut m, ends[1], "And now", None).await;
+    assert_eq!(messages(&mut sub).await.0[0].id(), last.id());
+
+    // One channel in two parts would be told twice.
+    let mut twice = from_now;
+    twice.push((channels[0], None));
+    assert!(open().await.unwrap().watch(&twice, None).await.is_err());
     server.shutdown().await;
 }

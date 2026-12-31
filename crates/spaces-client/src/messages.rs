@@ -16,7 +16,7 @@ use spaces_core::{
         mentions,
         messages::{
             self as wire, At, Content, Current, Get, Got, List, Listing, Partial, Place, Question,
-            Replies, Watched, MAX_IDS,
+            Replies, Watched, MAX_IDS, WATCH_PART,
         },
         reactions::valid_emoji,
         Fields, Hash, SpaceSigner,
@@ -578,14 +578,24 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     ) -> Result<(Subscription, Vec<Watched>)> {
         self.whole_messages()?;
         let mut transport = self.transport.into_inner();
-        let request = random()?;
-        let body = wire::watch(channels, revision);
-        transport.write(wire::WATCH, request, body).await?;
-        let (now, watched) = wire::decode_watching(transport.read(request, "ok").await?)?;
-        let asked = channels.iter().map(|(id, _)| id);
-        ensure(watched.iter().map(|w| &w.channel).eq(asked) && revision.is_none_or(|r| r <= now))?;
+        let mut request = Id::default();
+        let mut from = revision;
+        let mut watched: Vec<Watched> = Vec::with_capacity(channels.len());
+        let parts = channels.chunks(WATCH_PART);
+        let last = parts.len().checked_sub(1).ok_or(Error::Invalid)?;
+        for (n, part) in parts.enumerate() {
+            request = random()?;
+            let body = wire::watch(part, from, n < last);
+            transport.write(wire::WATCH, request, body).await?;
+            let (now, found) = wire::decode_watching(transport.read(request, "ok").await?)?;
+            let asked = part.iter().map(|(id, _)| id);
+            ensure(found.iter().map(|w| &w.channel).eq(asked) && from.is_none_or(|r| r <= now))?;
+            // What changes between two parts is told again.
+            from = from.or(Some(now));
+            watched.extend(found);
+        }
         let places = watched.iter().map(|w| (w.channel, w.place)).collect();
-        let revision = revision.unwrap_or(now);
+        let revision = from.ok_or(Error::Invalid)?;
         let sub = Subscription::watching(
             transport,
             request,
