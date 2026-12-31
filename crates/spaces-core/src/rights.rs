@@ -56,3 +56,79 @@ pub struct Role {
     /// (`role.list` key 4, only to sessions that declared `personal-v0`).
     pub joined: Vec<u64>,
 }
+
+/// The most bots one `bot.limits.set` names, and the most bots one limit
+/// lists.
+pub const MAX_LIMITS: usize = 64;
+
+/// Which bots `bot` may start by mentioning them in its replies. Kept by
+/// the server per calling bot and set only by the bot's owner: it can only
+/// take away. An empty `may_ask` starts no bot; no limit at all leaves the
+/// bot as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotLimit {
+    pub bot: Id,
+    pub may_ask: Vec<Id>,
+}
+
+/// Sort `limits` by bot and each `may_ask`, fold repeats in `may_ask` and
+/// drop the bot itself from its own. A bot named twice is refused
+/// (`Denied`, as [`normalize_ids`] does), and more than [`MAX_LIMITS`]
+/// limits or listed bots is `Limit`.
+pub fn normalize_limits(limits: &mut [BotLimit]) -> Result<(), Error> {
+    if limits.len() > MAX_LIMITS {
+        return Err(Error::Limit);
+    }
+    limits.sort_unstable_by_key(|l| l.bot);
+    if limits.windows(2).any(|w| w[0].bot == w[1].bot) {
+        return Err(Error::Denied);
+    }
+    for limit in limits {
+        let bot = limit.bot;
+        limit.may_ask.retain(|id| *id != bot);
+        limit.may_ask.sort_unstable();
+        limit.may_ask.dedup();
+        if limit.may_ask.len() > MAX_LIMITS {
+            return Err(Error::Limit);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limit(bot: u8, may_ask: &[u8]) -> BotLimit {
+        BotLimit {
+            bot: [bot; 16],
+            may_ask: may_ask.iter().map(|n| [*n; 16]).collect(),
+        }
+    }
+
+    #[test]
+    fn limits_sort_fold_and_drop_the_bot_itself() {
+        let mut limits = vec![limit(3, &[5, 3, 4, 5]), limit(1, &[])];
+        normalize_limits(&mut limits).unwrap();
+        assert_eq!(limits, vec![limit(1, &[]), limit(3, &[4, 5])]);
+    }
+
+    #[test]
+    fn limits_refuse_a_repeated_bot_and_too_many() {
+        assert_eq!(
+            normalize_limits(&mut [limit(1, &[]), limit(1, &[2])]),
+            Err(Error::Denied)
+        );
+        let many: Vec<u8> = (0..=64).collect();
+        assert_eq!(
+            normalize_limits(&mut [limit(200, &many)]),
+            Err(Error::Limit)
+        );
+        // 65 named, one of them the bot itself: 64 remain.
+        let mut fits = [limit(0, &many)];
+        normalize_limits(&mut fits).unwrap();
+        assert_eq!(fits[0].may_ask.len(), 64);
+        let mut over: Vec<BotLimit> = (0..=64).map(|n| limit(n, &[])).collect();
+        assert_eq!(normalize_limits(&mut over), Err(Error::Limit));
+    }
+}
