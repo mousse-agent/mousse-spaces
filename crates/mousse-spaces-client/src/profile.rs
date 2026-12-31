@@ -540,9 +540,9 @@ pub struct Profile {
     /// the parent when they change (`groups.changed` reason `capabilities`).
     /// Memory only.
     pub(crate) limits: HashMap<String, (bool, bool)>,
-    /// Each Group's last watched `uncapped` (approvals, bot text), to tell
+    /// Each Group's `uncapped` as [`Profile::watch`] answered it last, to tell
     /// the parent when it changes (`groups.changed` reason `uncapped`).
-    pub(crate) uncapped: HashMap<String, (bool, bool)>,
+    pub(crate) uncapped: HashMap<String, serde_json::Value>,
     /// What the host declared its readers take past old caps
     /// ([`Profile::declare_abilities`]); known names only. `None`: never
     /// declared, so nothing is written. Memory only.

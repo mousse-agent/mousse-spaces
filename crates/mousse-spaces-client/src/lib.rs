@@ -571,9 +571,10 @@ impl Profile {
         .map_err(|_| UNAVAILABLE)?
     }
 
-    /// [`Profile::watch`] that answers as soon as its events come. `uncapped`
-    /// is then as told last in this session, or the old caps. Pass each
-    /// [`Owed`] to [`Profile::settle`], in order, between requests.
+    /// [`Profile::watch`] that answers as soon as its events come. The answer
+    /// leaves out an `uncapped` that is not read yet: it comes as a notice,
+    /// always. Pass each [`Owed`] to [`Profile::settle`], in order, between
+    /// requests.
     pub async fn start_watch(&mut self, input: &str) -> Result<(Value, Watch, Vec<Owed>)> {
         if input.len() >= LIMIT {
             return Err(FULL);
@@ -587,13 +588,15 @@ impl Profile {
     }
 
     /// Do one thing a started watch still owes its Group. Gives a notice for
-    /// that watch's events, if there is one; others come with
+    /// that watch's events: `uncapped`, when the watch asked for it, also when
+    /// it could not be read (the old caps). Others come with
     /// [`Profile::take_events`]. What cannot be done now ends nothing: the
     /// Group's next watch owes it again.
     pub async fn settle(&mut self, owed: &Owed) -> Option<Value> {
         match owed {
             Owed::Abilities { group, asked } => {
-                Box::pin(groups::settle_abilities(self, group, *asked)).await
+                let now = Box::pin(groups::settle_abilities(self, group)).await;
+                asked.then(|| groups::uncapped_notice(group, &groups::gates(now)))
             }
             Owed::Cards { group } => {
                 self.raise_approvals(group, None).await;

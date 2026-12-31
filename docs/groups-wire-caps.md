@@ -709,12 +709,13 @@ values. So the gate is per owner, in the owner stream, ahead of the server-store
   belongs to that profile, is kept in memory only, and applies at each Group's next watch. Declaring an empty list
   withdraws at the next watch. A profile that never declared writes nothing.
 - **Host-visible gate.** A `groups.watch` that asks with `uncapped: true` gets
-  `uncapped: {approvals: bool, botText: bool}` on every reply: whether every device enrolled now announced
+  `uncapped: {approvals: bool, botText: bool}`: whether every device enrolled now announced
   `approvals-uncapped` and `bot-text-uncapped`. When the values changed since the Group's last opted-in watch, it
   also gets a `groups.changed` with reason `uncapped` carrying the new `uncapped` on that watch's own stream. Over
-  stdio the watch answers before it announces and reads: the reply has the values told last in this session (`false`
-  at first), and the event follows when they are others. When they cannot be read they are `false`, and the next
-  watch reads them again. For a library host, `Profile::watch` answers with the values as read then, and
+  stdio the watch answers before it announces and reads, so its reply says `uncapped` only where nothing has to be
+  read (`false`, private work not offered). Otherwise the event follows on every such watch, also when the values are
+  the same, and with `false` when they cannot be read. Until then they are unknown: a host decides nothing for good on
+  a missing `uncapped`. For a library host, `Profile::watch` answers with the values as read then, and
   `Profile::start_watch` as over stdio. While a flag is true, a host may drop its own copy of those caps;
   the writer still decides. Without the opt-in the reply and events keep their shape, because `limits` readers check
   key by key.

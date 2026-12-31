@@ -1571,14 +1571,9 @@ pub enum Owed {
     Cards { group: String },
 }
 
-/// Do what [`Owed::Abilities`] says. Gives the watch's `uncapped` notice when
-/// the values are other than the ones told last. What cannot be read keeps the
-/// old caps, and the Group's next watch owes it again.
-pub(crate) async fn settle_abilities(
-    profile: &mut Profile,
-    group: &str,
-    asked: bool,
-) -> Option<Value> {
+/// Do what [`Owed::Abilities`] says: (approvals, bot text). What cannot be read
+/// keeps the old caps, and the Group's next watch owes it again.
+pub(crate) async fn settle_abilities(profile: &mut Profile, group: &str) -> (bool, bool) {
     let due = !profile.announced_in.contains(group);
     let wanted = profile.declared.clone().filter(|_| due);
     let settled = tokio::time::timeout(
@@ -1591,28 +1586,34 @@ pub(crate) async fn settle_abilities(
     if settled.is_some() && profile.declared.is_some() {
         profile.announced_in.insert(group.to_owned());
     }
-    let now = settled.unwrap_or_default();
-    let told = asked.then(|| profile.uncapped.insert(group.to_owned(), now))?;
-    (told != Some(now)).then(|| {
-        json!({"ev":"groups.changed","reason":"uncapped","groupId":group,
-            "uncapped":gates(now)})
-    })
+    settled.unwrap_or_default()
 }
 
 /// A watch's `uncapped`.
-fn gates((approvals, bot_text): (bool, bool)) -> Value {
+pub(crate) fn gates((approvals, bot_text): (bool, bool)) -> Value {
     json!({"approvals": approvals, "botText": bot_text})
 }
 
-/// [`start_watch`], with the owner's abilities settled before the answer.
+pub(crate) fn uncapped_notice(group: &str, uncapped: &Value) -> Value {
+    json!({"ev":"groups.changed","reason":"uncapped","groupId":group,"uncapped":uncapped})
+}
+
+/// [`start_watch`], with the owner's abilities settled before the answer. A
+/// change since this Group's last opted-in watch is a notice as well.
 pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {
     let (mut reply, mut watch, owed) = start_watch(profile, input).await?;
     for owed in owed {
         if let Owed::Abilities { group, asked } = owed {
-            if let Some(event) = Box::pin(settle_abilities(profile, &group, asked)).await {
-                reply["uncapped"] = event["uncapped"].clone();
-                watch.pending.push_back(event);
+            let now = Box::pin(settle_abilities(profile, &group)).await;
+            if asked {
+                reply["uncapped"] = gates(now);
             }
+        }
+    }
+    if let Some(now) = reply.get("uncapped") {
+        let before = profile.uncapped.insert(watch.handle.clone(), now.clone());
+        if before.is_some_and(|before| before != *now) {
+            watch.pending.push_back(uncapped_notice(&watch.handle, now));
         }
     }
     Ok((reply, watch))
@@ -1771,14 +1772,9 @@ pub(crate) async fn start_watch(
         pending.push_back(json!({"ev":"groups.changed","reason":"capabilities",
             "groupId":req.group_id,"limits":limits}));
     }
-    // As told last in this session, until read again (`settle_abilities`): the
-    // old caps when never read. A hint; the writer reads it itself.
-    if req.uncapped {
-        let told = profile.uncapped.entry(req.group_id.clone()).or_default();
-        if !has_private {
-            *told = (false, false);
-        }
-        reply["uncapped"] = gates(*told);
+    // Otherwise not said before it is read (`settle_abilities`).
+    if req.uncapped && !has_private {
+        reply["uncapped"] = gates((false, false));
     }
     let mut owed = Vec::new();
     let announce = profile.declared.is_some() && !profile.announced_in.contains(&req.group_id);
