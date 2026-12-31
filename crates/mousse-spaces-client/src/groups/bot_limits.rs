@@ -67,8 +67,10 @@ pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
         return Err(UNSUPPORTED);
     }
     let read = client.bot_limits().await?;
-    Ok(json!({"groupId":req.group_id,"version":read.version.to_string(),
-        "bots":shown(&read.limits)}))
+    Ok(
+        json!({"groupId":req.group_id,"version":read.version.to_string(),
+        "bots":shown(&read.limits)}),
+    )
 }
 
 /// The limits asked for, as the server keeps them: sorted, repeats in a
@@ -81,7 +83,11 @@ fn limits(bots: &[Limit]) -> Result<Vec<BotLimit>> {
         .map(|b| {
             Ok(BotLimit {
                 bot: fixed(&b.bot_id)?,
-                may_ask: b.may_ask.iter().map(|id| fixed(id)).collect::<Result<_>>()?,
+                may_ask: b
+                    .may_ask
+                    .iter()
+                    .map(|id| fixed(id))
+                    .collect::<Result<_>>()?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -142,7 +148,15 @@ pub(super) async fn set(profile: &mut Profile, input: &str) -> Result<Value> {
     let current = client.revision().await?;
     let action = Action::SetBotLimits { expected, limits };
     let prepared = client.prepare_command_at(spaces_client::random()?, current, action)?;
-    commands::journal(&mut profile.db, scope, op, &request, &prepared, expected, None)?;
+    commands::journal(
+        &mut profile.db,
+        scope,
+        op,
+        &request,
+        &prepared,
+        expected,
+        None,
+    )?;
     use spaces_client::Error::{Denied, Limit, Request, Stale};
     match client.set_bot_limits(&prepared).await {
         Ok(version) => Ok(answer(scope, version)),

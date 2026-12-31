@@ -88,8 +88,8 @@ async fn open(
         signer: Box::new(key(n)),
     }];
     let mut p = Profile::open(root, profile, endpoint.clone(), enrolled).unwrap();
-    let handle = call(&mut p, "groups.list", json!({})).await.unwrap()["groups"][0]["groupId"]
-        .clone();
+    let handle =
+        call(&mut p, "groups.list", json!({})).await.unwrap()["groups"][0]["groupId"].clone();
     (p, handle)
 }
 
@@ -118,9 +118,7 @@ async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
         read(&mut jo, &handle).await,
         json!({"groupId":handle,"version":"0","bots":[]})
     );
-    let set = |op: &str, expected: &str, bots: Value| {
-        json!({"groupId":handle,"opId":op,"expectedVersion":expected,"bots":bots})
-    };
+    let set = |op: &str, expected: &str, bots: Value| json!({"groupId":handle,"opId":op,"expectedVersion":expected,"bots":bots});
     // Repeats are folded and the bot itself dropped.
     let first = set(
         "a",
@@ -134,7 +132,9 @@ async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
     // Another set names only Notes and leaves Build's limit.
     let second = set("b", "1", json!([{"botId":s.notes,"mayAsk":[]}]));
     assert_eq!(
-        call(&mut jo, "groups.bots.limits.set", second).await.unwrap()["version"],
+        call(&mut jo, "groups.bots.limits.set", second)
+            .await
+            .unwrap()["version"],
         "2"
     );
     let mut bots = vec![
@@ -148,7 +148,9 @@ async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
     );
     // The first set again, as after a lost answer: its own version.
     assert_eq!(
-        call(&mut jo, "groups.bots.limits.set", first).await.unwrap()["version"],
+        call(&mut jo, "groups.bots.limits.set", first)
+            .await
+            .unwrap()["version"],
         "1"
     );
     let status = call(
@@ -174,7 +176,9 @@ async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
     );
     let fresh = set("c", "2", json!([{"botId":s.build,"mayAsk":[]}]));
     assert_eq!(
-        call(&mut jo, "groups.bots.limits.set", fresh).await.unwrap()["version"],
+        call(&mut jo, "groups.bots.limits.set", fresh)
+            .await
+            .unwrap()["version"],
         "3"
     );
     // An ID that was never a bot here is invalid; more than 64 limits is
@@ -192,7 +196,12 @@ async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
         .map(|n| json!({"botId":hex::encode([n; 16]),"mayAsk":[]}))
         .collect();
     assert_eq!(
-        call(&mut jo, "groups.bots.limits.set", set("e", "3", json!(many))).await,
+        call(
+            &mut jo,
+            "groups.bots.limits.set",
+            set("e", "3", json!(many))
+        )
+        .await,
         Err("limit".into())
     );
     let twice = json!([{"botId":s.build,"mayAsk":[]},{"botId":s.build,"mayAsk":[]}]);
@@ -203,8 +212,7 @@ async fn the_owner_reads_and_sets_its_bots_limits_once_per_op_id() {
 
     // Mina, the Group's owner, reads none of Jo's limits and sets none.
     let mina_root = folder();
-    let (mut mina, mina_handle) =
-        open(mina_root.path(), [7; 16], &running.0, s.group, MINA).await;
+    let (mut mina, mina_handle) = open(mina_root.path(), [7; 16], &running.0, s.group, MINA).await;
     assert_eq!(
         call(
             &mut mina,
@@ -237,7 +245,12 @@ async fn a_server_without_bot_limits_offers_neither_method() {
     assert!(!methods.contains(&json!("groups.bots.limits.read")));
     assert!(!methods.contains(&json!("groups.bots.limits.set")));
     assert_eq!(
-        call(&mut jo, "groups.bots.limits.read", json!({"groupId":handle})).await,
+        call(
+            &mut jo,
+            "groups.bots.limits.read",
+            json!({"groupId":handle})
+        )
+        .await,
         Err("unsupported".into())
     );
     let set = json!({"groupId":handle,"opId":"a","expectedVersion":"0",

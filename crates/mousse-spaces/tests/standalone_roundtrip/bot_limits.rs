@@ -140,7 +140,12 @@ async fn a_bots_owner_limits_which_bots_its_replies_start() {
         .await
         .unwrap();
     let mut other = e.open_bot(&notes_key, g.group).await.unwrap();
-    assert!(other.mentions_with(None, true).await.unwrap().rows.is_empty());
+    assert!(other
+        .mentions_with(None, true)
+        .await
+        .unwrap()
+        .rows
+        .is_empty());
     server.shutdown().await;
 
     // After a restart the limit is still there and still holds.
@@ -175,6 +180,11 @@ async fn a_bots_owner_limits_which_bots_its_replies_start() {
         .await
         .unwrap();
     let mut other = e.open_bot(&notes_key, g.group).await.unwrap();
-    assert!(other.mentions_with(None, true).await.unwrap().rows.is_empty());
+    assert!(other
+        .mentions_with(None, true)
+        .await
+        .unwrap()
+        .rows
+        .is_empty());
     server.shutdown().await;
 }

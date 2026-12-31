@@ -39,11 +39,9 @@ fn stored(db: &Connection, bot: Id) -> Result<Option<Vec<Id>>> {
         return Ok(None);
     }
     let raw: Option<Vec<u8>> = db
-        .query_row(
-            "SELECT may_ask FROM bot_limits WHERE bot=?",
-            [bot],
-            |r| r.get(0),
-        )
+        .query_row("SELECT may_ask FROM bot_limits WHERE bot=?", [bot], |r| {
+            r.get(0)
+        })
         .optional()?;
     raw.map(|raw| split(&raw)).transpose()
 }
@@ -259,7 +257,9 @@ impl Session<'_> {
                     )
                     .optional()?;
                 match saved {
-                    Some((hash, version)) if hash == intent => return Ok(answer(counter(version)?)),
+                    Some((hash, version)) if hash == intent => {
+                        return Ok(answer(counter(version)?))
+                    }
                     Some(_) => return Err(Conflict.into()),
                     None => {}
                 }

@@ -321,7 +321,11 @@ fn a_reply_naming_a_bot_outside_its_limit_posts_but_starts_nothing() {
     assert_eq!(a.asks(NOTES), [(2, Some((a.build, [1; 16])))]);
     // Jo lets Build start Calc only. The Group revision stays.
     let revision = a.revision();
-    assert_eq!(a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![calc])]).unwrap(), 1);
+    assert_eq!(
+        a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![calc])])
+            .unwrap(),
+        1
+    );
     assert_eq!(a.revision(), revision);
     a.says(3, &[a.build]);
     a.ask(BUILD, a.build, 4, 3, &[a.notes, calc]).unwrap();
@@ -345,7 +349,10 @@ fn an_empty_limit_starts_no_bot() {
     a.grant(a.build, 30);
     a.grant(a.notes, 31);
     a.grant(calc, 32);
-    assert_eq!(a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![])]).unwrap(), 1);
+    assert_eq!(
+        a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![])]).unwrap(),
+        1
+    );
     a.says(1, &[a.build]);
     a.ask(BUILD, a.build, 2, 1, &[a.notes, calc]).unwrap();
     assert!(a.asks(NOTES).is_empty());
@@ -403,7 +410,15 @@ fn a_limit_holds_for_bots_named_only_in_the_mentions_extension() {
         .signed_with(&key(BUILD))
         .unwrap();
     a.bot(BUILD)
-        .send_extended(&raw, &meta, Some(ext.as_slice()), Some([1; 16]), None, None, 1)
+        .send_extended(
+            &raw,
+            &meta,
+            Some(ext.as_slice()),
+            Some([1; 16]),
+            None,
+            None,
+            1,
+        )
         .unwrap();
     for (id, k) in &others {
         let rows = a
@@ -443,7 +458,13 @@ fn only_the_bots_owner_sets_or_reads_its_limit() {
     let calc = a.calc(40);
     // Mina owns the Group, but Build is Jo's: denied, whether or not Build
     // has a limit, and alongside one of her own bots too.
-    assert!(denied(a.set_limits(MINA, a.owner, 50, 0, &[(a.build, vec![])])));
+    assert!(denied(a.set_limits(
+        MINA,
+        a.owner,
+        50,
+        0,
+        &[(a.build, vec![])]
+    )));
     assert!(denied(a.set_limits(
         MINA,
         a.owner,
@@ -453,12 +474,22 @@ fn only_the_bots_owner_sets_or_reads_its_limit() {
     )));
     a.set_limits(JO, a.jo, 52, 0, &[(a.build, vec![a.notes])])
         .unwrap();
-    assert!(denied(a.set_limits(MINA, a.owner, 53, 0, &[(a.build, vec![])])));
+    assert!(denied(a.set_limits(
+        MINA,
+        a.owner,
+        53,
+        0,
+        &[(a.build, vec![])]
+    )));
     // Each owner reads only their own bots' limits, at their own version.
     assert_eq!(a.limits(MINA), (0, vec![]));
     assert_eq!(a.limits(JO), (1, vec![limit(a.build, &[a.notes])]));
     // A limit may name another owner's bot.
-    assert_eq!(a.set_limits(MINA, a.owner, 54, 0, &[(calc, vec![a.build])]).unwrap(), 1);
+    assert_eq!(
+        a.set_limits(MINA, a.owner, 54, 0, &[(calc, vec![a.build])])
+            .unwrap(),
+        1
+    );
     assert_eq!(a.limits(MINA), (1, vec![limit(calc, &[a.build])]));
     assert_eq!(a.limits(JO).0, 1);
     // A bot key neither reads nor sets limits, its own included.
@@ -483,7 +514,11 @@ fn a_set_checks_the_owners_version_and_answers_a_retry_from_its_receipt() {
     let jo = a.person(JO);
     assert_eq!(jo.apply_signed(&first, AT).unwrap().0.revision, 1);
     // A set naming only Notes leaves Build's limit as it was.
-    assert_eq!(a.set_limits(JO, a.jo, 52, 1, &[(a.notes, vec![a.build])]).unwrap(), 2);
+    assert_eq!(
+        a.set_limits(JO, a.jo, 52, 1, &[(a.notes, vec![a.build])])
+            .unwrap(),
+        2
+    );
     let mut both = vec![limit(a.build, &[calc]), limit(a.notes, &[a.build])];
     both.sort_by_key(|l| l.bot);
     assert_eq!(a.limits(JO), (2, both));
@@ -497,7 +532,11 @@ fn a_set_checks_the_owners_version_and_answers_a_retry_from_its_receipt() {
         Err(Policy(Conflict))
     ));
     // Content already saved keeps the version.
-    assert_eq!(a.set_limits(JO, a.jo, 53, 2, &[(a.build, vec![calc])]).unwrap(), 2);
+    assert_eq!(
+        a.set_limits(JO, a.jo, 53, 2, &[(a.build, vec![calc])])
+            .unwrap(),
+        2
+    );
     // A status for an operation never used finds nothing.
     let unused = a.limits_record(JO, a.jo, 54, 2, &[(a.build, vec![])]);
     assert!(denied(jo.command_status(&unused)));
@@ -509,7 +548,11 @@ fn a_limit_lists_any_bot_the_group_knows_and_a_set_names_at_most_64() {
     let calc = a.calc(40);
     // A removed bot may be listed (it starts nothing while it is gone)...
     a.by(MINA, 41, RemoveBot(calc)).unwrap();
-    assert_eq!(a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![calc])]).unwrap(), 1);
+    assert_eq!(
+        a.set_limits(JO, a.jo, 50, 0, &[(a.build, vec![calc])])
+            .unwrap(),
+        1
+    );
     // ...but never an ID that was not a bot here.
     assert!(matches!(
         a.set_limits(JO, a.jo, 51, 1, &[(a.build, vec![[0x99; 16]])]),
@@ -563,8 +606,7 @@ fn bot_limits_and_mutes_and_group_commands_share_one_operation_id_space() {
         a.set_limits(JO, a.jo, 60, 0, &[(a.build, vec![])]),
         Err(Policy(Conflict))
     ));
-    a.set_limits(JO, a.jo, 61, 0, &[(a.build, vec![])])
-        .unwrap();
+    a.set_limits(JO, a.jo, 61, 0, &[(a.build, vec![])]).unwrap();
     assert!(matches!(
         jo.apply_signed(&signed(61, mute()), AT),
         Err(Policy(Conflict))
@@ -612,7 +654,10 @@ fn a_file_with_mute_tombstones_takes_bot_limits_beside_them() {
             rusqlite::params![key(JO).public_key().as_bytes().as_slice(), [71u8; 16]],
         )
         .unwrap();
-    assert_eq!(a.set_limits(JO, a.jo, 72, 0, &[(a.build, vec![])]).unwrap(), 1);
+    assert_eq!(
+        a.set_limits(JO, a.jo, 72, 0, &[(a.build, vec![])]).unwrap(),
+        1
+    );
     // Both mute namespaces still hold their IDs for a limits set.
     for op in [70, 71] {
         assert!(matches!(
@@ -638,9 +683,8 @@ fn a_limit_goes_with_its_bot_or_its_owner_and_survives_a_restart() {
     assert_eq!(a.limits(MINA), (1, vec![limit(calc, &[a.build])]));
     // Jo is removed: Notes's limit and Jo's limits receipts go too.
     a.by(MINA, 53, RemoveMember(a.jo)).unwrap();
-    let count = |sql: &str, arg: &[u8]| -> i64 {
-        a.file().query_row(sql, [arg], |r| r.get(0)).unwrap()
-    };
+    let count =
+        |sql: &str, arg: &[u8]| -> i64 { a.file().query_row(sql, [arg], |r| r.get(0)).unwrap() };
     let owned = "SELECT count(*) FROM bot_limits l JOIN bots b ON b.id=l.bot WHERE b.owner=?";
     assert_eq!(count(owned, &a.jo), 0);
     let receipts = "SELECT count(*) FROM bot_limit_receipts WHERE actor=?";
