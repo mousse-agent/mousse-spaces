@@ -379,6 +379,7 @@ mod tests {
             extension: None,
             files: Some(b"files"),
             body: None,
+            expected: None,
         };
         let refused = session.send_records(&g.signed(1, 1), None, extra, None, None, None, 1);
         assert!(matches!(refused, Err(crate::Error::Policy(Denied))));
