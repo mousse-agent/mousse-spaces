@@ -10622,11 +10622,12 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
     let (e, stop, task, group, ids, mut p, handle, bot, _) = bot_group(dir).await;
     answer_everyone(&mut p, &handle, &bot);
     let general = hex::encode(ids[0]);
-    let asked = mention(&mut p, &handle, &general, &bot, "ask-1");
-    let asked_id: [u8; 16] = hex::decode(asked.as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
+    // One question each: it takes one answer.
+    let asked = ["ask-1", "ask-2"].map(|op| mention(&mut p, &handle, &general, &bot, op));
+    let asked_id = |n: usize| -> [u8; 16] {
+        let id = hex::decode(asked[n].as_str().unwrap()).unwrap();
+        id.try_into().unwrap()
+    };
     let checked = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
     close(p);
     let scope = handle.as_str().unwrap();
@@ -10645,11 +10646,15 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
     let mut runner = e.open_bot(&bot_key, group).await.unwrap();
     let in_flight = runner.prepare_reply(ids[0], REPLY, vec![], None).unwrap();
     let landed = runner.prepare_reply(ids[0], REPLY, vec![], None).unwrap();
-    let asks = [(1, text(REPLY)), (2, Array(vec![])), (3, bytes(&asked_id))];
-    let digest: [u8; 32] = Sha256::digest(pack(asks.into())).into();
     // Both were kept before they were sent, as `groups.bots.reply` keeps them.
     let db = database(dir);
-    for (op, draft) in [("reply-1", &in_flight), ("reply-2", &landed)] {
+    for (n, op, draft) in [(0, "reply-1", &in_flight), (1, "reply-2", &landed)] {
+        let says = [
+            (1, text(REPLY)),
+            (2, Array(vec![])),
+            (3, bytes(&asked_id(n))),
+        ];
+        let digest: [u8; 32] = Sha256::digest(pack(says.into())).into();
         db.execute(
             "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
              VALUES(?,?,?,?,?,?,?)",
@@ -10668,7 +10673,7 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
     drop(db);
     // The earlier try of reply-2 commits after its acknowledgement was lost.
     runner
-        .transmit(&landed, &answering(asked_id))
+        .transmit(&landed, &answering(asked_id(1)))
         .await
         .unwrap()
         .acknowledge()
@@ -10683,11 +10688,11 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
         "name":"Other"});
     assert!(p.call("groups.bots.register", &register)["result"].is_object());
     let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
-    let reply = |op: &str, rev: &Value| {
+    let reply = |n: usize, op: &str, rev: &Value| {
         json!({"groupId":handle,"botId":bot,"opId":op,"channelId":general,
-            "text":REPLY,"replyTo":asked,"version":"0","expectedRevision":rev})
+            "text":REPLY,"replyTo":asked[n],"version":"0","expectedRevision":rev})
     };
-    let refused = p.call("groups.bots.reply", &reply("reply-1", &checked));
+    let refused = p.call("groups.bots.reply", &reply(0, "reply-1", &checked));
     assert_eq!(refused["error"], "stale_revision", "{refused}");
     // The client holds its database exclusively: read it once it is closed.
     close(p);
@@ -10695,13 +10700,13 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
     assert_eq!(count(dir, kept), 1);
     let mut p = Pipe::start(dir);
     p.hello();
-    let sent = p.call("groups.bots.reply", &reply("reply-1", &now))["result"].clone();
+    let sent = p.call("groups.bots.reply", &reply(0, "reply-1", &now))["result"].clone();
     assert_eq!(
         sent["messageId"],
         json!(hex::encode(in_flight.id())),
         "{sent}"
     );
-    let answered = p.call("groups.bots.reply", &reply("reply-2", &checked))["result"].clone();
+    let answered = p.call("groups.bots.reply", &reply(1, "reply-2", &checked))["result"].clone();
     assert_eq!(
         answered["messageId"],
         json!(hex::encode(landed.id())),
@@ -10782,9 +10787,11 @@ async fn an_old_server_gets_no_guarded_reply() {
     let store = Service::open(root.path()).unwrap();
     let (_, stop, task) = server.serve(addr, store, key(2).public_key()).await;
     assert!(offers_guarded(&mut p, &handle));
+    let asked = mention(&mut p, &handle, &general, &bot, "ask-2");
     let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
     let mut again = guarded.clone();
     again["opId"] = json!("reply-2");
+    again["replyTo"] = asked;
     again["expectedRevision"] = now;
     let sent = p.call("groups.bots.reply", &again);
     assert!(sent["result"]["sequence"].is_string(), "{sent}");
