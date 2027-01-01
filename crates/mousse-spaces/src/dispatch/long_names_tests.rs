@@ -114,6 +114,7 @@ fn fixture_with(extra: u8) -> Fixture {
         work: Default::default(),
         unbounded: false,
         parts: true,
+        guarded: true,
     };
     Fixture {
         _dir: dir,

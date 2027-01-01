@@ -385,7 +385,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by `hello`.
-pub const CAPABILITIES: [&str; 135] = [
+pub const CAPABILITIES: [&str; 136] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -439,6 +439,9 @@ pub const CAPABILITIES: [&str; 135] = [
     "groups.roles",
     "groups.rights.answer",
     "groups.bots.reply.checked",
+    // `groups.bots.reply` takes `expectedRevision`; a Group whose server
+    // did not echo `guarded-send-v1` answers it `unsupported`.
+    "groups.bots.reply.guarded",
     "groups.open",
     "groups.send",
     "groups.send.mentions",

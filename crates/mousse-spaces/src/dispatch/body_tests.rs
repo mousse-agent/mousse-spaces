@@ -38,6 +38,7 @@ fn fixture() -> Fixture {
         work: Default::default(),
         unbounded: true,
         parts: true,
+        guarded: true,
     };
     Fixture {
         _dir: dir,

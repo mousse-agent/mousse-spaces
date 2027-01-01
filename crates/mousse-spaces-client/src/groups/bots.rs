@@ -684,6 +684,24 @@ struct Reply {
     /// Other bots this reply invokes (`groups.bots.asks`).
     #[serde(default)]
     mentions: Option<Vec<String>>,
+    /// The Group revision, in decimal, its readers were checked at
+    /// (`groups.bots.reply.guarded`): it commits only at that revision. Not
+    /// part of the kept reply, so a retry checked again names the new one.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+/// A decimal revision as the desktop writes it: digits only, no sign, and
+/// no leading zero, within the wire's bound.
+fn revision(raw: &str) -> Result<u64> {
+    let digits = !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit());
+    if !digits || (raw.len() > 1 && raw.starts_with('0')) {
+        return Err(INVALID);
+    }
+    match raw.parse::<u64>() {
+        Ok(n) if n <= spaces_core::wire::MAX => Ok(n),
+        _ => Err(INVALID),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1288,8 +1306,10 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         version: version(&req.version)?,
         first: req.first.as_deref().map(fixed).transpose()?,
         authorization: None,
+        expected: None,
     };
     let kept = reply_digest(&req.text, parent.as_ref(), &to, &mentions);
+    to.expected = req.expected_revision.as_deref().map(revision).transpose()?;
     if !token(&req.op_id) || req.text.trim().is_empty() {
         return Err(INVALID);
     }
@@ -1343,6 +1363,8 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             }
         }
     };
+    // An earlier try of this reply may still be on its way to the server.
+    let retried = unsent.is_some();
     let draft = match unsent {
         Some(record) => {
             let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
@@ -1383,16 +1405,18 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             // The server refused this reply, or it was refused here before
             // it was sent: it never committed, so nothing is kept. Anything
             // else may have committed, and keeps its row for a status read.
-            if matches!(
-                failure.code(),
-                "access_denied"
-                    | "invalid_request"
-                    | "update_required"
-                    | "limit"
-                    | "question_changed"
-                    | "question_removed"
-                    | "question_answered"
-            ) {
+            // `stale_revision`: its readers changed since they were checked,
+            // so the same opId goes again only once they are checked anew.
+            // On a retry the row stays for those two: an earlier try of the
+            // same message may still commit, and the next call reads its
+            // status before sending it again, so it is never posted twice.
+            let over = match failure.code() {
+                "access_denied" | "invalid_request" | "update_required" | "limit"
+                | "question_changed" | "question_removed" | "question_answered" => true,
+                "stale_revision" | "unsupported" => !retried,
+                _ => false,
+            };
+            if over {
                 forget(db, &req.group_id, &bot, &req.op_id)?;
             }
             Err(failure)
@@ -1588,7 +1612,7 @@ mod tests {
             question,
             version,
             first,
-            authorization: None,
+            ..Default::default()
         };
         let (a, b) = ([1; 16], [2; 16]);
         let said = [
