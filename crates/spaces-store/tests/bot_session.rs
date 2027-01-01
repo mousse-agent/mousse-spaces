@@ -1968,7 +1968,16 @@ fn a_bots_reply_naming_more_than_32_bots_starts_each_once_across_both_records() 
     assert!(ids[32..].iter().all(|b| rest.contains(b)));
     let build = a.bot(BUILD);
     build
-        .send_extended(&raw, &meta, ext.as_deref(), Some([1; 16]), None, None, 1)
+        .send_extended(
+            &raw,
+            &meta,
+            ext.as_deref(),
+            Some([1; 16]),
+            None,
+            None,
+            None,
+            1,
+        )
         .unwrap();
     let bots_rows = |k: &SoftwareKey| -> Vec<(u64, Option<Id>, bool)> {
         a.store
@@ -2002,7 +2011,16 @@ fn a_bots_reply_naming_more_than_32_bots_starts_each_once_across_both_records() 
     // Notes names them all again, and Build: nothing new for anyone.
     let (raw, meta, ext) = extended(&a, &key(NOTES), a.jo, 3, all.clone(), Some(a.notes));
     a.bot(NOTES)
-        .send_extended(&raw, &meta, ext.as_deref(), Some([2; 16]), None, None, 1)
+        .send_extended(
+            &raw,
+            &meta,
+            ext.as_deref(),
+            Some([2; 16]),
+            None,
+            None,
+            None,
+            1,
+        )
         .unwrap();
     for (_, k) in &others[32..] {
         assert_eq!(bots_rows(k).len(), 1);
@@ -2023,4 +2041,109 @@ fn a_bots_reply_naming_more_than_32_bots_starts_each_once_across_both_records() 
     assert!(denied(answer(tk, *t, 4)));
     let (u, uk) = &others[33];
     answer(uk, *u, 5).unwrap();
+}
+
+// ---- Guarded sends (`guarded-send-v1`) ---------------------------------------
+
+/// A reply checked against Design's readers at one revision commits only at
+/// that revision. Someone added to the channel between the check and the
+/// commit gets nothing: the reply is `stale_revision` and nothing is kept.
+#[test]
+fn a_guarded_reply_commits_only_at_the_revision_its_readers_were_checked() {
+    let a = atlas();
+    let build = a.bot(BUILD);
+    a.grant(a.build, 40);
+    a.says(JO, a.design, 1, vec![a.build]).unwrap();
+    let checked = a.revision();
+    // An ordinary message takes no new revision.
+    a.says(MINA, a.design, 2, vec![]).unwrap();
+    assert_eq!(a.revision(), checked);
+    // Ann joins the Group and Design meanwhile.
+    let ann = a
+        .by(
+            MINA,
+            41,
+            Admit {
+                display: "Ann".into(),
+                key: key(12).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    a.by(
+        MINA,
+        42,
+        Update(
+            a.design,
+            Selection {
+                name: "Design".into(),
+                members: vec![a.owner, a.jo, ann],
+                bots: vec![a.build],
+            },
+        ),
+    )
+    .unwrap();
+    let now = a.revision();
+    assert!(now > checked);
+    let (raw, meta) = a.reply(BUILD, a.build, a.design, 3, vec![]);
+    let id = Message::verify(&raw).unwrap().0.id;
+    let guarded =
+        |rev| build.send_extended(&raw, &meta, None, Some([1; 16]), None, None, Some(rev), 1);
+    assert!(matches!(guarded(checked), Err(Policy(Stale))));
+    // Nothing is kept and the revision is unchanged, so the same draft can go
+    // again once its readers are checked at the new revision.
+    assert_eq!(build.sent(id).unwrap(), None);
+    assert_eq!(a.revision(), now);
+    let ack = guarded(now).unwrap();
+    // A repeat of a committed reply is answered from its receipt, whatever
+    // the revision it names, and commits nothing new.
+    assert_eq!(guarded(checked).unwrap(), ack);
+    assert_eq!(a.revision(), now);
+}
+
+/// Each change of who reads a channel takes a new revision, so a reply
+/// checked before it is refused: a bot added to the channel (its owner reads
+/// it), a person joining the Group (they read #general, where Build is not,
+/// so this one only makes the sender check again), a person added to the
+/// channel and a person removed from it.
+#[test]
+fn every_change_of_a_channels_readers_ends_a_guarded_reply_checked_before_it() {
+    let a = atlas();
+    let build = a.bot(BUILD);
+    a.grant(a.build, 50);
+    a.says(JO, a.design, 1, vec![a.build]).unwrap();
+    let (raw, meta) = a.reply(BUILD, a.build, a.design, 3, vec![]);
+    let guarded =
+        |rev| build.send_extended(&raw, &meta, None, Some([1; 16]), None, None, Some(rev), 1);
+    let design = |members: Vec<Id>, bots: Vec<Id>| {
+        Update(
+            a.design,
+            Selection {
+                name: "Design".into(),
+                members,
+                bots,
+            },
+        )
+    };
+    let changed = |op: u8, command: Command| {
+        let checked = a.revision();
+        let receipt = a.by(MINA, op, command).unwrap();
+        assert!(a.revision() > checked);
+        assert!(matches!(guarded(checked), Err(Policy(Stale))));
+        receipt
+    };
+    changed(51, design(vec![a.owner, a.jo], vec![a.build, a.notes]));
+    let ann = changed(
+        52,
+        Admit {
+            display: "Ann".into(),
+            key: key(12).public_key(),
+            admin: false,
+        },
+    )
+    .id;
+    changed(53, design(vec![a.owner, a.jo, ann], vec![a.build, a.notes]));
+    changed(54, design(vec![a.owner, a.jo], vec![a.build, a.notes]));
+    guarded(a.revision()).unwrap();
 }

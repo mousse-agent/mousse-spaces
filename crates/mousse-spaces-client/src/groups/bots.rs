@@ -670,6 +670,24 @@ struct Reply {
     /// Other bots this reply invokes (`groups.bots.asks`).
     #[serde(default)]
     mentions: Option<Vec<String>>,
+    /// The Group revision, in decimal, its readers were checked at
+    /// (`groups.bots.reply.guarded`): it commits only at that revision. Not
+    /// part of the kept reply, so a retry checked again names the new one.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+/// A decimal revision as the desktop writes it: digits only, no sign, and
+/// no leading zero, within the wire's bound.
+fn revision(raw: &str) -> Result<u64> {
+    let digits = !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit());
+    if !digits || (raw.len() > 1 && raw.starts_with('0')) {
+        return Err(INVALID);
+    }
+    match raw.parse::<u64>() {
+        Ok(n) if n <= spaces_core::wire::MAX => Ok(n),
+        _ => Err(INVALID),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1213,6 +1231,11 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
     let channel: [u8; 16] = fixed(&req.channel_id)?;
     let reply_to: Option<[u8; 16]> = req.reply_to.as_deref().map(fixed).transpose()?;
     let mentions = reply_mentions(&bot, req.mentions.as_deref())?;
+    let expected = req.expected_revision.as_deref().map(revision).transpose()?;
+    // A guarded reply always answers a mention.
+    if expected.is_some() && reply_to.is_none() {
+        return Err(INVALID);
+    }
     let kept = reply_digest(&req.text, reply_to.as_ref(), &mentions);
     if !token(&req.op_id) || req.text.trim().is_empty() {
         return Err(INVALID);
@@ -1248,6 +1271,8 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         }
     }
     let mut conn = BotConn::open(groups, &req.group_id, &key).await?;
+    // An earlier try of this reply may still be on its way to the server.
+    let retried = prior.is_some();
     let draft = match prior {
         Some(p) => {
             let record = p.draft.ok_or(STORAGE)?;
@@ -1285,9 +1310,9 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             // unbounded-v1 for a list that needs the extension, limit for a
             // frame too large): nothing is kept, so the same opId can be
             // used again with a shorter list.
-            if let Err(e) = conn
-                .client()
-                .ready_reply(&draft, reply_to, authorization.as_deref())
+            if let Err(e) =
+                conn.client()
+                    .ready_reply(&draft, reply_to, authorization.as_deref(), expected)
             {
                 return Err(conn.fail(e));
             }
@@ -1305,7 +1330,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
     };
     let outcome = match conn
         .client()
-        .transmit_authorized(&draft, reply_to, authorization.as_deref())
+        .transmit_authorized(&draft, reply_to, authorization.as_deref(), expected)
         .await
     {
         Ok(in_flight) => in_flight.acknowledge().await,
@@ -1322,10 +1347,17 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             // The server refused this reply, or it was refused here before
             // it was sent: it never committed, so nothing is kept. Anything
             // else may have committed, and keeps its row for a status read.
-            if matches!(
-                failure.code(),
-                "access_denied" | "invalid_request" | "update_required" | "limit"
-            ) {
+            // `stale_revision`: its readers changed since they were checked,
+            // so the same opId goes again only once they are checked anew.
+            // On a retry the row stays for those two: an earlier try of the
+            // same message may still commit, and the next call reads its
+            // status before sending it again, so it is never posted twice.
+            let forget = match failure.code() {
+                "access_denied" | "invalid_request" | "update_required" | "limit" => true,
+                "stale_revision" | "unsupported" => !retried,
+                _ => false,
+            };
+            if forget {
                 db.execute(
                     "DELETE FROM bot_replies WHERE scope=? AND bot=? AND op_id=?",
                     params![req.group_id, bot, req.op_id],
