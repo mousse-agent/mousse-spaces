@@ -30,6 +30,9 @@ const DENIED: Failure = Failure("access_denied");
 const STORAGE: Failure = Failure("storage_unavailable");
 const FULL: Failure = Failure("limit");
 const UNAVAILABLE: Failure = Failure("unavailable");
+/// The server answers, and has a fault of its own. Told as [`UNAVAILABLE`]:
+/// `STORAGE` is about this device's files.
+const FAULT: Failure = Failure("fault");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Failure(&'static str);
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -46,19 +49,24 @@ impl From<Error> for Failure {
             Error::Conflict => Self("id_conflict"),
             Error::Pairing => Self("pairing_failed"),
             Error::UpdateRequired => Self("update_required"),
+            Error::ServerUpdateRequired => Self("server_update_required"),
             Error::ResetRequired => Self("reset_required"),
             Error::ReadersNotReady => Self("readers_not_ready"),
             Error::ReadersChanged => Self("readers_changed"),
             Error::Blocked => Self("blocked_address"),
             Error::Request => INVALID,
             Error::Gone => Self("gone"),
-            Error::StorageUnavailable | Error::Outbox => STORAGE,
+            Error::QuestionChanged => Self("question_changed"),
+            Error::QuestionRemoved => Self("question_removed"),
+            Error::QuestionAnswered => Self("question_answered"),
+            Error::Outbox => STORAGE,
             // Named refusals reach only `groups.account`, which keeps them
             // (`groups::account`); every other operation answers as before.
             Error::Account(_) => DENIED,
             Error::Unsupported => Self("unsupported"),
             Error::PassRequired => profile::PASS_REQUIRED,
-            _ => Self("unavailable"),
+            Error::StorageUnavailable => FAULT,
+            _ => UNAVAILABLE,
         }
     }
 }
@@ -70,12 +78,15 @@ impl From<rusqlite::Error> for Failure {
 
 impl Failure {
     pub fn code(self) -> &'static str {
+        if self == FAULT {
+            return UNAVAILABLE.0;
+        }
         self.0
     }
 }
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.code())
     }
 }
 impl std::error::Error for Failure {}
@@ -147,7 +158,7 @@ pub enum Operation {
     ApprovalsRevise,
     #[serde(rename = "groups.approvals.end")]
     ApprovalsEnd,
-    /// Desktop only (version 2): the bot's draft for a card, asked with
+    /// Desktop only: the bot's draft for a card, asked with
     /// `groups.approvals.draft.needed`.
     #[serde(rename = "groups.approvals.draft.context")]
     ApprovalsDraftContext,
@@ -155,7 +166,7 @@ pub enum Operation {
     ApprovalsDraftSupply,
     #[serde(rename = "groups.approvals.draft.fail")]
     ApprovalsDraftFail,
-    /// Desktop only (version 2): the trusted runtime's request source.
+    /// Desktop only: the trusted runtime's request source.
     #[serde(rename = "groups.owner.requests")]
     OwnerRequests,
     #[serde(rename = "groups.owner.commit")]
@@ -186,13 +197,13 @@ pub enum Operation {
     OwnerToolsObserve,
     #[serde(rename = "groups.owner.session")]
     OwnerSession,
-    /// Desktop only (version 2): who may read a bot's receipts.
+    /// Desktop only: who may read a bot's receipts.
     #[serde(rename = "groups.owner.access")]
     OwnerAccess,
-    /// Desktop only (version 2): the trusted runtime records one receipt.
+    /// Desktop only: the trusted runtime records one receipt.
     #[serde(rename = "groups.owner.receipt")]
     OwnerReceipt,
-    /// PENDING review (D7). Desktop only (version 2), self-hosted Groups.
+    /// PENDING review (D7). Desktop only, self-hosted Groups.
     #[serde(rename = "groups.personal.list")]
     PersonalList,
     #[serde(rename = "groups.personal.add")]
@@ -242,12 +253,23 @@ pub enum Operation {
     ChannelCreate,
     #[serde(rename = "groups.channels.update")]
     ChannelUpdate,
-    #[serde(rename = "groups.reactions")]
-    Reactions,
-    #[serde(rename = "groups.react")]
-    React,
     #[serde(rename = "groups.history")]
     History,
+    /// Whole messages by their IDs.
+    #[serde(rename = "groups.messages.get")]
+    MessagesGet,
+    /// This member read a list up to a number.
+    #[serde(rename = "groups.messages.read")]
+    MessagesRead,
+    #[serde(rename = "groups.messages.edit")]
+    MessagesEdit,
+    #[serde(rename = "groups.messages.remove")]
+    MessagesRemove,
+    /// The reply that answers a question.
+    #[serde(rename = "groups.messages.answer")]
+    MessagesAnswer,
+    #[serde(rename = "groups.react")]
+    React,
     #[serde(rename = "groups.permissions")]
     Permissions,
     #[serde(rename = "groups.retention")]
@@ -325,6 +347,10 @@ pub enum Operation {
     BotsRemove,
     #[serde(rename = "groups.bots.look")]
     BotsLook,
+    #[serde(rename = "groups.picture.read")]
+    PictureRead,
+    #[serde(rename = "groups.picture.set")]
+    PictureSet,
     #[serde(rename = "groups.bots.list")]
     BotsList,
     #[serde(rename = "groups.bots.pending")]
@@ -335,20 +361,13 @@ pub enum Operation {
     BotsReply,
     #[serde(rename = "groups.bots.reply.status")]
     BotsReplyStatus,
+    #[serde(rename = "groups.bots.check")]
+    BotsCheck,
     #[serde(rename = "groups.hosted.sync")]
     HostedSync,
     #[serde(rename = "groups.hosted.clear")]
     HostedClear,
 }
-
-/// The operations a version 1 `hello` advertises. Never extend this list.
-pub const CAPABILITIES_V1: [&str; 5] = [
-    "groups.list",
-    "groups.info",
-    "groups.channels.info",
-    "groups.open",
-    "groups.send",
-];
 
 /// Operations that go through one of the profile's private servers. A profile
 /// with only hosted Groups does not advertise them.
@@ -365,8 +384,8 @@ pub const PRIVATE_ONLY: [&str; 8] = [
     "groups.owner.receipt",
 ];
 
-/// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 132] = [
+/// Every operation, advertised by `hello`.
+pub const CAPABILITIES: [&str; 136] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -438,8 +457,13 @@ pub const CAPABILITIES: [&str; 132] = [
     "groups.channels.create",
     "groups.channels.update",
     "groups.history",
-    // Per Group only where its server echoed `reactions-v1` (`groups.features`).
-    "groups.reactions",
+    // These come together. `groups.features` lists them per Group.
+    "groups.messages.get",
+    "groups.messages.read",
+    "groups.messages.edit",
+    "groups.messages.remove",
+    "groups.messages.answer",
+    "groups.bots.check",
     "groups.react",
     "groups.permissions",
     "groups.join.preview",
@@ -451,8 +475,6 @@ pub const CAPABILITIES: [&str; 132] = [
     "groups.pass.supply",
     "groups.issuers.set",
     "groups.watch",
-    "groups.watch.mentions",
-    "groups.watch.resume",
     "groups.unwatch",
     "groups.devices",
     "groups.account",
@@ -469,7 +491,8 @@ pub const CAPABILITIES: [&str; 132] = [
     "groups.bots.approve",
     "groups.bots.remove",
     "groups.bots.look",
-    "groups.messages.meta",
+    "groups.picture.read",
+    "groups.picture.set",
     "groups.messages.sent",
     "groups.bots.list",
     "groups.bots.pending",
@@ -542,8 +565,8 @@ impl Profile {
     /// Announce again every draft job still waiting for this owner's desktop
     /// (`groups.approvals.draft.needed`, with [`Profile::take_events`]), in
     /// each Group this session reaches. The desktop runner calls it after
-    /// the first version 2 hello, so a restart needs no watch. Bounded: a
-    /// Group not read in time is announced by its next watch or list.
+    /// the hello, so a restart needs no watch. Bounded: a Group not read in
+    /// time is announced by its next watch or list.
     pub async fn announce_drafts(&mut self) {
         let handles: Vec<String> = self.groups.iter().map(|g| g.handle.clone()).collect();
         let all = async {
@@ -597,6 +620,10 @@ impl Profile {
     /// Group's next watch owes it again.
     pub async fn settle(&mut self, owed: &Owed) -> Option<Value> {
         match owed {
+            Owed::Removals { group } => {
+                Box::pin(groups::settle_removals(self, group)).await;
+                None
+            }
             Owed::Abilities { group, asked } => {
                 let now = Box::pin(groups::settle_abilities(self, group)).await;
                 asked.then(|| groups::uncapped_notice(group, &groups::gates(now)))
@@ -635,7 +662,7 @@ impl Profile {
 
 /// Whether a `groups.rights.read` input asks for the runner's view of a
 /// personal bot's sealed record (`includeRunner`), whatever its value: the
-/// desktop's alone, refused to version 1 sessions and the phone.
+/// desktop's alone, refused to the phone.
 pub fn runner_asked(input: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(input)
         .ok()

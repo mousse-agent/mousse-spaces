@@ -262,9 +262,12 @@ and the submitted action is authorized. Losing access returns `access_denied`
 even if the new target is editable. The ID stays reserved. This check uses
 the result ID already stored in v1 and v2 receipts and needs no migration.
 
-Before Group access is established, storage failures return `access_denied`,
-including during a fresh `open`. An established session can receive `busy`
-or `storage_unavailable` without filesystem paths or database diagnostics.
+A storage failure returns `busy` or `storage_unavailable`, before the sign-in
+too, without filesystem paths or database diagnostics. Told as `access_denied`
+it would make a Group vanish from the lists of its own people. It shows that a
+Group exists only to who has its ID, a random one that they have from a
+member. An ID the server has no Group for returns `access_denied`, whatever
+the disk does.
 
 ### Leaving, transferring ownership and deleting a Group
 
@@ -325,10 +328,12 @@ reads. A list is never cut short.
 
 A server that names `unread-own` in `challenge` key 2 answers
 `channel.unread` `{1: [[channelId, after], ...]}` (1–512 entries) with
-`{1: [count, ...]}` in the same order: the messages above both `after` and
-the retention floor that the caller's member did not write as a person, from
-any of its devices. A bot's message is never its owner's own. A channel the
-caller cannot see counts 0; bots are refused. Clients never declare the name.
+`{1: [count, ...], 2: [count, ...]}` in the same order: the messages of the
+main list above `after`, and the unread replies that count for the caller.
+Neither has what the caller's member wrote as a person, from any of its
+devices, what is removed, or what expired. A bot's message is never its
+owner's own. A channel the caller cannot see counts 0; bots are refused.
+Clients never declare the name.
 
 A summary is `(channelId, name, isGeneral, head)`. The head is the latest
 channel sequence, zero when empty. It advances independently of the Group
@@ -403,15 +408,29 @@ tombstone. A device may make any number of mutes. A device keeps its last
 64 mute receipts and those of the last ten minutes; tombstones last while
 the device can sign, and go when it is revoked or its member removed.
 
+### Pictures of people
+
+`picture.set` puts in the signer's own picture, or takes it away. The signed
+command holds its fingerprint (key 1, SHA-256) and optionally a mark of the
+Mousse ID it follows (key 2, 32 bytes). An empty one takes the picture away. The
+bytes go beside the command, as `command` field 3, and
+[`wire::pictures`](crates/spaces-core/src/wire/pictures.rs) says which files are
+taken. The server compares them with the fingerprint and never decodes them, and
+it loads nothing from any address.
+
+The Group file holds the newest picture of each member alone. The bytes go in the
+same commit when it is replaced or taken away, when its member leaves or is
+removed, and when the Group is deleted. `group.roster` names the fingerprint in
+the member's row (key 4), and the mark (key 5) only to that member's own devices.
+`member.picture` (member ID at key 1, fingerprint at key 2) answers `{1:bytes}` to
+people in the Group, or `gone`. A bot's connection has no such request.
+
 ### Sending messages
 
 Save each `Draft` to a new file in a private profile outbox before calling
 `transmit`. After an uncertain result, open a fresh session, load the same
 file and retry. Remove the file only after matching the acknowledgement.
-The application owns outbox ordering and cleanup. History returns up to 12
-newest signed messages, newest first. Pass the oldest returned sequence as
-the exclusive boundary for the next page. Only plain text up to 16 KiB is
-supported. No edits, replies, mentions, subscriptions, search or retention.
+The application owns outbox ordering and cleanup.
 
 Requests for one Group take turns in arrival order. A command waits for older
 replies in that Group to go out. A request waiting for its turn occupies no
@@ -443,12 +462,13 @@ a write that fails inside a transaction rolls back whole; if a failure happens
 after commit during flush, checkpoint, or directory sync (such as managed
 initialization or staging), the error reply means the outcome is unknown, and
 retrying the same operation recovers the original receipt and repeats the
-durability barriers. Established sessions (and `pending.find`) get
-`storage_unavailable` with retry 1; requests without an established session
-(such as join or device requests) still get `access_denied` so storage faults
-do not reveal whether a Group exists. Reads go on. The same operation ID
-commits once when retried after space returns. Clients do not retry by
-themselves.
+durability barriers. The answer is `storage_unavailable` with retry 1, before
+the sign-in too. Reads go on. The same operation ID commits once when retried
+after space returns. Clients do not retry by themselves.
+
+A Group whose file can't be opened, or brought to the format of a new version,
+has one line in the server's log with its ID and the reason, and again only
+after it could be opened in between. The other Groups work.
 
 The server has 64 sign-in slots. Other connections wait, even if they are
 for a different Group. There is no fixed limit on signed-in or live devices.
@@ -482,24 +502,9 @@ contiguous prefix of each channel by sequence, so a later message never
 expires before an earlier one even if the clock stepped back. Expired
 messages are purged on the change and on each send. A purged message keeps a
 tombstone of its ID and digest, so a retried draft returns its original
-receipt, and its sequence number is never reused. `history` field 5 and a
+receipt, and its sequence number is never reused. Every page of messages and a
 channel summary's field 5 carry the floor: the last purged or hidden
-sequence. A client declares support in `hello` field 3 with the feature name
-`retention-floor`; one that does not gets `update_required` for a page that
-starts after a floor. A live subscription whose cursor is before the floor
-first gets a `floor` event `{1:"floor", 2:channelId, 3:seq}`; one that did
-not declare the feature is closed with reason `update_required`. A server
-from before this feature refuses `hello` field 3 with `access_denied`; the
-client then retries once without it. Only when that retry's signed challenge
-and login verify does it skip field 3 for that address and server key, and
-only for ten minutes (`set_feature_probe_interval`), so a server upgraded in
-place regains the feature.
-
-A client that also declares `live-annotations` in `hello` field 3 receives
-optional signed message annotations in field 6 of live `message` events (the
-same signed annotation record carried in `history` row field 4). Clients that
-do not declare `live-annotations` receive the five-field `message` event
-unchanged.
+sequence. A watch tells when it moves.
 
 ### Mentions past 32 (`unbounded-v1`, Stage W)
 
@@ -523,14 +528,143 @@ once per message. Digests are of the signed records, not of their envelopes.
 - `send` field 5 (person or bot) carries the extension, accepted only on a
   connection that declared the feature to a server that echoed it. Clients
   refuse such a draft locally (`update_required`) on any other connection.
-- Declared connections receive it in `history` row field 5, live `message`
-  event field 7 and bot `mentions` row field 8. Others get the annotation only;
-  an undeclared bot named only in the extension gets `update_required`.
-- From the first message with an extension, the server keeps a message
-  identity over all of its records (`message_identity`) and raises the Group
-  file's reader floor (`user_version` + 16), so older builds refuse the file.
-  Messages without one keep today's retry rules and leave the file readable by
-  older builds.
+- Readers get one list of everybody a message names (`message.list`, below).
+- The server keeps the identity of every message that has a record beside it,
+  over all of its records (`message_identity`). A retry that adds, drops or
+  changes one is `id_conflict`, also after the message expired or was removed.
+
+### Replies and changes
+
+Two more signed records (`crates/spaces-core/src/wire/context.rs` and
+`change.rs`).
+
+- `mousse-spaces-message-context-v1` stands beside a message like its
+  annotation: the message it replies to, whether the reply stands in the main
+  list too, the people the words name, and whether they say `@channel` or
+  `@here`. The parent is a message of the main list in the same channel, so a
+  reply has no replies.
+- `mousse-spaces-change-v1` is the newest state of one thing about a message:
+  its words, that it is removed, or the answer chosen under it. It names its
+  target with everything that identifies it, so the first words of an edited
+  message are not needed any more, and the server drops them.
+
+The server decides once, in the transaction that takes a change. Only the
+writer changes words, only the writer of a question chooses its answer, and
+the writer, the owner of the bot that wrote it, and admins remove. An edit or
+a choice names the version it replaces, and a choice the version of the reply.
+If either isn't the newest, nothing is written and the newest comes back.
+Removing takes the words, files, names, reactions and other changes at once.
+The number, the signed removal and the receipts stay, so a retry is still
+answered and brings nothing back. The bytes on disk go when SQLite reuses
+them.
+
+A server that names `message-changes-v1` in `challenge` key 2 hands out
+messages as they stand now, whole: the words, who is named, the files, the
+reactions, how many replies there are, and the chosen answer
+(`crates/spaces-core/src/wire/messages.rs` has every field). It lets no client
+sign in that does not declare the name (`update_required`), because an older
+app would go on showing words that are gone. A client that reaches a server
+without it reports `server_update_required`.
+
+| Request | What it does |
+| --- | --- |
+| `message.list` | A page of a channel's main list or of the replies to one message: the newest, before or after a number, or around a message. It says which numbers it covers, so a message missing in between is gone. |
+| `message.get` | Up to 64 messages by their IDs. |
+| `message.change` | Takes a signed change, with the new words. The reply is the message as it stands then: saved, changed by somebody faster, or gone. |
+| `message.reactions` | Who reacted to one message, in parts, when they are too many to come with it. |
+| `react` | Puts one emoji of this member on a message, or takes it off. Their other emojis stay. The reply is the same as to a change. |
+| `message.watch` | New and changed messages of the named channels, from where the device left off or from now. |
+
+A watch is one stream for catching up and for what is new. Every change moves
+its channel's clock by one, and the message carries that number. A device keeps
+the last `place` it got and gives it back when it returns; it then gets every
+message with a higher clock, once, in its newest state. A place also names the
+run of the server that gave it out. If the server was restored from a copy, it
+doesn't know that run or never got as far, and answers `reset`: the device
+reads its lists again.
+
+The app keeps that place, but the device keeps things of its own: how far it
+read a channel, what it removed there, how far it searched it. It saves each
+together with the place that came in the same answer, and a watch names those
+places too. So the server also notices that it was restored when the app has
+no place or an old one. Then only its word on reading counts, and the device
+removes again what is back. If it knows all the places, nothing was lost and
+nothing is looked at.
+
+`send` key 8 carries the context of a message, and `read.advance` key 3 the
+message whose replies were read. Each member has a place in the main list and
+one under each message whose replies count for them: they wrote it, wrote
+there, or were named there. Moves of these places come with the watch, to the
+member's own devices only.
+
+### A bot answers the question as it stands
+
+A bot's connection reads the same pages (`message.list`, `message.get`), and
+three requests of its own (`crates/spaces-core/src/wire/bots.rs`):
+
+| Request | What it does |
+| --- | --- |
+| `mentions` | The questions to this bot after a place, each as it stands now: people's, and with key 3 set also other bots', each with the ID of its root, the person's message the chain began with. A question that was removed, or no longer names the bot, is left out. |
+| `send` | Its reply. Key 3 is the question and key 6 the version of the words it read, of the root's words if a bot asked. Key 7 is the first message of the same answer, for the later ones. |
+| `question.check` | Right before the bot does something outside the Group: whether its reply would be taken now. Same keys as the reply, and only for the newest words. |
+
+The server compares the version in the transaction that takes the reply. If
+the words are others by now, it answers `question_changed` and writes nothing;
+the bot reads the question again and starts over. If the question, its root or
+the reply that asked is gone, it answers `question_removed`. A reply goes where
+the question stands, and a question is answered once (`question_answered`),
+apart from the later messages of that answer. They are taken even when the
+question was edited in between.
+
+The server notes the version a check passed with. The answer to it is taken
+even when the words change afterwards, because the act is done. The bot's
+message then says that its question changed.
+
+A bot's place in its questions names runs of the server too, each with the
+last number it gave out: the last runs, and fewer the further back they are. A
+server restored from a copy goes on after the last question that the place and
+the copy both have, and says so (`reset`), since the numbers after it are given
+out once more. Where the bot began (key 4) is found the same way, and nothing
+before it is a question to this bot.
+
+An edit starts no bot. A bot that an edit takes out of a question stays out.
+Who was asked under a root stays known when the reply that asked is removed,
+so no bot runs twice.
+
+### One format for every Group file
+
+A build raises an older Group file to its own format when it first opens it,
+in one transaction. If that fails, the file is as it was. No older build opens
+the file afterwards (`user_version` + 16 for each format). The first hosted
+server didn't look at that number, so a hosted Group's file also gets another
+`application_id` (`0x4d535448`) with the format of replies and changes.
+
+### Going back after an update
+
+Before a standalone server changes a Group's file, it copies it to
+`space.sqlite.before-update` beside it, with the same rights. An update needs
+room for that: the size of the file once more, and about a fifth of it for the
+change. Without the copy nothing is changed. The log says why, and the next use
+of the Group tries again. A managed server makes no copies, so keep backups.
+Only a whole copy has this name. One ending in `-part` was cut off: don't use
+it, the server removes it.
+
+The copy still holds what people delete later. The server removes it seven days
+after the update by the copy's own date. It looks when it starts and then once
+a day. It also removes it just before it deletes the Group, so a Group whose
+deletion fails is still there, but without its copy.
+
+To go back within these days:
+
+1. Stop the server.
+2. In every folder of `spaces/` that has a copy, put it in the place of
+   `space.sqlite`, and remove `space.sqlite-wal` and `space.sqlite-shm`.
+3. Start the older program.
+
+What was written since the update is gone, and whoever was removed since is
+back in, so remove them again. An app that is already new shows such a Group
+but can't open it until the server is new again. A Group made since the update
+opens again only then too.
 
 ### Invitation retirement across versions
 
@@ -865,10 +999,11 @@ the store opens them; their earlier members have no person reference.
 `ISSUER_KEYS` and `ASSIGNMENTS` are read at startup and again on `reload`,
 never by themselves: send it after replacing either. `reloaded` means that
 both are in use, for the next login on. A Space that was left out or whose
-terms changed ends its open sessions and subscriptions at once. When a file is
-refused the reply is `invalid_files`; the other one still applies. Without an
-answer the server may hold the old files: no session outlives the lease in
-`ASSIGNMENTS`, so access ends then.
+terms changed ends its open sessions and subscriptions at once, with close code
+1013 as for a pass that ran out: the app signs in again and hears how it
+stands. When a file is refused the reply is `invalid_files`; the other one
+still applies. Without an answer the server may hold the old files: no session
+outlives the lease in `ASSIGNMENTS`, so access ends then.
 
 Both files are sealed, so a torn or altered copy is never read as a smaller
 set (an empty `ASSIGNMENTS` would revoke every Space):
@@ -922,9 +1057,8 @@ marker, policy and receipts together on restore. Reconcile with the current
 host policy before resuming writes. Opening a file does not install limits.
 Ordinary creation stays v2. Legacy v1 stays local-only and cannot opt in.
 
-An early v3 file may lack the message size index or the running total.
-Calling `set_limits` adds the missing parts, even with identical limits.
-Writes never need them. Neither the index nor the total counts as usage.
+An early v3 file may lack the message size index. Calling `set_limits` adds
+it, even with identical limits. Writes never need it, and it isn't usage.
 
 Send a complete new policy to the owning `Service` on each refresh. Versions
 start at 1 and increase independently of the Group revision. Identical
@@ -967,6 +1101,8 @@ in stored UTF-8 bytes. Inactive rows count until physically removed.
 | Mention | 40 |
 | Bot reply receipt | 80 |
 | Bot's mention of another bot (its cursor, root and calling bot) | 72 |
+| Parent and people named beside a message | 16 + signed record length |
+| Change of a message | 73, and for the newest of its kind the signed record and words |
 
 Fixed fields use 16-byte IDs, 65-byte public keys, 32-byte digests, 8-byte
 integers and single-byte flags or roles. Reserve the creator slot even
@@ -974,25 +1110,6 @@ when empty and permission flags even on older v2 files. The initial cost
 is 319 bytes plus Group and owner names. Catalog, policy, schema, indexes,
 page overhead, journals and backups are outside this measure. Budget disk
 space separately.
-
-`Service::usage` counts the retained rows. The store also keeps the logical
-byte total in `usage_total`, which no write reads. SQLite
-triggers (`usage_v1_*`) update it in the transaction that changes the rows.
-The rows and the total commit or roll back together. The file stays v3.
-
-- The store counts all rows when it first builds the total. Opening a file
-  checks an existing total against a full count. If they disagree, the
-  store ignores the total until it can rebuild it.
-- An older server also runs the triggers stored in the file. If it creates
-  a table without them, for example on the first bot mention, the total is
-  set aside until `Service::set_limits` rebuilds it. Managed Spaces have no
-  policy refresh, so theirs can stay set aside; nothing reads it there.
-- Writes, reads and receipt replays never install a missing total or its
-  triggers, and leave the schema unchanged. They still update an existing
-  total.
-
-Deleting many rows at once, by retention or with the Group, updates an
-existing total for each row.
 
 ### Publication and recovery
 

@@ -2,8 +2,11 @@ use super::{revision, rows, selection, Channel, Connection, Id, Principal, Resul
 use crate::exchange::supports_enrollment;
 use rusqlite::{params, TransactionBehavior::Deferred};
 use spaces_core::{
-    wire::directory::{
-        Bot, ChannelInfo, ChannelRoster, ChannelSummary, Item, List, Member, Page, ID_PAGE,
+    wire::{
+        directory::{
+            Bot, ChannelInfo, ChannelRoster, ChannelSummary, Item, List, Member, Page, ID_PAGE,
+        },
+        pictures::Picture,
     },
     Error::{Denied, Limit},
 };
@@ -11,17 +14,20 @@ use spaces_core::{
 fn summary(db: &Connection, actor: &Principal, channel: Channel) -> Result<ChannelSummary> {
     let head = u64::try_from(crate::retention::head(db, channel.id)?)
         .map_err(|_| crate::Error::Invalid)?;
-    let max_read = match actor {
-        Principal::Person { id, .. } => crate::read_state::read_seq(db, *id, channel.id)?,
-        Principal::Bot(_) => None,
-    };
+    let floor = crate::retention::floor(db, channel.id, crate::retention::now())?;
+    let (mut max_read, mut unread_replies) = (None, 0);
+    if let Principal::Person { id, .. } = actor {
+        max_read = crate::read_state::place(db, *id, channel.id, None)?;
+        unread_replies = crate::unread::all_replies(db, *id, channel.id, floor)?;
+    }
     Ok(ChannelSummary {
         id: channel.id,
         name: channel.name,
         is_general: channel.general,
-        floor: crate::retention::floor(db, channel.id, crate::retention::now())?,
+        floor,
         head,
         max_read,
+        unread_replies,
     })
 }
 
@@ -63,23 +69,6 @@ impl Session<'_> {
 
     pub fn channel_list(&self, after: Option<Id>, limit: u64) -> Result<Page<ChannelSummary>> {
         self.channel_list_at(after, limit, None)
-    }
-
-    /// The channel IDs currently visible to this session, sorted, or `None`
-    /// when there are more than `most`. Reads at most `most + 1` of them.
-    pub fn visible_channel_ids(&self, most: usize) -> Result<Option<Vec<Id>>> {
-        self.transaction(Deferred, |db, actor| {
-            let mut ids: Vec<Id> = actor
-                .channels_after(db, None, most.saturating_add(1))?
-                .into_iter()
-                .map(|c| c.id)
-                .collect();
-            if ids.len() > most {
-                return Ok(None);
-            }
-            ids.sort_unstable();
-            Ok(Some(ids))
-        })
     }
 
     pub(crate) fn channel_list_at(
@@ -185,19 +174,26 @@ impl Session<'_> {
 
     pub fn members(&self, after: Option<Id>, limit: u64) -> Result<Page<Member>> {
         self.read_page(limit, None, |db, actor, take| {
-            if !matches!(actor, Principal::Person { .. }) {
+            let Principal::Person { id: me, .. } = actor else {
                 return Err(Denied.into());
-            }
+            };
             rows(
                 db,
-                "SELECT id,display,role FROM members WHERE active
-                AND id>ifnull(?1,x'') ORDER BY id LIMIT ?2",
-                params![after, take as i64],
+                "SELECT m.id,m.display,m.role,p.fingerprint,iif(m.id=?3,p.follows,NULL)
+                FROM members m LEFT JOIN member_pictures p ON p.member=m.id
+                WHERE m.active AND m.id>ifnull(?1,x'') ORDER BY m.id LIMIT ?2",
+                params![after, take as i64, me],
                 |r| {
+                    let fingerprint: Option<[u8; 32]> = r.get(3)?;
+                    let follows = r.get(4)?;
                     Ok(Member {
                         id: r.get(0)?,
                         name: r.get(1)?,
                         role: r.get(2)?,
+                        picture: fingerprint.map(|fingerprint| Picture {
+                            fingerprint,
+                            follows,
+                        }),
                     })
                 },
             )

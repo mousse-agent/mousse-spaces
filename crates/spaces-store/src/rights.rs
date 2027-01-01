@@ -4,9 +4,10 @@
 //! [`RIGHTS`] to the file's `user_version` (2 becomes 4, 3 becomes 5), which
 //! older builds refuse to open: once a right exists, a server that doesn't
 //! know rights can't serve that Group and answer people the right excludes.
-use crate::{Connection, Id, Result};
+use crate::{bots::Question, Connection, Id, Result};
 use rusqlite::{params, OptionalExtension};
 use spaces_core::rights::{AnswerRight, Role, MAX_ROLES};
+use spaces_core::wire::bots::Reply;
 use spaces_core::Error::*;
 
 /// Added to a Group file's `user_version` once it holds roles or rights.
@@ -453,19 +454,23 @@ fn chain_reads(db: &Connection, channel: Id, caller: Id, asker: Id, member: Id) 
         && reads_channel(db, member, channel)?)
 }
 
-/// The feed's `allowed` for a mention in `caller`'s reply: [`chain_reads`],
-/// and both people may ask `bot` now.
+/// The feed's `allowed`: whether `member`, who wrote the question, may ask
+/// `bot` now. In `caller`'s reply, [`chain_reads`] and both people may.
 pub(crate) fn may_ask_from(
     db: &Connection,
     bot: Id,
     channel: Id,
-    caller: Id,
+    caller: Option<Id>,
     asker: Id,
     member: Id,
 ) -> Result<bool> {
-    Ok(chain_reads(db, channel, caller, asker, member)?
-        && may_ask(db, bot, asker)?
-        && may_ask(db, bot, member)?)
+    let chain = match caller {
+        Some(caller) => {
+            chain_reads(db, channel, caller, asker, member)? && may_ask(db, bot, asker)?
+        }
+        None => true,
+    };
+    Ok(chain && may_ask(db, bot, member)?)
 }
 
 /// D2/D3: a personal bot's answer counts only on its owner's own
@@ -473,14 +478,10 @@ pub(crate) fn may_ask_from(
 /// transaction: signed by an active device of the bot's owner, at the bot's
 /// current rights version, unexpired, for a mention in this channel by an
 /// asker who reads it now. Anything else is denied.
-#[allow(clippy::too_many_arguments)]
 fn check_personal(
     db: &Connection,
     group: Id,
-    bot: Id,
-    channel: Id,
-    mention: Id,
-    asker: Id,
+    question: &Question,
     authorization: Option<&[u8]>,
     now: u64,
 ) -> Result<()> {
@@ -488,15 +489,15 @@ fn check_personal(
     let raw = authorization.ok_or(Denied)?;
     let a = AnswerAuthorization::verify(raw).map_err(|_| Denied)?;
     if a.group != group
-        || a.bot != bot
-        || a.channel != channel
-        || a.mention != mention
-        || a.asker != asker
+        || a.bot != question.bot
+        || a.channel != question.channel
+        || a.mention != question.message
+        || a.asker != question.asker
         || now >= a.expires
     {
         return Err(Denied.into());
     }
-    let current = personal_version(db, bot)?;
+    let current = personal_version(db, question.bot)?;
     if current == 0 || a.rights_version != current {
         return Err(Denied.into());
     }
@@ -504,105 +505,64 @@ fn check_personal(
         "SELECT EXISTS(SELECT 1 FROM bots b JOIN devices d ON d.member_id=b.owner
            JOIN members m ON m.id=b.owner
          WHERE b.id=? AND d.pub=? AND NOT d.revoked AND m.active)",
-        params![bot, a.device.as_bytes().as_slice()],
+        params![question.bot, a.device.as_bytes().as_slice()],
         |r| r.get(0),
     )?;
-    if !owners_device || !reads_channel(db, asker, channel)? {
+    if !owners_device || !reads_channel(db, question.asker, question.channel)? {
         return Err(Denied.into());
     }
     Ok(())
 }
 
-/// Every bot reply must name a mention of itself in `channel` whose author
-/// may ask it now. With no right saved, nobody may, so nothing commits. A
-/// personal bot's reply carries its owner's authorization instead
-/// ([`check_personal`]). A Group bot's follows its saved right; in a Group
-/// whose genesis names a keeper that right must also be confirmed at the
-/// server's verified head (`answers`): a right found only on this disk, as
-/// after a restore, is cannot_check, and so is a reply with no `answers`.
+/// Whether everybody who asks may ask the bot of `question` now, for its
+/// reply as well as for its check before an act outside. With no right saved,
+/// nobody may, so nothing commits. A personal bot carries its owner's
+/// authorization instead ([`check_personal`]). A Group bot's follows its saved
+/// right; in a Group whose genesis names a keeper that right must also be
+/// confirmed at the server's verified head (`answers`): a right found only on
+/// this disk, as after a restore, is cannot_check, and so is one with no
+/// `answers`.
 ///
-/// A mention in another bot's reply descends from a person's message, its
-/// root, still served in `channel`. Then both the root's author and the
-/// calling bot's owner (the mention's member) must be allowed, both must
-/// read `channel`, and the calling bot must still be active in it. A
+/// For a question in another bot's reply, both the root's author and the
+/// calling bot's owner (the question's member) must be allowed, both must
+/// read the channel, and the calling bot must still be active in it. A
 /// personal bot's authorization names the root's author as its asker.
-///
-/// Returns the root the reply's own mentions invoke under.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_reply(
     db: &Connection,
     group: Id,
-    bot: Id,
-    channel: Id,
-    reply_to: Option<Id>,
+    question: &Question,
+    reply: &Reply,
     answers: Option<&mut dyn Answers>,
-    authorization: Option<&[u8]>,
     now: u64,
-) -> Result<Id> {
-    let Some(message) = reply_to else {
-        return Err(Denied.into());
-    };
-    // A person's mention is in `mentions`; one in another bot's reply only
-    // in `bot_asks`.
-    let person: Option<Id> = if crate::bots::has_table(db, "mentions")? {
-        db.query_row(
-            "SELECT m.member FROM mentions x JOIN messages m ON m.id=x.message
-             WHERE x.bot=? AND x.message=? AND m.channel=?",
-            params![bot, message, channel],
-            |r| r.get(0),
-        )
-        .optional()?
-    } else {
-        None
-    };
-    let (root, askers) = match person {
-        Some(member) => (message, vec![member]),
-        None => {
-            let Some((member, root, caller)) = crate::bots::ask_of(db, message, bot, channel)?
-            else {
-                return Err(Denied.into());
-            };
-            let floor = crate::retention::floor(db, channel, now)?;
-            let Some((asker, ..)) = crate::bots::live_root(db, root, channel, floor)? else {
-                return Err(Denied.into());
-            };
-            if !chain_reads(db, channel, caller, asker, member)? {
-                return Err(Denied.into());
-            }
-            (root, vec![asker, member])
+) -> Result<()> {
+    let (bot, asker, member) = (question.bot, question.asker, question.member);
+    if let Some(caller) = question.caller {
+        if !chain_reads(db, question.channel, caller, asker, member)? {
+            return Err(Denied.into());
         }
-    };
-    if personal(db, bot)? {
-        check_personal(
-            db,
-            group,
-            bot,
-            channel,
-            message,
-            askers[0],
-            authorization,
-            now,
-        )?;
-        return Ok(root);
     }
-    for asker in &askers {
-        if !may_ask(db, bot, *asker)? {
+    if personal(db, bot)? {
+        return check_personal(db, group, question, reply.authorization.as_deref(), now);
+    }
+    let askers = [Some(asker), question.caller.map(|_| member)];
+    for asker in askers.into_iter().flatten() {
+        if !may_ask(db, bot, asker)? {
             return Err(Denied.into());
         }
     }
     if !keeper_named(db)? {
         // No confirmed source for this Group's rights: the store decides.
-        return Ok(root);
+        return Ok(());
     }
     let answers = answers.ok_or(crate::Error::Unconfirmed)?;
-    for asker in askers {
+    for asker in askers.into_iter().flatten() {
         match answers.may_ask(bot, asker) {
             Ok(()) => {}
             Err(crate::Refused::Denied) => return Err(Denied.into()),
             Err(crate::Refused::Unconfirmed) => return Err(crate::Error::Unconfirmed),
         }
     }
-    Ok(root)
+    Ok(())
 }
 
 impl crate::Session<'_> {

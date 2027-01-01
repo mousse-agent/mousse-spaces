@@ -7,7 +7,7 @@ Read against `main` 3089b15 and the wire contract #152, merged as `30a26de`: its
 
 ## Before release
 
-Neither feature may be offered (`files-v1`, `reactions-v1` echoed) until these hold. Review of this contract,
+Neither feature may be offered until these hold. Review of this contract,
 2026-12-30, findings R1–R15:
 
 1. **Format floor (R1).** The first stored file record raises the Group file's format floor, so an older server build
@@ -42,17 +42,17 @@ this version; the desktop keeps both hidden there.
 
 ## Hello names (#152 §3, commit 1095fc8)
 
-Old servers refuse a `hello` with more than 16 names. `files-v1` and `reactions-v1` stay separate names and follow
-#152's rule: toward a server that has not echoed `hello-names-v1`, the client sends today's 10 names plus new ones
-in this fixed order up to 16: `unbounded-v1`, `device-request-pages`, watch-changes, `files-v1`, `reactions-v1`,
-`account-devices`. `parts-v1` (Stage L long bodies, which ride files' uploads; it replaces the earlier `long-body-v1`),
-`long-names-v1`, `sealed-unbounded-v1` and `sealed-long-v1` follow and ride only the second hello: once a server
-echoes `hello-names-v1`, the client reconnects once with all names. A server release that adds `files-v1` or `reactions-v1` also lifts the 16-name check and
-echoes `hello-names-v1`.
+Old servers refuse a `hello` with more than 16 names. `files-v1` is a name of its own and follows #152's rule: toward
+a server that has not echoed `hello-names-v1`, the client sends today's 10 names plus new ones in this fixed order up
+to 16: `unbounded-v1`, `device-request-pages`, `files-v1`, `account-devices`. `parts-v1` (Stage L long bodies, which
+ride files' uploads; it replaces the earlier `long-body-v1`), `long-names-v1`, `sealed-unbounded-v1` and
+`sealed-long-v1` follow and ride only the second hello: once a server echoes `hello-names-v1`, the client reconnects
+once with all names. A server release that adds `files-v1` also lifts the 16-name check and echoes `hello-names-v1`.
+Reactions need no name: they are part of `message-changes-v1`.
 
 ## Bridge operation names
 
-Reactions add 2 names (`groups.reactions`, `groups.react`) and files add 3 (`groups.files.begin`, `.part`,
+Reactions add one name (`groups.react`) and files add 3 (`groups.files.begin`, `.part`,
 `.read`). New fields on existing operations (such as `files` on `groups.send`) add no name. There is no count limit:
 desktops before mousse 8203424e refused more than 128 names, but they bundle their own client and never see a newer
 list. Every desktop also refuses the whole list unless each name matches `^groups(\.[a-z][a-z0-9_]*)+$`,
@@ -62,13 +62,10 @@ has at most 64 characters and is unique: no hyphens. Server `hello` features (`f
 
 ### Rules
 
-1. One reaction per person per message. A write sets that person's state: an emoji, or none. Repeating a write
-   changes nothing and does not raise the version.
-2. `version` is a decimal string that only grows, per message. It also grows when a reaction is removed, including
-   by loss of access. `"0"` means only that nobody ever reacted: once raised, the version is kept when the last
-   reaction goes (`"version":"4","reactions":[]`) and across restarts. The version row is deleted only with the
-   message. A restore of an older Group file can lower it, so a client drops every version it holds for a Group on
-   `reset_required` or a watch `reset`, and reads again.
+1. A person may put several emojis on one message. A write names one of them and says on or off, so two devices of
+   one person never undo each other. Repeating a write changes nothing and does not raise the version.
+2. A reaction changes the message it is on, like an edit does: the message's `clock` grows and it is told live,
+   whole. It also changes when a reaction goes by loss of access.
 3. Who can read the channel may react (D2). Bots may not react in v1.
 4. A person's reactions go when they lose read access to the channel, are removed or leave. They go with the message
    when it expires or the Group is deleted.
@@ -80,53 +77,17 @@ has at most 64 characters and is unique: no hyphens. Server `hello` features (`f
 
 ### Bridge operations (stdio, desktop to `mousse-spaces-client`)
 
-Both are announced together in `CAPABILITIES` and, per Group, in `groups.features` `methods`, only when the
-Group's server echoed the wire feature `reactions-v1`. Without it either call answers `update_required`.
-
-```jsonc
-// groups.reactions: read
-{"groupId":"…","channelId":"…","messageIds":["<hex>", …]}            // 1..64, no duplicates
-→ {"groupId":"…","channelId":"…","messages":[
-     {"messageId":"<hex>","version":"7","reactions":[{"emoji":"👍","memberIds":["<hex>", …]}]}
-   ]}
-// Every message asked about that is still readable is returned, also with "reactions":[] and "version":"0".
-// One left out is gone or no longer readable. memberIds is never empty; a member appears under one emoji at most.
-// Reactions are ordered by first reaction time, memberIds by reaction time.
-// The bridge pages the server reply (by message, then by rows) and returns it whole. A version change between
-// pages re-reads that message; if changes keep restarting the read the call answers `busy`, which may be retried.
-
-// groups.react: write
-{"groupId":"…","channelId":"…","messageId":"<hex>","emoji":"👍"}     // or "emoji":null to remove
-→ {"groupId":"…","channelId":"…","messageId":"<hex>","version":"8","reactions":[…]}
-```
-
-Errors: `invalid_request` (bad emoji, bad IDs, more than 64 IDs), `access_denied` (no read access to the channel),
-`gone` (the message expired or does not exist), `update_required` (server without `reactions-v1`),
-`storage_unavailable` (the disk is full or failing).
-
-### Live
-
-`groups.watch` input gains `"reactions": true`. Only then, and only for channels the watch covers:
-
-```jsonc
-{"ev":"groups.changed","groupId":"…","channelId":"…","reason":"reaction","messageId":"<hex>","version":"8","watchId":"7"}
-```
-
-The event carries no emoji or members: the client reads `groups.reactions` for that message. A watch that did not opt
-in, or whose server lacks `reactions-v1`, never gets it. After a renewed watch (`resume`) the client re-reads the
-messages it shows, since events during the gap are not replayed.
+`groups.react` writes one, and the reactions are in every message. Both are in the client's README under "Messages".
 
 ### Server
 
-- Wire feature `reactions-v1` in `hello`/`challenge`, sent per the hello-name rule below.
-- Commands `reactions` {1: channel, 2: [message IDs], continuation: skip cursor} and `react` {1: channel,
-  2: message ID, 3: emoji, absent to remove}; a `react` reply too large for one frame is marked incomplete and the
-  client reads the rest through `reactions`,
-  live event {1: "reaction", 2: channel, 3: message ID, 4: version} only to connections with the feature.
-- Store: `reactions(message_id, member_id, emoji, at, PRIMARY KEY(message_id, member_id))` and
-  `reaction_versions(message_id PRIMARY KEY, version)`, created lazily like `message_meta`. A version row stays when
-  its message has no reactions left. A trigger removes both tables' rows with their message on purge. Member removal and loss of channel access delete that member's rows and raise the
-  versions in the same transaction. Both tables join `CHARGES` and `usage_v1.sql` for usage reporting only; nothing refuses a write on usage.
+- `react` {1: channel, 2: message ID, 3: emoji, 4: on or off} answers with the whole message as it stands now, like an
+  edit does. If its reactions do not fit one frame it says so, and the client reads them with `message.reactions`
+  {1: channel, 2: message ID, 3: how many it has}. A watch tells the message again.
+- Store: `reactions(message_id, member_id, emoji, at, PRIMARY KEY(message_id, member_id, emoji))`. A trigger removes
+  the rows with their message on purge. Member removal and loss of channel access delete that member's rows and raise
+  the clock of each message in the same transaction. The table joins `CHARGES` and `usage_v1.sql` for usage reporting
+  only; nothing refuses a write on usage.
 - Each read and write checks `Principal::channel` inside its transaction.
 
 ## Files
@@ -201,7 +162,7 @@ Messages in `groups.open`, `groups.history` and bot `groups.bots.mentions` rows 
 "fallback":true   // only when the text is the fallback line
 ```
 
-Live `message` events are unchanged and carry no file record; the client reads the page as today. Names are re-sanitised by every reader
+A live message carries them too. Names are re-sanitised by every reader
 (they come from another member). The bridge verifies each file's hash at the end of a read and refuses the bytes
 on a mismatch.
 
@@ -214,11 +175,8 @@ was reclaimed), `storage_unavailable` (the disk is full or failing), `id_conflic
 - Format floor: the first stored file record raises the Group file's format floor (#152's mechanism; files took
   floor 2, the next value after W), so an older server build never serves a message without its files.
 - Wire feature `files-v1`. Commands `file.begin`, `file.part`, `file.read`; `send` body gains field 3: the signed file
-  record, and field 4: the upload IDs in record order. History rows carry the record in field 7 and bot
-  `mentions` rows in field 10, only to connections with `files-v1`; bot history carries it only on messages that
-  mention that bot (D10). Those numbers follow the fields already taken: history row 5 (W mentions extension) and
-  6 (long body); `mentions` row 7 (`roles_ok`), 8 (W mentions extension) and 9 (the bot-asks root message). Live
-  events carry no file record.
+  record, and field 4: the upload IDs in record order. A message carries the record wherever it
+  is read; a bot gets it only on messages that mention it (D10).
 - Backpressure: each `file.part` reply carries the bytes stored; the server reads the next frame only after
   storing the last, so a slow disk slows the sender instead of growing memory.
 - Store (D3): `file_uploads` (one row per upload: member, device, channel, sha256, size, name, type, bytes received,
@@ -251,7 +209,7 @@ and type only. File content is untrusted.
   decision, not part of this contract.
 - **Second connection (D4):** the hosted route is a plain reverse proxy with no connection, size or timeout limits,
   and Plus does not track connections. **The node** must let one device hold two sessions at once.
-- **Full disk:** answers `storage_unavailable` after sign-in, and the message stays unsent. No quota refuses it. Where
+- **Full disk:** answers `storage_unavailable`, and the message stays unsent. No quota refuses it. Where
   the Spaces volume shares a disk with Postgres, a full disk also stops Plus; that is an operator risk.
 
 ## Order of work

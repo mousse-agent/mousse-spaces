@@ -2,12 +2,12 @@
 //! a personal bot's rights belong to its owner alone.
 use spaces_core::{
     rights::AnswerRight,
-    wire::{Action, Mutation},
+    wire::{bots::Reply, messages::List, Action, Mutation, FRAME},
     Command::{Admit, Rename, SaveRole, SetAnswerRight},
     Error::*,
     Id,
 };
-use spaces_store::{Error::Policy, Service, SoftwareKey};
+use spaces_store::{Error::Policy, Extra, Service, SoftwareKey};
 
 fn key(b: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[b; 32]).unwrap()
@@ -423,10 +423,18 @@ impl Fixture {
             .unwrap()
             .signed_with(&key(b))
             .unwrap();
-        self.store
-            .session(self.group, &key(b))
-            .unwrap()
-            .send_authorized(&raw, Some(&meta), Some([to; 16]), authorization, now)
+        self.store.session(self.group, &key(b)).unwrap().send_reply(
+            &raw,
+            &meta,
+            Extra::default(),
+            &Reply {
+                question: [to; 16],
+                authorization: authorization.map(<[u8]>::to_vec),
+                ..Reply::default()
+            },
+            None,
+            now,
+        )
     }
 
     fn general(&self) -> Id {
@@ -652,7 +660,17 @@ fn a_group_bot_still_answers_on_its_saved_right() {
     f.store
         .session(f.group, &key(21))
         .unwrap()
-        .send_authorized(&raw, Some(&meta), Some([30; 16]), None, 1)
+        .send_reply(
+            &raw,
+            &meta,
+            Extra::default(),
+            &Reply {
+                question: [30; 16],
+                ..Reply::default()
+            },
+            None,
+            1,
+        )
         .unwrap();
 }
 
@@ -670,7 +688,7 @@ fn a_refused_personal_answer_stores_nothing_and_an_old_version_never_commits() {
         f.store
             .session(f.group, &key(1))
             .unwrap()
-            .history(general, None, 1)
+            .listing(&List::newest(general, 1), FRAME, 1)
             .unwrap()
             .head
     };
@@ -777,7 +795,7 @@ fn a_revoked_owner_device_authorizes_no_more_answers() {
         f.store
             .session(f.group, &key(1))
             .unwrap()
-            .history(general, None, 1)
+            .listing(&List::newest(general, 1), FRAME, 1)
             .unwrap()
             .head
     };
@@ -856,7 +874,17 @@ fn a_personal_bot_asked_by_another_bot_is_authorized_for_the_roots_author() {
     f.store
         .session(f.group, &key(21))
         .unwrap()
-        .send_authorized(&raw, Some(&meta), Some([30; 16]), None, 1)
+        .send_reply(
+            &raw,
+            &meta,
+            Extra::default(),
+            &Reply {
+                question: [30; 16],
+                ..Reply::default()
+            },
+            None,
+            1,
+        )
         .unwrap();
     let denied = |r: spaces_store::Result<spaces_store::Ack>| matches!(r, Err(Policy(Denied)));
     let signed = |a: &AnswerAuthorization| a.signed_with(&key(3)).unwrap();

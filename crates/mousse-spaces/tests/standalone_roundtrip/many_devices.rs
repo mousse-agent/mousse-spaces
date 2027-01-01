@@ -1,9 +1,12 @@
 //! No fixed number of devices can be live or connected at once.
-use super::*;
-use spaces_client::{Client, Event, Subscription};
+use super::{
+    live::{heard, next},
+    *,
+};
+use spaces_client::{Client, LiveEvent, Subscription};
+use spaces_core::wire::messages::Place;
 use tokio::net::TcpStream;
 
-const WAIT: Duration = Duration::from_secs(20);
 /// Above every count a server used to allow: 8 live devices, 16 sockets and
 /// the 64 places for sockets that have not signed in.
 const PEOPLE: usize = 72;
@@ -47,14 +50,14 @@ async fn crowd(root: &Path) -> Crowd {
 }
 
 impl Crowd {
-    async fn live(&self, n: usize, after: u64) -> Subscription {
+    /// Device `n`, live from a place on, or from the first message.
+    async fn live(&self, n: usize, from: Option<Place>) -> Subscription {
         let key = nth(n);
         let client = self.server.endpoint.open(&key, self.group).await.unwrap();
-        client
-            .subscribe(&[(self.general, after)])
-            .await
-            .unwrap_or_else(|e| panic!("device {n} is refused: {e:?}"))
-            .0
+        let from = [(self.general, Some(from.unwrap_or_default()))];
+        let watched = client.watch(&from, None).await;
+        let live = watched.unwrap_or_else(|e| panic!("device {n} is refused: {e:?}"));
+        live.0
     }
 }
 
@@ -64,21 +67,13 @@ async fn post(client: &mut Client<'_>, channel: Id, text: &str) {
     sent.acknowledge().await.unwrap();
 }
 
-async fn next(sub: &mut Subscription) -> Result<(u64, String), Error> {
-    loop {
-        if let Event::Message { seq, message, .. } = timeout(WAIT, sub.next()).await.unwrap()? {
-            return Ok((seq, message.text));
-        }
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_device_stays_live_and_hears_every_message() {
     let root = tempfile::tempdir().unwrap();
     let crowd = crowd(root.path()).await;
     let mut subs = Vec::new();
     for n in 0..PEOPLE {
-        subs.push(crowd.live(n, 0).await);
+        subs.push(crowd.live(n, None).await);
     }
     // All of them are live, and a request session still gets in.
     let owner = nth(0);
@@ -89,24 +84,30 @@ async fn every_device_stays_live_and_hears_every_message() {
         .await
         .unwrap();
     post(&mut writer, crowd.general, "one").await;
+    let mut read = Place::default();
     for sub in &mut subs {
-        assert_eq!(next(sub).await, Ok((1, "one".into())));
+        match next(sub).await.unwrap() {
+            LiveEvent::Messages { posts, place, .. } if posts[0].seq == 1 => read = place,
+            _ => panic!("expected the first message"),
+        }
     }
 
     // A device that drops comes back beside the others and misses nothing.
     drop(subs.remove(9));
     post(&mut writer, crowd.general, "two").await;
-    subs.insert(9, crowd.live(9, 1).await);
+    subs.insert(9, crowd.live(9, Some(read)).await);
     // Removing one person ends that device alone.
     let gone = Action::RemoveMember(crowd.ids[40]);
     writer.command([9; 16], gone).await.unwrap();
     post(&mut writer, crowd.general, "three").await;
     for (n, sub) in subs.iter_mut().enumerate() {
-        assert_eq!(next(sub).await, Ok((2, "two".into())), "device {n}");
-        let last = next(sub).await;
+        let both = heard(sub, 2).await;
         match n {
-            40 => assert_eq!(last, Err(Error::Denied)),
-            _ => assert_eq!(last, Ok((3, "three".into())), "device {n}"),
+            40 => assert_eq!(both, Err(Error::Denied)),
+            _ => {
+                let expected = vec![(2, "two".into()), (3, "three".into())];
+                assert_eq!(both, Ok(expected), "device {n}");
+            }
         }
     }
     crowd.server.shutdown().await;
@@ -116,7 +117,7 @@ async fn every_device_stays_live_and_hears_every_message() {
 async fn sockets_that_never_sign_in_do_not_end_live_devices() {
     let root = tempfile::tempdir().unwrap();
     let crowd = crowd(root.path()).await;
-    let mut sub = crowd.live(1, 0).await;
+    let mut sub = crowd.live(1, None).await;
     let owner = nth(0);
     let mut writer = crowd
         .server
@@ -133,10 +134,11 @@ async fn sockets_that_never_sign_in_do_not_end_live_devices() {
         silent.push(stream.await.unwrap());
     }
     post(&mut writer, crowd.general, "still here").await;
-    assert_eq!(next(&mut sub).await, Ok((1, "still here".into())));
+    let told = heard(&mut sub, 1).await.unwrap();
+    assert_eq!(told, [(1, "still here".into())]);
     // Once the silent sockets go, new devices get in.
     drop(silent);
-    crowd.live(2, 1).await;
+    crowd.live(2, None).await;
     crowd.server.shutdown().await;
 }
 
@@ -178,7 +180,7 @@ async fn a_dozen_bots_are_asked_and_everyone_live_hears_each_answer() {
     }
     let mut subs = Vec::new();
     for n in 1..=20 {
-        subs.push(crowd.live(n, 0).await);
+        subs.push(crowd.live(n, None).await);
     }
     bots.sort_unstable();
     let ask = writer
@@ -194,22 +196,22 @@ async fn a_dozen_bots_are_asked_and_everyone_live_hears_each_answer() {
         runners.push(endpoint.open_bot(key, crowd.group).await.unwrap());
     }
     for (n, runner) in runners.iter_mut().enumerate() {
-        let asked = runner.mentions(Some(0)).await.unwrap();
+        let asked = runner.mentions(0, None, false).await.unwrap();
         assert_eq!(asked.rows.len(), 1, "bot {n}");
         let answer = runner
-            .prepare_reply(crowd.general, &format!("Bot {n} here"), vec![])
+            .prepare_reply(crowd.general, &format!("Bot {n} here"), vec![], None)
             .unwrap();
         let sent = runner
-            .transmit_reply(&answer, Some(ask.id()))
+            .transmit(&answer, &super::bots::to(ask.id()))
             .await
             .unwrap();
         sent.acknowledge().await.unwrap();
     }
+    let answers = (0..BOTS).map(|n| (n as u64 + 2, format!("Bot {n} here")));
+    let all = [(1, "Everyone, report".into())].into_iter().chain(answers);
+    let all: Vec<_> = all.collect();
     for sub in &mut subs {
-        assert_eq!(next(sub).await, Ok((1, "Everyone, report".into())));
-        for n in 0..BOTS {
-            assert_eq!(next(sub).await, Ok((n as u64 + 2, format!("Bot {n} here"))));
-        }
+        assert_eq!(heard(sub, all.len()).await.unwrap(), all);
     }
     crowd.server.shutdown().await;
 }

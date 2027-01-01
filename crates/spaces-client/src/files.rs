@@ -76,15 +76,6 @@ pub(crate) fn read_answer(mut f: Fields, offset: u64) -> Result<FileBytes> {
     Ok(out)
 }
 
-/// A history or mention row's file record, checked against its message.
-pub(crate) fn verified_files(signed: &[u8], raw: Option<Vec<u8>>) -> Result<Option<MessageFiles>> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let (message, digest) = Message::verify(signed)?;
-    Ok(Some(MessageFiles::verify(&raw, &message, digest)?))
-}
-
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Whether this Group's server keeps files (`files-v1`).
     pub fn supports_files(&self) -> bool {
@@ -188,16 +179,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if files.files.len() != uploads.len() {
             return Err(Error::Invalid);
         }
-        let mut body = vec![(1, bytes(&draft.signed))];
-        if let Some(raw) = draft.annotation() {
-            body.push((2, bytes(raw)));
-        }
+        let mut body = draft.send_fields();
         body.push((3, bytes(record)));
         body.push((4, Array(uploads.iter().map(|id| bytes(id)).collect())));
-        // The mentions extension rides along as on any send (Stage W).
-        if let Some(raw) = draft.extension() {
-            body.push((5, bytes(raw)));
-        }
         let body = pack(body);
         crate::check_send_frame(self.group, &body, true)?;
         let request = random()?;

@@ -208,7 +208,8 @@ fn stopping_waits_for_a_commit_in_every_group() {
         let store = Service::open(root.path()).unwrap();
         for (group, general) in [a, b] {
             let session = store.session(group, &key(3)).unwrap();
-            assert_eq!(session.history(general, None, 12).unwrap().head, 2);
+            let page = session.listing(&newest(general), ROOM, now().unwrap());
+            assert_eq!(page.unwrap().head, 2);
         }
     });
 }

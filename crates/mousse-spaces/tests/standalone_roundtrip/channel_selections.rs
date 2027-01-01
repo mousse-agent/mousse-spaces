@@ -41,12 +41,12 @@ fn check_bots(store: &Service, group: Id, channel: Id, included: &[u8]) {
         let bot = store.session(group, &key(n)).unwrap();
         let visible = bot.view().unwrap().channels.iter().any(|c| c.id == channel);
         assert_eq!(visible, included.contains(&n));
-        let history = bot.history(channel, None, 1);
+        let page = bot.listing(&newest(channel), ROOM, now().unwrap());
         if visible {
-            assert_eq!(history.unwrap().head, 1);
+            assert_eq!(page.unwrap().head, 1);
         } else {
             assert!(matches!(
-                history,
+                page,
                 Err(spaces_store::Error::Policy(spaces_core::Error::Denied))
             ));
         }
@@ -127,7 +127,7 @@ async fn signed_create_and_replace_survive_lost_replies() {
         .acknowledge()
         .await
         .unwrap();
-    assert_eq!(reader.history(channel, None).await.unwrap().head, 1);
+    assert_eq!(reader.list(&newest(channel)).await.unwrap().head, 1);
     let only_jo = select("Mine", &[guest], &[]);
     assert_eq!(
         reader
@@ -183,13 +183,13 @@ async fn signed_create_and_replace_survive_lost_replies() {
     );
     let owner = e.open(&mina, g.group).await.unwrap();
     let mut reader = e.open(&jo, g.group).await.unwrap();
-    assert_eq!(reader.history(channel, None).await.unwrap().head, 1);
+    assert_eq!(reader.list(&newest(channel)).await.unwrap().head, 1);
     let replace = owner
         .prepare_command_at([8; 16], 7, edit("Review"))
         .unwrap();
     lose_reply(owner, &replace, &mut reader).await;
     assert!(matches!(
-        reader.history(channel, None).await,
+        reader.list(&newest(channel)).await,
         Err(Error::Denied)
     ));
     let mut owner = e.open(&mina, g.group).await.unwrap();
@@ -198,7 +198,7 @@ async fn signed_create_and_replace_survive_lost_replies() {
     assert_eq!(owner.revision().await.unwrap(), 8);
     denied_history(e, &jo, g.group, channel).await;
     let mut reader = e.open(&jo, g.group).await.unwrap();
-    assert!(reader.history(g.general, None).await.is_ok());
+    assert!(reader.list(&newest(g.general)).await.is_ok());
     // Losing the channel also cuts off the original creator's receipt.
     let shared = select("Shared", &[guest, g.owner], &[]);
     let create = reader

@@ -84,6 +84,21 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         })
     }
 
+    /// Upload words that don't fit a message.
+    pub(crate) async fn upload_text(&mut self, channel: Id, text: &str) -> Result<Id> {
+        let bytes = text.as_bytes();
+        let (size, sha) = (bytes.len() as u64, Sha256::digest(bytes).into());
+        let mut up = self
+            .file_begin(channel, "message.txt", "text/plain", size, sha)
+            .await?;
+        while !up.complete {
+            let start = usize::try_from(up.offset).map_err(|_| Error::Invalid)?;
+            let end = bytes.len().min(start + CHUNK);
+            up = self.file_part(up.id, up.offset, &bytes[start..end]).await?;
+        }
+        Ok(up.id)
+    }
+
     /// Upload the body and send the long message. Only on a connection whose
     /// server echoed `parts-v1`; else `update_required` before anything is
     /// sent, and the draft stays for later. A retry with the same draft
@@ -93,34 +108,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             return Err(Error::UpdateRequired);
         }
         self.check_draft(&long.draft)?;
-        let bytes_ = long.body.as_bytes();
-        let sha: [u8; 32] = Sha256::digest(bytes_).into();
-        let channel = long.draft.message.channel;
-        let mut up = self
-            .file_begin(
-                channel,
-                "message.txt",
-                "text/plain",
-                bytes_.len() as u64,
-                sha,
-            )
+        let upload = self
+            .upload_text(long.draft.message.channel, &long.body)
             .await?;
-        while !up.complete {
-            let start = usize::try_from(up.offset).map_err(|_| Error::Invalid)?;
-            let end = bytes_.len().min(start + CHUNK);
-            up = self
-                .file_part(up.id, up.offset, &bytes_[start..end])
-                .await?;
-        }
-        let mut body = vec![(1, bytes(&long.draft.signed))];
-        if let Some(raw) = long.draft.annotation() {
-            body.push((2, bytes(raw)));
-        }
-        if let Some(raw) = long.draft.extension() {
-            body.push((5, bytes(raw)));
-        }
+        let mut body = long.draft.send_fields();
         body.push((6, bytes(&long.record)));
-        body.push((7, bytes(&up.id)));
+        body.push((7, bytes(&upload)));
         let body = pack(body);
         crate::check_send_frame(self.group, &body, true)?;
         let request = random()?;
@@ -133,39 +126,31 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             id: long.id(),
         })
     }
-
-    /// The whole long body of a row that has one, read page by page and
-    /// checked against its record and lead-in.
-    pub async fn long_text(&mut self, row: &crate::Row) -> Result<String> {
-        if row.body.is_some() && !self.supports_parts() {
-            return Err(Error::UpdateRequired);
-        }
-        read_long(self.ready().await?, row).await
-    }
 }
 
-/// Read a row's long body with `body.read`, page by page, and check it.
-pub(crate) async fn read_long(
+/// The long words of a message, if they are the ones that were signed.
+pub(crate) async fn read_whole(
     t: &mut crate::transport::Transport,
-    row: &crate::Row,
+    channel: Id,
+    message: Id,
+    length: u64,
+    sha256: [u8; 32],
 ) -> Result<String> {
-    let record = row.body.as_deref().ok_or(Error::Invalid)?;
-    let channel = row.message.channel;
     let mut out = Vec::new();
     loop {
         let req = pack(vec![
             (1, bytes(&channel)),
-            (2, bytes(&row.message.id)),
+            (2, bytes(&message)),
             (3, Uint(out.len() as u64)),
         ]);
         let mut f = t.exchange("body.read", req, "ok").await?;
         let offset = count(&mut f, 1)?;
-        let length = count(&mut f, 2)?;
+        let whole = count(&mut f, 2)?;
         let _sha: [u8; 32] = f.fixed(3)?;
         let data = f.bytes(4)?;
         let more = count(&mut f, 5)? == 1;
         f.finish()?;
-        if offset != out.len() as u64 || length != record.length || data.len() > CHUNK {
+        if offset != out.len() as u64 || whole != length || data.len() > CHUNK {
             return Err(Error::Invalid);
         }
         if data.is_empty() && more {
@@ -176,7 +161,10 @@ pub(crate) async fn read_long(
             break;
         }
     }
-    Ok(record.check(&row.message.text, &out)?)
+    if out.len() as u64 != length || <[u8; 32]>::from(Sha256::digest(&out)) != sha256 {
+        return Err(Error::Invalid);
+    }
+    String::from_utf8(out).map_err(|_| Error::Invalid)
 }
 
 /// Whether `text` needs the long path: longer than one message holds.

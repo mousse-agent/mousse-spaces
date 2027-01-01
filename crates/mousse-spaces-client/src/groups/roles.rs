@@ -4,7 +4,9 @@
 //! shown only to the owner and admins; the server sends anyone else just
 //! whether they may ask, and this maps it to the contract's shape.
 
-use super::{commands, connect, fixed, object, private::Session, Profile};
+use super::{
+    commands, connect, connect_to_any, fixed, object, private::Session, up_to_date, Profile,
+};
 use crate::{Failure, Result, INVALID};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -189,8 +191,8 @@ pub(super) async fn remove(profile: &mut Profile, input: &str) -> Result<Value> 
 struct Bot {
     group_id: String,
     bot_id: String,
-    /// Internal, owner only, desktop version 2 only: the runner's view of
-    /// the sealed record. Refused for anyone else (`access_denied`).
+    /// Internal, owner only: the runner's view of the sealed record. Refused
+    /// for anyone else (`access_denied`).
     #[serde(default)]
     include_runner: bool,
 }
@@ -494,7 +496,18 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     let now = spaces_client::now()?;
     let policy = super::owner_ops::policy_in_term(profile, &req.group_id, now).await;
     let runs = super::owner_ops::runs_personal(&profile.db, &req.group_id);
-    let mut client = connect(&profile.groups, &req.group_id).await?;
+    let mut client = connect_to_any(&profile.groups, &req.group_id).await?;
+    let account = client.serves_account_devices();
+    let works = |methods: Vec<&str>| {
+        let mut out = json!({ "methods": methods });
+        if req.account_devices {
+            out["accountDevices"] = json!(account);
+        }
+        out
+    };
+    if up_to_date(&client).is_err() {
+        return Ok(works(vec!["groups.features"]));
+    }
     let (term, known) = policy.map_or((None, None), |(_, term, d)| (Some(term), d));
     // Everything below is decided on these two, read once: the genesis now,
     // and the policy's directory if the Group is still at its version.
@@ -527,10 +540,7 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     // The policy holds only if the owner's term is still the same after it.
     let policy_verified = term.is_some() && genesis.and_then(|g| g.owner_term) == term;
     let mut methods = vec!["groups.features", "groups.audience"];
-    // Only when this Group's server echoed `reactions-v1`.
-    if super::reactions::offered(&client) {
-        methods.extend(super::reactions::METHODS);
-    }
+    methods.extend(super::messages::METHODS);
     // A reply may name its revision only where this Group's server echoed
     // `guarded-send-v1`; the send checks it again on its own connection.
     if client.supports_guarded() {
@@ -563,19 +573,10 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         super::private::features(&mut client, &req.group_id, d.as_ref(), genesis).await?;
     let private_offered = !private.is_empty();
     methods.extend(private);
-    // Owner-stream methods: a version 2 desktop session (hosted Groups
-    // visible only there), self-hosted or hosted, and only with private and
-    // the owner stream both offered on this Group's session.
-    let hosted = profile
-        .groups
-        .iter()
-        .any(|g| g.handle == req.group_id && g.hosted().is_some());
-    let (owner, owner_tools) = super::owner_ops::owner_features(
-        profile.hosted_visible,
-        hosted,
-        private_offered,
-        client.supports_owner_stream(),
-    );
+    // Owner-stream methods: only with private and the owner stream both
+    // offered on this Group's session.
+    let (owner, owner_tools) =
+        super::owner_ops::owner_features(private_offered, client.supports_owner_stream());
     methods.extend(owner);
     // Requests and approvals: only where this Group's effects can be
     // verified now (a Local or Keepers genesis, the owner stream offered).
@@ -588,11 +589,9 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     );
     let approvals = requests.contains(&"groups.approvals.list");
     methods.extend(requests);
-    // The bot's draft calls ride the owner's version 2 path: approvals
-    // offered, personal bots offered, and a personal bot of theirs run here.
+    // The bot's draft calls ride the owner's path: approvals offered,
+    // personal bots offered, and a personal bot of theirs run here.
     methods.extend(super::owner_ops::policy_features(
-        profile.hosted_visible,
-        hosted,
         private_offered && client.supports_owner_stream() && authority.known(),
         policy_verified,
         approvals && personal && runs,
@@ -608,7 +607,8 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
             methods.push("groups.rights.agree");
         }
         methods.push("groups.receipts.list");
-        if profile.hosted_visible && !hosted {
+        let hosted = |g: &crate::profile::Binding| g.handle == req.group_id && g.hosted().is_some();
+        if !profile.groups.iter().any(hosted) {
             methods.push("groups.owner.receipt");
             // Who may read needs membership starts, which only the keeper
             // log records.
@@ -621,15 +621,12 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     if client.supports_files() {
         methods.extend(super::files::METHODS);
     }
-    let mut out = json!({ "methods": methods });
+    let mut out = works(methods);
     if owner_tools {
         out["ownerTools"] = json!(true);
     }
     if let Some(offer) = offer {
         out["private"] = json!(offer);
-    }
-    if req.account_devices {
-        out["accountDevices"] = json!(client.serves_account_devices());
     }
     Ok(out)
 }

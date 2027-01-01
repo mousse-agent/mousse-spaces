@@ -4,7 +4,8 @@ use sha2::{Digest, Sha256};
 use spaces_core::{
     wire::{
         files::{fallback_text, File, MessageFiles, CHUNK},
-        Hash, Message,
+        messages::List,
+        Hash, Message, FRAME,
     },
     Command,
     Error::*,
@@ -309,7 +310,13 @@ fn a_hash_mismatch_or_incomplete_upload_commits_nothing() {
         jo.send_files(&signed, None, &files, &[again.id], t),
         Err(Error::Request)
     ));
-    assert_eq!(jo.history(g.general, None, 12).unwrap().rows.len(), 0);
+    assert_eq!(
+        jo.listing(&List::newest(g.general, 12), FRAME, now())
+            .unwrap()
+            .messages
+            .len(),
+        0
+    );
     assert_eq!(jo.sent([3; 16]).unwrap(), None);
     // A record whose entry does not match the upload (another file's hash,
     // the wrong count or a repeated upload): refused the same way.
@@ -330,7 +337,13 @@ fn a_hash_mismatch_or_incomplete_upload_commits_nothing() {
         jo.send_files(&signed, None, &two, &[ub], t),
         Err(Error::Request)
     ));
-    assert_eq!(jo.history(g.general, None, 12).unwrap().rows.len(), 0);
+    assert_eq!(
+        jo.listing(&List::newest(g.general, 12), FRAME, now())
+            .unwrap()
+            .messages
+            .len(),
+        0
+    );
     // Once complete, the same message commits, once.
     let ua = upload(&jo, g.general, "p.jpg", &a, t);
     assert_eq!(ua, again.id);
@@ -357,7 +370,13 @@ fn a_retried_send_answers_the_first_receipt_and_another_record_conflicts() {
         jo.send_files(&signed, None, &files, &[ua], t + 5).unwrap(),
         first
     );
-    assert_eq!(jo.history(g.general, None, 12).unwrap().rows.len(), 1);
+    assert_eq!(
+        jo.listing(&List::newest(g.general, 12), FRAME, now())
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
     // The same message with other files, or with none: id_conflict.
     let other = record(&signed, &[("q.jpg", &a)], true);
     assert!(matches!(
@@ -648,7 +667,13 @@ fn a_retry_with_new_upload_ids_answers_the_first_receipt_and_only_the_record_cou
             .unwrap(),
         first
     );
-    assert_eq!(jo.history(g.general, None, 12).unwrap().rows.len(), 1);
+    assert_eq!(
+        jo.listing(&List::newest(g.general, 12), FRAME, now())
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
     // The new upload stays unattached and resumable.
     let again = jo
         .file_begin(g.general, "a.jpg", "image/jpeg", a.len() as u64, sha(&a), t)

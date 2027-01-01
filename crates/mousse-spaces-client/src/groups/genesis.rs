@@ -22,7 +22,7 @@
 //! owner change is seen it stays denied. There is no other state: a Group
 //! without a verified authority is simply denied, like any other.
 #![allow(dead_code)] // parts are wired once single-server (local) mode lands
-use super::{connect, Profile};
+use super::{connect_to_any, Profile};
 use crate::{profile::Binding, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -110,8 +110,8 @@ async fn send(profile: &mut Profile, handle: &str) -> Result<()> {
         "UPDATE genesis_outbox SET attempts=attempts+1 WHERE scope=?",
         [handle],
     )?;
-    let Ok(Ok(mut client)) = tokio::time::timeout(WAIT, connect(&profile.groups, handle)).await
-    else {
+    let connected = tokio::time::timeout(WAIT, connect_to_any(&profile.groups, handle)).await;
+    let Ok(Ok(mut client)) = connected else {
         return Ok(());
     };
     let signed = match saved {

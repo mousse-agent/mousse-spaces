@@ -1,5 +1,8 @@
 use super::*;
-use spaces_core::Error::{Conflict, Stale};
+use spaces_core::{
+    wire::{messages::List, FRAME},
+    Error::{Conflict, Stale},
+};
 use std::{
     env, fs,
     process::{self, Command},
@@ -1173,7 +1176,7 @@ fn an_opened_file_still_needs_a_current_grant_and_goes_with_its_space() {
     let read = |store: &ManagedStore, grant| -> Result<u64> {
         Ok(store
             .authorized(grant)?
-            .history(created.general, None, 1)?
+            .listing(&List::newest(created.general, 1), FRAME, 1)?
             .head)
     };
     assert_eq!(read(&store, good).unwrap(), 0);
@@ -1235,48 +1238,6 @@ fn an_opened_file_still_needs_a_current_grant_and_goes_with_its_space() {
                 .is_none()
     );
     assert!(matches!(read(&store, good), Err(Error::Policy(Denied))));
-}
-
-/// A stage has a policy, and so a total, before it has a Group.
-#[test]
-fn a_staged_space_has_the_right_total_from_its_first_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("volume");
-    fs::create_dir(&root).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let store = ManagedStore::open(&root).unwrap();
-    // Exactly what the owner's first receipt needs.
-    let mut req = request();
-    req.limits.max_bytes = 319 + 4 + 3;
-    let receipt = store.stage(req).unwrap();
-    let total = |sql: &str| {
-        store
-            .opened
-            .hold(req.space_id, |held| {
-                store.with_held(held, receipt, |db| {
-                    Ok(db.query_row(sql, [], |r| crate::view::read_revision(r, 0))?)
-                })
-            })
-            .unwrap()
-    };
-    assert_eq!(total("SELECT logical_bytes FROM usage_total"), 0);
-    let grant = ManagedGrant {
-        receipt,
-        limits: req.limits,
-        device: key(5).public_key(),
-        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
-        person_ref: [0x70; 32],
-        endpoint_ref: [0x80; 32],
-    };
-    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
-    let full = total("SELECT logical_bytes FROM usage_total");
-    assert_eq!(full, req.limits.max_bytes);
-    let count = "SELECT count(*) FROM temp.sqlite_schema WHERE name='usage_stale'";
-    assert_eq!(total(count), 0, "the full count agrees");
 }
 
 // A roster is read in parts of only their own rows, members in personRef

@@ -16,7 +16,7 @@ pub(super) enum Action {
 }
 
 pub(super) fn available(profile: &Profile) -> Result<()> {
-    if !profile.hosted_visible || !profile.has_plus_issuers() {
+    if !profile.has_plus_issuers() {
         return Err(Failure("unsupported"));
     }
     Ok(())
@@ -202,7 +202,7 @@ async fn open(
             .iter()
             .find(|b| b.hosts(r.group) && b.public == public)
             .ok_or(DENIED)?;
-        let mut client = crate::groups::connect(&profile.groups, &b.handle).await?;
+        let mut client = crate::groups::connect_to_any(&profile.groups, &b.handle).await?;
         (b.handle.clone(), client.group_directory().await?)
     };
     let mut result = json!({"operationId":op,"state":"joined","groupId":handle,"memberId":hex::encode(directory.my_member_id)});

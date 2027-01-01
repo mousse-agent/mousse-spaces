@@ -516,10 +516,6 @@ pub struct Profile {
     pub(crate) join_need: Option<serde_json::Value>,
     /// Pinned Mousse Plus issuer keys. Without them hosted Groups are off.
     pub(crate) plus_issuers: Pins,
-    /// False for a version 1 session: hosted Groups are hidden entirely.
-    pub(crate) hosted_visible: bool,
-    /// A version 1 parent validates pages exactly and has no retention floor.
-    pub(crate) floorless: bool,
     /// Download checks for `groups.files.read`, memory only.
     pub(crate) file_checks: crate::groups::FileChecks,
     /// Generation of issuer keys set through `groups.issuers.set`, if any.
@@ -1138,7 +1134,7 @@ impl Profile {
             ) STRICT;
             CREATE TABLE IF NOT EXISTS bot_starts (
                 scope TEXT NOT NULL, bot BLOB NOT NULL CHECK(length(bot)=16),
-                start INTEGER NOT NULL CHECK(start>=0),
+                start INTEGER NOT NULL CHECK(start>=0), place BLOB,
                 PRIMARY KEY(scope,bot)
             ) STRICT;
             CREATE TABLE IF NOT EXISTS bot_asks (
@@ -1189,6 +1185,24 @@ impl Profile {
                 reply_draft BLOB NOT NULL CHECK(length(reply_draft)<18000),
                 reply_seq INTEGER CHECK(reply_seq>0),
                 PRIMARY KEY(scope,op_id)
+            ) STRICT;
+            -- Answers kept by an app from before messages could change, the
+            -- first time this one opens the profile (`groups/bots.rs`).
+            UPDATE bot_replies SET digest=zeroblob(32)
+                WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='removals');
+            -- Where a channel was when what is kept of it was read, and what
+            -- this device removed there, which may be back if `again`
+            -- (`groups/restored.rs`).
+            CREATE TABLE IF NOT EXISTS heard (
+                scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
+                run BLOB NOT NULL CHECK(length(run)=16), clock INTEGER NOT NULL,
+                PRIMARY KEY(scope,channel,run)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS removals (
+                scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
+                message BLOB NOT NULL CHECK(length(message)=16), record BLOB NOT NULL,
+                again INTEGER NOT NULL CHECK(again IN (0,1)),
+                PRIMARY KEY(scope,message)
             ) STRICT;
             CREATE TABLE IF NOT EXISTS baselines (scope TEXT PRIMARY KEY) STRICT;
             CREATE TABLE IF NOT EXISTS names (scope TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
@@ -1241,6 +1255,9 @@ impl Profile {
             db.execute_batch(
                 "ALTER TABLE trusted_servers ADD COLUMN network TEXT NOT NULL DEFAULT 'public' CHECK(network IN ('public','private'));",
             )?;
+        }
+        if !crate::groups::has_column(&db, "bot_starts", "place")? {
+            db.execute_batch("ALTER TABLE bot_starts ADD COLUMN place BLOB")?;
         }
         if !crate::groups::has_column(&db, "drafts", "committed")? {
             db.execute_batch("ALTER TABLE drafts ADD COLUMN committed INTEGER")?;
@@ -1332,8 +1349,6 @@ impl Profile {
             join_need: None,
             wanted: Vec::new(),
             plus_issuers: pins,
-            hosted_visible: true,
-            floorless: false,
             file_checks: Default::default(),
             issuer_generation: None,
             hosted_key_store: None,
@@ -1464,7 +1479,7 @@ impl Profile {
         Ok(())
     }
 
-    /// The capabilities a version 2 `hello` advertises for this profile:
+    /// The capabilities `hello` advertises for this profile:
     /// all of them. Any profile can trust a private server from a link at
     /// any time, so the setup operations are there before the first trust,
     /// and a session that cached its hello needs no restart after it. Each
@@ -1488,17 +1503,6 @@ impl Profile {
         let out = known.iter().cloned().collect();
         self.declared = Some(known);
         out
-    }
-
-    /// Hide hosted Groups from every operation, as for a version 1 session.
-    pub fn hide_hosted(&mut self) {
-        self.hosted_visible = false;
-    }
-
-    /// A version 1 session: a page with a retention gap is `update_required`,
-    /// as the server answers clients that do not declare the floor.
-    pub fn without_floor(&mut self) {
-        self.floorless = true;
     }
 
     /// Events raised by the last request, in order: one `pass.needed` per

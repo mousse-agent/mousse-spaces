@@ -11,6 +11,7 @@ pub mod gate_config;
 mod genesis;
 mod hooks;
 mod log_relay;
+mod messages;
 mod owner;
 mod pairing;
 mod private;
@@ -30,7 +31,7 @@ pub use live::{
     seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX_MS, ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
-    wire::{Frame, FRAME, PATH, PROTOCOL},
+    wire::{self, Frame, FRAME, PATH, PROTOCOL},
     PublicKey,
 };
 use spaces_store::{Service, SoftwareKey};
@@ -66,17 +67,17 @@ const SIGNING_IN: usize = 64;
 /// How long to wait before accepting again when the system has no room for
 /// another socket.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
-/// Largest frame a socket reads, except a file chunk or a send with its file
-/// record (`files-v1`), which may fill a whole `FRAME`.
+/// Largest frame a socket reads, except those of `files-v1` that may fill a
+/// whole `FRAME` ([`read_bound`]).
 const SMALL: usize = spaces_core::wire::SEND;
 
 /// The most bytes read for one frame of `kind` (`None`: undecodable) on a
 /// session in `state`. Only a signed-in session that agreed `files-v1` sends
-/// a file chunk or a send with its file record up to a whole `FRAME`; any
-/// other frame, any frame before sign-in and any frame on a subscribed
-/// socket stays within `SMALL`.
+/// one of [`spaces_core::wire::is_large`] up to a whole `FRAME`; any other
+/// frame, any frame before sign-in and any frame on a subscribed socket stays
+/// within `SMALL`.
 fn read_bound(state: &State, kind: Option<&str>, subscribed: bool) -> usize {
-    let large = matches!(kind, Some("file.part" | "send"));
+    let large = kind.is_some_and(spaces_core::wire::is_large);
     if large && state.files() && !subscribed {
         FRAME
     } else {
@@ -88,6 +89,7 @@ fn read_bound(state: &State, kind: Option<&str>, subscribed: bool) -> usize {
 const EVENT_SEND: Duration = Duration::from_secs(2);
 /// Keep idle subscribed sockets alive across proxies (e.g. Cloudflare's ~100 s idle timeout).
 const KEEPALIVE: Duration = Duration::from_secs(25);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct Server {
     listener: TcpListener,
@@ -525,12 +527,12 @@ impl Server {
             files: None,
         })
     }
-    /// Act as a server from before Stage W: never echo `unbounded-v1`, so
-    /// every connection keeps the old admission and reads. Every server echoes
-    /// it (`docs/groups-wire-caps.md`, section 3); integration tests use this
-    /// to check what older servers and their clients do.
+    /// Act as a server from before replies and changes, and from before Stage
+    /// W: never echo `message-changes-v1` nor `unbounded-v1`. Every server
+    /// echoes both; integration tests use this to check what a client does
+    /// with an older one.
     #[cfg(feature = "test-legacy-server")]
-    pub fn without_unbounded_echo(mut self) -> Self {
+    pub fn before_changes(mut self) -> Self {
         Arc::get_mut(&mut self.engine)
             .expect("before serving")
             .unbounded = false;
@@ -538,7 +540,7 @@ impl Server {
     }
     /// Act as a server from before Stage L: never echo `parts-v1`, so no
     /// connection sends or reads long bodies and every reader gets lead-ins.
-    /// Integration tests only, like [`Self::without_unbounded_echo`].
+    /// Integration tests only, like [`Self::before_changes`].
     #[cfg(feature = "test-legacy-server")]
     pub fn without_parts_echo(mut self) -> Self {
         Arc::get_mut(&mut self.engine)
@@ -548,7 +550,7 @@ impl Server {
     }
     /// Act as a server from before `guarded-send-v1`: never echo it, so no
     /// bot sends a revision to commit at. Integration tests only, like
-    /// [`Self::without_unbounded_echo`].
+    /// [`Self::before_changes`].
     #[cfg(feature = "test-legacy-server")]
     pub fn without_guarded_echo(mut self) -> Self {
         Arc::get_mut(&mut self.engine)
@@ -611,11 +613,23 @@ impl Server {
         .to_ascii_lowercase();
         let mut tasks = JoinSet::new();
         let signing_in = Arc::new(Semaphore::new(SIGNING_IN));
+        // The first tick is at once.
+        let mut daily = tokio::time::interval(DAY);
         tokio::pin!(stop);
         loop {
             tokio::select! {
                 _ = &mut stop => break,
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                _ = daily.tick() => {
+                    let engine = self.engine.clone();
+                    tasks.spawn(async move {
+                        // What fails is tried again a day later.
+                        let _ = engine.run(|e| match &e.backend {
+                            Backend::Standalone { store, .. } => store.remove_old_copies(),
+                            Backend::Managed(_) => Ok(()),
+                        }).await;
+                    });
+                }
                 (place, accepted) = async {
                     let place = signing_in.clone().acquire_owned().await;
                     (place, accept(&self.listener).await)
@@ -767,10 +781,6 @@ async fn session(
                 expired(&mut socket).await;
                 return;
             }
-            EffectiveDeadline::Denied => {
-                denied(&mut socket).await;
-                return;
-            }
         };
         // A denied endpoint closes its session at once, idle or not.
         let revoked = async {
@@ -795,10 +805,6 @@ async fn session(
             }
             () = narrowed => {
                 match state.effective_deadline(assignments.as_ref()) {
-                    EffectiveDeadline::Denied => {
-                        denied(&mut socket).await;
-                        return;
-                    }
                     EffectiveDeadline::Expired => {
                         expired(&mut socket).await;
                         return;
@@ -825,10 +831,6 @@ async fn session(
             Err(_) if expiry.is_some_and(|e| e <= tokio::time::Instant::now()) => {
                 match state.effective_deadline(assignments.as_ref()) {
                     EffectiveDeadline::Until(_) => continue,
-                    EffectiveDeadline::Denied => {
-                        denied(&mut socket).await;
-                        return;
-                    }
                     EffectiveDeadline::Expired | EffectiveDeadline::None => {
                         expired(&mut socket).await;
                         return;
@@ -881,7 +883,7 @@ async fn session(
             .await;
             return;
         };
-        if frame.kind == "subscribe" {
+        if frame.kind == wire::messages::WATCH {
             // Register before the first poll so no commit is missed.
             let group = established(&state, &frame);
             let wake = group.map(|g| changes.subscribe(g));
@@ -904,10 +906,6 @@ async fn session(
             let expiry = match next.effective_deadline(assignments.as_ref()) {
                 EffectiveDeadline::None => None,
                 EffectiveDeadline::Until(t) => Some(tokio::time::Instant::from_std(t)),
-                EffectiveDeadline::Denied => {
-                    denied(&mut socket).await;
-                    return;
-                }
                 EffectiveDeadline::Expired => {
                     expired(&mut socket).await;
                     return;
@@ -917,7 +915,7 @@ async fn session(
                 expired(&mut socket).await;
                 return;
             };
-            pause_reply(&limits, "subscribe").await;
+            pause_reply(&limits, wire::messages::WATCH).await;
             // No ack for a session whose endpoint was denied meanwhile; a
             // denial waits until this ack is written.
             let held = hold(&denials).await;
@@ -935,6 +933,11 @@ async fn session(
             }
             drop(held);
             drop(open);
+            if sub.is_none() && !matches!(next, State::Closed) {
+                // The next part of a long watch follows.
+                state = next;
+                continue;
+            }
             if let (Some(sub), Some(fence), Some(wake)) = (sub, fence, wake) {
                 let read_wake = sub
                     .member_id()
@@ -954,6 +957,7 @@ async fn session(
             frame.kind.as_str(),
             "send"
                 | "command"
+                | wire::messages::CHANGE
                 | "react"
                 | "account.remove"
                 | "private.start"
@@ -1065,10 +1069,6 @@ async fn session(
         let expiry = match state.effective_deadline(assignments.as_ref()) {
             EffectiveDeadline::None => None,
             EffectiveDeadline::Until(t) => Some(tokio::time::Instant::from_std(t)),
-            EffectiveDeadline::Denied => {
-                denied(&mut socket).await;
-                return;
-            }
             EffectiveDeadline::Expired => {
                 expired(&mut socket).await;
                 return;
@@ -1189,8 +1189,7 @@ async fn live_with_keepalive<S>(
     {
         EffectiveDeadline::None => Ok(None),
         EffectiveDeadline::Until(t) => Ok(Some(tokio::time::Instant::from_std(t))),
-        EffectiveDeadline::Expired => Err(true),
-        EffectiveDeadline::Denied => Err(false),
+        EffectiveDeadline::Expired => Err(()),
     };
     let mut expiry;
     let mut poll = true;
@@ -1198,12 +1197,8 @@ async fn live_with_keepalive<S>(
     loop {
         expiry = match refresh_expiry(&state, &assignments) {
             Ok(e) => e,
-            Err(true) => {
+            Err(()) => {
                 expired(&mut socket).await;
-                return;
-            }
-            Err(false) => {
-                denied(&mut socket).await;
                 return;
             }
         };
@@ -1237,21 +1232,16 @@ async fn live_with_keepalive<S>(
             }
             let (frames, more) = match result {
                 Ok(events) => events,
+                Err(_) if revoked_now(&denials, &state) => {
+                    denied(&mut socket).await;
+                    return;
+                }
                 Err(error) => {
-                    // A client that cannot read a retention gap must update;
-                    // a cursor ahead of the server must start over.
-                    let reason = if error.is::<dispatch::UpdateRequired>() {
-                        "update_required"
-                    } else if error.is::<dispatch::ResetRequired>() {
-                        "reset_required"
-                    } else {
-                        "access_denied"
+                    let end = match dispatch::refusal(error.as_ref()) {
+                        Some(reason) => close(CloseCode::Policy, reason),
+                        None => close(CloseCode::Again, "unavailable"),
                     };
-                    let _ = timeout(
-                        DEADLINE,
-                        socket.close(Some(close(CloseCode::Policy, reason))),
-                    )
-                    .await;
+                    let _ = timeout(DEADLINE, socket.close(Some(end))).await;
                     return;
                 }
             };
@@ -1273,11 +1263,7 @@ async fn live_with_keepalive<S>(
                                 fenced = true;
                                 break;
                             }
-                            Err(false) => {
-                                denied(&mut socket).await;
-                                return;
-                            }
-                            Err(true) => {
+                            Err(()) => {
                                 expired(&mut socket).await;
                                 return;
                             }
@@ -1299,12 +1285,8 @@ async fn live_with_keepalive<S>(
                 }
                 expiry = match refresh_expiry(&state, &assignments) {
                     Ok(e) => e,
-                    Err(true) => {
+                    Err(()) => {
                         expired(&mut socket).await;
-                        return;
-                    }
-                    Err(false) => {
-                        denied(&mut socket).await;
                         return;
                     }
                 };
@@ -1351,33 +1333,36 @@ async fn live_with_keepalive<S>(
                 _ => std::future::pending().await,
             }
         };
+        // By the wall clock, looked at again with every ping.
+        let expires = sub.expires_in();
+        let expired_message = async {
+            match expires {
+                Some(left) => tokio::time::sleep(left).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             () = revoked => {
                 denied(&mut socket).await;
                 return;
             }
+            () = expired_message => {
+                poll = true;
+            }
             () = narrowed => {
                 poll = true;
             }
             _ = tokio::time::sleep_until(deadline) => {
-                if let Err(is_expired) = refresh_expiry(&state, &assignments) {
-                    if is_expired {
-                        expired(&mut socket).await;
-                    } else {
-                        denied(&mut socket).await;
-                    }
+                if refresh_expiry(&state, &assignments).is_err() {
+                    expired(&mut socket).await;
                     return;
                 }
             }
             _ = tokio::time::sleep_until(ping) => {
                 expiry = match refresh_expiry(&state, &assignments) {
                     Ok(e) => e,
-                    Err(true) => {
+                    Err(()) => {
                         expired(&mut socket).await;
-                        return;
-                    }
-                    Err(false) => {
-                        denied(&mut socket).await;
                         return;
                     }
                 };
@@ -1446,7 +1431,7 @@ async fn live_with_keepalive<S>(
                             return;
                         }
                         let _ = timeout(DEADLINE, socket.send(Message::Binary(reply.into()))).await;
-                        let _ = timeout(DEADLINE, socket.close(Some(close(CloseCode::Policy, "access_denied")))).await;
+                        expired(&mut socket).await;
                         return;
                     }
                     let _held = hold(&denials).await;
@@ -1456,12 +1441,8 @@ async fn live_with_keepalive<S>(
                     }
                     expiry = match refresh_expiry(&state, &assignments) {
                         Ok(e) => e,
-                        Err(true) => {
+                        Err(()) => {
                             expired(&mut socket).await;
-                            return;
-                        }
-                        Err(false) => {
-                            denied(&mut socket).await;
                             return;
                         }
                     };
@@ -1502,9 +1483,9 @@ fn served(kind: &str) -> bool {
             | "command.part"
             | "status"
             | "send"
-            | "history"
             | "group.info"
             | "group.roster"
+            | wire::pictures::READ
             | "channel.list"
             | "channel.info"
             | "role.list"
@@ -1523,14 +1504,18 @@ fn served(kind: &str) -> bool {
             | "pair.hello"
             | "pair.begin"
             | "pair.finish"
-            | "subscribe"
+            | wire::messages::LIST
+            | wire::messages::GET
+            | wire::messages::REACTIONS
+            | wire::messages::CHANGE
+            | wire::messages::WATCH
             | "pending.find"
             | "reauth"
             | "bot.pending"
-            | "mentions"
+            | wire::bots::FEED
+            | wire::bots::CHECK
             | "send.status"
             | "read.advance"
-            | "reactions"
             | "react"
             // Files (`files-v1`).
             | "file.begin"
@@ -1580,8 +1565,9 @@ async fn pause_reply(limits: &LiveLimits, kind: &str) {
     }
 }
 
-/// Close a managed session whose pass or assignment lease has ended. A
-/// queued reply is dropped, not flushed.
+/// Close a managed session whose pass or assignment has ended: the app signs
+/// in again and hears whether it still may. A queued reply is dropped, not
+/// flushed.
 async fn expired<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1589,7 +1575,7 @@ where
     let _ = timeout(
         DEADLINE,
         socket.close(Some(CloseFrame {
-            code: CloseCode::Policy,
+            code: CloseCode::Again,
             reason: "pass expired".into(),
         })),
     )
@@ -1790,107 +1776,94 @@ mod tests {
         assert!(accepted.unwrap().0.nodelay().unwrap());
     }
 
-    #[tokio::test]
-    async fn idle_live_socket_sends_ping() {
-        use tokio_tungstenite::{accept_async, client_async};
+    /// A server with one Group, in a folder of its own.
+    struct Room {
+        dir: tempfile::TempDir,
+        engine: Arc<Engine>,
+        owner: SoftwareKey,
+        group: spaces_core::Id,
+        general: spaces_core::Id,
+        wakes: GroupWakes,
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let owner = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
-        let signing = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
-        let mut store = Service::open(dir.path()).unwrap();
-        let created = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
-        drop(store);
+    impl Room {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let owner = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+            let mut store = Service::open(dir.path()).unwrap();
+            let created = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+            let engine = Engine {
+                backend: Backend::standalone(store, None),
+                signing: SoftwareKey::from_secret_bytes(&[1; 32]).unwrap(),
+                closed: tokio::sync::broadcast::channel(4).0,
+                hooks: Default::default(),
+                turns: Default::default(),
+                work: Default::default(),
+                unbounded: false,
+                parts: true,
+                guarded: true,
+            };
+            Self {
+                dir,
+                engine: Arc::new(engine),
+                owner,
+                group: created.group,
+                general: created.general,
+                wakes: GroupWakes::default(),
+            }
+        }
 
-        let engine = Engine {
-            backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
-            signing,
-            closed: tokio::sync::broadcast::channel(4).0,
-            hooks: Default::default(),
-            turns: Default::default(),
-            work: Default::default(),
-            unbounded: false,
-            parts: true,
-            guarded: true,
-        };
-        let mut state = State::New;
-        let client_id = [9u8; 32];
-        let hello = Frame {
-            id: [1; 16],
-            group: None,
-            kind: "hello".into(),
-            body: spaces_core::wire::pack(vec![
-                (1, spaces_core::wire::bytes(&client_id)),
-                (
-                    2,
-                    spaces_core::wire::Value::Array(vec![spaces_core::wire::Value::Uint(1)]),
-                ),
-            ]),
-        };
-        let ch_reply = engine.respond(&mut state, hello);
-        assert_eq!(ch_reply.kind, "challenge");
-        let mut ch_fields = spaces_core::wire::Fields::decode(&ch_reply.body).unwrap();
-        let signed = ch_fields.bytes(1).unwrap();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let ch = spaces_core::wire::Challenge::verify(
-            &signed,
-            engine.signing.public_key(),
-            client_id,
-            now_ms,
-        )
-        .unwrap();
-        let auth = Frame {
-            id: [2; 16],
-            group: Some(created.group),
-            kind: "auth".into(),
-            body: spaces_core::wire::Login::open_body(&ch, created.group, [2; 16], &owner).unwrap(),
-        };
-        let auth_reply = engine.respond(&mut state, auth);
-        assert_eq!(auth_reply.kind, "ok");
-        let sub_req = Frame {
-            id: [3; 16],
-            group: Some(created.group),
-            kind: "subscribe".into(),
-            body: spaces_core::wire::pack(vec![(
-                1,
-                spaces_core::wire::Value::Array(vec![spaces_core::wire::Value::Map(vec![
-                    (1, spaces_core::wire::bytes(&created.general)),
-                    (2, spaces_core::wire::Value::Uint(0)),
-                ])]),
-            )]),
-        };
-        let (reply, sub) = engine.subscribe(&mut state, sub_req);
-        assert_eq!(reply.kind, "ok");
-        let sub = sub.unwrap();
+        fn command(&self, op: u8, revision: u64, command: spaces_core::Command) -> spaces_core::Id {
+            let Backend::Standalone { store, .. } = &self.engine.backend else {
+                unreachable!()
+            };
+            let owner = store.session(self.group, &self.owner).unwrap();
+            owner.apply([op; 16], revision, command).unwrap().id
+        }
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let wake = GroupWakes::default().subscribe(created.group);
-        let engine = Arc::new(engine);
-        let server_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let ws = accept_async(stream).await.unwrap();
-            live_with_keepalive(
-                ws,
-                state,
-                sub,
-                engine,
-                wake,
-                None,
-                LiveLimits::default(),
-                Revocation {
+        /// The app's end of an open watch of `who`.
+        async fn watch(
+            &self,
+            who: &SoftwareKey,
+            keepalive: Duration,
+        ) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+            let mut state = State::New;
+            session_declaring(&self.engine, who, self.group, &[], &mut state, true);
+            let request = Frame {
+                id: [3; 16],
+                group: Some(self.group),
+                kind: wire::messages::WATCH.into(),
+                body: wire::messages::watch(&[(self.general, None).into()], None, false),
+            };
+            let (reply, sub) = self.engine.subscribe(&mut state, request);
+            assert_eq!(reply.kind, "ok");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (engine, wake) = (self.engine.clone(), self.wakes.subscribe(self.group));
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let revocation = Revocation {
                     fence: Arc::new(Fence::default()),
                     denials: None,
-                },
-                Duration::from_millis(50),
-            )
-            .await;
-        });
+                };
+                let limits = LiveLimits::default();
+                let sub = sub.unwrap();
+                live_with_keepalive(
+                    ws, state, sub, engine, wake, None, limits, revocation, keepalive,
+                )
+                .await;
+            });
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let url = format!("ws://{addr}/");
+            tokio_tungstenite::client_async(url, tcp).await.unwrap().0
+        }
+    }
 
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let (mut client, _) = client_async(format!("ws://{addr}/"), tcp).await.unwrap();
+    #[tokio::test]
+    async fn idle_live_socket_sends_ping() {
+        let room = Room::new();
+        let mut client = room.watch(&room.owner, Duration::from_millis(50)).await;
         let msg = timeout(Duration::from_millis(500), client.next())
             .await
             .expect("server must send a WebSocket ping while idle")
@@ -1900,8 +1873,53 @@ mod tests {
             matches!(msg, Message::Ping(_)),
             "expected Ping frame, got {msg:?}"
         );
-        drop(client);
-        server_task.await.unwrap();
+    }
+
+    /// An app throws away what it keeps of a Group when a watch ends as a
+    /// refusal. So only the end of access is one, and a fault never is: the
+    /// app connects again and goes on once the server can.
+    #[tokio::test]
+    async fn an_open_watch_ends_as_a_refusal_only_when_access_ends() {
+        use spaces_core::Command;
+        async fn end(
+            room: &Room,
+            mut watch: tokio_tungstenite::WebSocketStream<TcpStream>,
+        ) -> (CloseCode, String) {
+            room.wakes.notify(room.group);
+            let end = async {
+                loop {
+                    if let Message::Close(end) = watch.next().await.unwrap().unwrap() {
+                        break end.unwrap();
+                    }
+                }
+            };
+            let end = timeout(Duration::from_secs(5), end).await.unwrap();
+            (end.code, end.reason.to_string())
+        }
+        let room = Room::new();
+        let jo = SoftwareKey::from_secret_bytes(&[4; 32]).unwrap();
+        let admit = |name: &str, key: &SoftwareKey| Command::Admit {
+            display: name.into(),
+            key: key.public_key(),
+            admin: false,
+        };
+        let member = room.command(5, 1, admit("Jo", &jo));
+
+        let watch = room.watch(&jo, KEEPALIVE).await;
+        let spaces = room.dir.path().join("spaces");
+        let (folder, away) = (
+            spaces.join(hex::encode(room.group)),
+            room.dir.path().join("away"),
+        );
+        std::fs::rename(&folder, &away).unwrap();
+        let fault = end(&room, watch).await;
+        assert_eq!(fault, (CloseCode::Again, "unavailable".into()));
+
+        std::fs::rename(&away, &folder).unwrap();
+        let watch = room.watch(&jo, KEEPALIVE).await;
+        room.command(6, 2, Command::RemoveMember(member));
+        let refused = (CloseCode::Policy, "access_denied".into());
+        assert_eq!(end(&room, watch).await, refused);
     }
 
     /// A session authenticated on `engine` as `owner`, declaring
@@ -1922,8 +1940,8 @@ mod tests {
         state
     }
 
-    /// Say hello on `state` declaring `features` (none: no field 3), then
-    /// sign in as `owner` when `sign_in`.
+    /// Say hello on `state` declaring `features` and what every client
+    /// declares, then sign in as `owner` when `sign_in`.
     fn session_declaring(
         engine: &Engine,
         owner: &SoftwareKey,
@@ -1934,14 +1952,16 @@ mod tests {
     ) {
         use spaces_core::wire::{bytes, pack, Value};
         let client_id = [9u8; 32];
-        let mut hello = vec![
+        let names = features
+            .iter()
+            .chain(&[spaces_core::wire::FEATURE_CHANGES])
+            .map(|f| Value::Text((*f).into()))
+            .collect();
+        let hello = vec![
             (1, bytes(&client_id)),
             (2, Value::Array(vec![Value::Uint(1)])),
+            (3, Value::Array(names)),
         ];
-        if !features.is_empty() {
-            let names = features.iter().map(|f| Value::Text((*f).into())).collect();
-            hello.push((3, Value::Array(names)));
-        }
         let reply = engine.respond(
             state,
             Frame {
@@ -2014,7 +2034,7 @@ mod tests {
             "send",
             "file.begin",
             "file.read",
-            "history",
+            wire::messages::LIST,
             "command",
             "hello",
             "auth",
@@ -2047,12 +2067,13 @@ mod tests {
         assert!(matches!(legacy, State::Active { .. }) && !legacy.files());
         small_everywhere(&legacy, "legacy");
 
-        // Signed in with files-v1: only a chunk or a send, and not live.
+        // Signed in with files-v1: only a chunk, a send, or a command, which
+        // may bring a picture. And not live.
         let mut files = State::New;
         session_declaring(&engine, &owner, group, &[FEATURE_FILES], &mut files, true);
         assert!(files.files());
         for kind in KINDS {
-            let want = if matches!(kind, "file.part" | "send") {
+            let want = if matches!(kind, "file.part" | "send" | "command") {
                 FRAME
             } else {
                 SMALL

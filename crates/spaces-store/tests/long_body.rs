@@ -6,13 +6,14 @@ use spaces_core::{
     wire::{
         body::{lead_in, Body, CONTINUATION},
         files::CHUNK,
-        Hash, Message, MESSAGE,
+        messages::{Content, List},
+        Hash, Message, FRAME, MESSAGE,
     },
     Command,
     Error::*,
     Id,
 };
-use spaces_store::{Error, Error::Policy, Service, Session, SoftwareKey};
+use spaces_store::{Error, Error::Policy, Extra, Service, Session, SoftwareKey};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now() -> u64 {
@@ -25,6 +26,12 @@ fn now() -> u64 {
     .unwrap()
 }
 
+fn long(record: &[u8], upload: Id) -> Extra<'_> {
+    Extra {
+        body: Some((record, upload)),
+        ..Extra::default()
+    }
+}
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
 }
@@ -45,7 +52,7 @@ fn text(n: usize, seed: char) -> String {
 }
 
 struct Group {
-    root: tempfile::TempDir,
+    _root: tempfile::TempDir,
     store: Service,
     group: Id,
     general: Id,
@@ -71,7 +78,7 @@ fn setup() -> Group {
         .unwrap()
         .id;
     Group {
-        root,
+        _root: root,
         store,
         group: g.group,
         general: g.general,
@@ -127,7 +134,7 @@ impl Group {
     }
     fn send(&self, d: &Draft, upload: Id, now: u64) -> spaces_store::Result<spaces_store::Ack> {
         self.jo()
-            .send_body(&d.lead, None, None, None, &d.record, upload, now)
+            .send_records(&d.lead, None, long(&d.record, upload), now)
     }
     /// The whole body, read back page by page.
     fn read(&self, s: &Session<'_>, message: Id, now: u64) -> spaces_store::Result<Vec<u8>> {
@@ -142,18 +149,6 @@ impl Group {
             }
         }
     }
-    fn version(&self) -> i64 {
-        let path = self
-            .root
-            .path()
-            .join("spaces")
-            .join(hex::encode(self.group))
-            .join("space.sqlite");
-        rusqlite::Connection::open(path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap()
-    }
 }
 
 fn request<T: std::fmt::Debug>(r: spaces_store::Result<T>) -> bool {
@@ -162,26 +157,31 @@ fn request<T: std::fmt::Debug>(r: spaces_store::Result<T>) -> bool {
 
 /// A 300 KB body round-trips: history holds the lead-in and the record, and
 /// the body reads back whole, in pages, matching the record. Anyone in the
-/// channel may read it; the floor rises to Stage L's with the first body.
+/// channel may read it.
 #[test]
 fn a_long_body_round_trips_through_the_store() {
     let g = setup();
     let t = now();
-    let before = g.version();
     let body = text(300_000, 'a');
     let d = g.draft(1, &body, t);
     let up = g.upload(body.as_bytes(), t);
     let ack = g.send(&d, up, t).unwrap();
-    assert_eq!(g.version() / 16, 3, "the floor rises to L");
-    assert_eq!(before / 16, 0);
 
     let owner = g.store.session(g.group, &key(1)).unwrap();
-    let row = owner.history(g.general, None, 12).unwrap().rows.remove(0);
+    let page = owner.listing(&List::newest(g.general, 12), FRAME, now());
+    let row = page.unwrap().messages.remove(0);
     assert_eq!(row.seq, ack.seq);
-    assert_eq!(row.body.as_deref(), Some(d.record.as_slice()));
-    let (m, digest) = Message::verify(&row.signed).unwrap();
+    let Content::Sent {
+        signed,
+        body: record,
+    } = row.content
+    else {
+        panic!("nobody changed it");
+    };
+    assert_eq!(record.as_deref(), Some(d.record.as_slice()));
+    let (m, digest) = Message::verify(&signed).unwrap();
     assert!(m.text.len() <= MESSAGE && m.text.ends_with(CONTINUATION));
-    let rec = Body::verify(row.body.as_ref().unwrap(), &m, digest).unwrap();
+    let rec = Body::verify(&d.record, &m, digest).unwrap();
     let bytes = g.read(&owner, m.id, t).unwrap();
     assert_eq!(rec.check(&m.text, &bytes).unwrap(), body);
 }
@@ -300,11 +300,18 @@ fn a_body_that_does_not_match_commits_nothing() {
     }
     .signed_with(&key(2))
     .unwrap();
-    assert!(request(
-        g.jo().send_body(&lead, None, None, None, &forged, up, t)
-    ));
-    assert!(g.jo().history(g.general, None, 12).unwrap().rows.is_empty());
-    assert_eq!(g.version() / 16, 0, "nothing raised the floor");
+    assert!(request(g.jo().send_records(
+        &lead,
+        None,
+        long(&forged, up),
+        t
+    )));
+    assert!(g
+        .jo()
+        .listing(&List::newest(g.general, 12), FRAME, now())
+        .unwrap()
+        .messages
+        .is_empty());
     // The right upload still works afterwards.
     g.send(&d, up, t).unwrap();
 }

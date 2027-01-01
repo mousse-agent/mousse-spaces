@@ -1,13 +1,14 @@
-//! `channel.unread`: how many messages after a position in each channel the
-//! caller did not write. Served by servers that echo
+//! `channel.unread`: how many messages after a position in each channel's main
+//! list are unread for the caller. Served by servers that echo
 //! [`FEATURE_UNREAD`](super::FEATURE_UNREAD). The request is a closed map;
 //! the reply allows extensions.
 //!
 //! Request `{1: [[channel id, after], ...]}`, 1 to [`ID_PAGE`] entries.
 //! Reply `{1: [count, ...]}`, one count per entry in the same order: the
 //! messages with a sequence above both `after` and the retention floor that
-//! are not the caller member's own as a person. A bot's message is never own.
-//! A channel the caller cannot see counts 0.
+//! are not removed and not the caller member's own as a person. A bot's
+//! message is never own. A channel the caller cannot see counts 0. Unread
+//! replies come with the channel (`ChannelSummary::unread_replies`).
 use super::{bytes, directory::ID_PAGE, ensure, pack, Fields, Invalid, Result, Value::*, MAX};
 use crate::Id;
 

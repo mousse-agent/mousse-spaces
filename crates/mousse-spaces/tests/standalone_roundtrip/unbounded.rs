@@ -1,10 +1,10 @@
 //! Stage W mentions end to end (`docs/groups-wire-caps.md`, sections 3 and
 //! 9.3): 40 distinct bots, a retry after a dropped reply commits once, each
-//! bot is notified exactly once, and every reader sees all 40 over history and
+//! bot is notified exactly once, and every reader sees all 40 in the list and
 //! live. A server that did not echo `unbounded-v1` gets nothing over the old
 //! cap: the send is refused locally and the connection stays usable.
-use super::*;
-use spaces_client::Event;
+use super::{bots::to, *};
+use spaces_client::LiveEvent;
 
 /// Mina's Group with Jo: (group, general, Jo's member ID). Seeded before the
 /// server opens the store.
@@ -57,14 +57,7 @@ async fn forty_mentions_commit_once_and_reach_every_reader_and_bot() {
     let jo = key(4);
     let ids: Vec<Id> = bots.iter().map(|(id, _)| *id).collect();
     let e = &server.endpoint;
-    let (sub, _) = e
-        .open(&key(3), group)
-        .await
-        .unwrap()
-        .subscribe(&[(general, 0)])
-        .await
-        .unwrap();
-    let mut sub = sub;
+    let mut sub = live::watch(e, &key(3), group, general).await;
 
     let mut person = e.open(&jo, group).await.unwrap();
     // Every server echoes `unbounded-v1` to a client that declares it.
@@ -91,40 +84,22 @@ async fn forty_mentions_commit_once_and_reach_every_reader_and_bot() {
         .unwrap();
     assert_eq!(ack.seq, 1);
 
-    // History and live: one merged list of all 40.
-    let page = person.history(general, None).await.unwrap();
-    assert_eq!((page.head, page.rows.len()), (1, 1));
-    assert_eq!(page.rows[0].mentions(), ids);
-    assert_eq!(page.rows[0].meta.as_ref().unwrap().mentions.len(), 32);
-    loop {
-        match timeout(Duration::from_secs(10), sub.next())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Event::Message {
-                seq,
-                meta,
-                extension,
-                ..
-            } => {
-                assert_eq!(seq, 1);
-                let merged =
-                    spaces_core::wire::mentions::merged(&meta.unwrap(), extension.as_deref());
-                assert_eq!(merged, ids);
-                break;
-            }
-            Event::Changed { .. } | Event::Read { .. } => {}
-        }
-    }
+    // Read and live: one merged list of all 40.
+    let page = person.list(&newest(general)).await.unwrap();
+    assert_eq!((page.head, page.posts.len()), (1, 1));
+    assert_eq!(page.posts[0].said.as_ref().unwrap().bots, ids);
+    let LiveEvent::Messages { posts, .. } = live::next(&mut sub).await.unwrap() else {
+        panic!("expected the message");
+    };
+    assert_eq!(posts, page.posts);
 
     // Each bot is notified exactly once and sees all 40.
     for (_, n) in &bots {
         let bot_key = key(*n);
         let mut bot = e.open_bot(&bot_key, group).await.unwrap();
-        let rows = bot.mentions(None).await.unwrap().rows;
+        let rows = bot.mentions(0, None, false).await.unwrap().rows;
         assert_eq!(rows.len(), 1, "bot {n}");
-        assert_eq!(rows[0].row.mentions(), ids);
+        assert_eq!(rows[0].post.said.as_ref().unwrap().bots, ids);
     }
     server.shutdown().await;
 }
@@ -143,14 +118,12 @@ async fn a_server_without_the_echo_gets_no_send_over_32_mentions() {
         person.transmit(&draft).await.err(),
         Some(Error::UpdateRequired)
     ));
-    // Nothing was sent and the connection still works; the draft keeps its
-    // record for a later retry.
-    assert_eq!(person.history(general, None).await.unwrap().head, 0);
+    // The connection still works; the draft keeps its record for a later retry.
     let back = person
         .restore_draft(&draft.record(), general, "Too many")
         .unwrap();
     assert_eq!(back.mentions().len(), 33);
-    // 32 still go as before.
+    // 32 still go as before, and nothing went before them.
     let fine = person
         .prepare_mentioning(
             general,
@@ -197,44 +170,7 @@ async fn a_send_frame_over_the_bound_is_refused_before_sending() {
         person.transmit(&big).await.err(),
         Some(Error::Limit)
     ));
-    assert_eq!(person.history(general, None).await.unwrap().head, 0);
-    server.shutdown().await;
-}
-
-/// A client that declares no `unbounded-v1` (an older one) reads a 40-mention
-/// message from today's server as before: the v1 annotation with its first 32
-/// mentions, and no extension.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_old_reader_gets_the_annotation_alone() {
-    let root = tempfile::tempdir().unwrap();
-    let (group, general, jo_id) = seed(root.path());
-    let server = Keys::generate().start(root.path()).await;
-    let bots = register(&server, group, jo_id, 40).await;
-    let ids: Vec<Id> = bots.iter().map(|(id, _)| *id).collect();
-    let jo = key(4);
-    let mut person = server.endpoint.open(&jo, group).await.unwrap();
-    let draft = person
-        .prepare_mentioning(general, "All hands", ids.clone())
-        .unwrap();
-    person
-        .transmit(&draft)
-        .await
-        .unwrap()
-        .acknowledge()
-        .await
-        .unwrap();
-
-    let mut old = server.endpoint.clone();
-    old.declare_features = false;
-    let mina = key(3);
-    let mut reader = old.open(&mina, group).await.unwrap();
-    assert!(!reader.supports_unbounded());
-    let page = reader.history(general, None).await.unwrap();
-    assert_eq!(page.rows.len(), 1);
-    let row = &page.rows[0];
-    assert!(row.extension.is_none());
-    assert_eq!(row.meta.as_ref().unwrap().mentions, ids[..32].to_vec());
-    assert_eq!(row.mentions(), ids[..32].to_vec());
+    assert_eq!(person.list(&newest(general)).await.unwrap().head, 0);
     server.shutdown().await;
 }
 
@@ -243,7 +179,7 @@ async fn an_old_reader_gets_the_annotation_alone() {
 /// names the other 40 across both records. Each starts once: its row
 /// carries the extension (field 8) and the root (field 9), never the root's
 /// file (field 10), and the bot can't read that file or see its record in
-/// history. A person's message naming them all with a file brings fields 8
+/// the list. A person's message naming them all with a file brings fields 8
 /// and 10 together.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
@@ -312,14 +248,13 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
     // rebuilt from its outline.
     let caller_device = key(caller_key);
     let mut bot = e.open_bot(&caller_device, group).await.unwrap();
-    assert!(bot.bot_asks());
     let reply = bot
-        .prepare_reply(general, "Over to you", ids.clone())
+        .prepare_reply(general, "Over to you", ids.clone(), None)
         .unwrap();
     assert!(reply.needs_unbounded());
     let outline = reply.outline().encode();
     {
-        let _lost = bot.transmit_reply(&reply, Some(ask.id())).await.unwrap();
+        let _lost = bot.transmit(&reply, &to(ask.id())).await.unwrap();
     }
     drop(bot);
     let mut bot = e.open_bot(&caller_device, group).await.unwrap();
@@ -341,7 +276,7 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
         panic!("the reply committed");
     };
     let again = bot
-        .transmit_reply(&rebuilt, Some(ask.id()))
+        .transmit(&rebuilt, &to(ask.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -353,18 +288,22 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
         let asked_key = key(*n);
         let mut asked = e.open_bot(&asked_key, group).await.unwrap();
         // A bot that did not ask for bots' mentions pages past them.
-        assert!(asked.mentions(None).await.unwrap().rows.is_empty());
-        let rows = asked.mentions_with(None, true).await.unwrap().rows;
+        assert!(asked
+            .mentions(0, None, false)
+            .await
+            .unwrap()
+            .rows
+            .is_empty());
+        let rows = asked.mentions(0, None, true).await.unwrap().rows;
         assert_eq!(rows.len(), 1, "bot {n}");
         let row = &rows[0];
-        assert_eq!(row.row.message.id, reply.id());
-        assert_eq!(row.row.mentions(), ids);
-        assert!(row.row.extension.is_some());
-        let origin = row.ask.as_ref().unwrap();
-        assert_eq!((origin.caller, origin.root.id), (caller, ask.id()));
-        assert!(row.row.files.is_none());
-        let history = asked.history(general, None).await.unwrap();
-        assert!(history.rows.iter().all(|r| r.files.is_none()), "bot {n}");
+        assert_eq!(
+            (row.post.id(), row.post.wrote.bot),
+            (reply.id(), Some(caller))
+        );
+        assert_eq!(row.root.as_ref().unwrap().id(), ask.id());
+        let said = row.post.said.as_ref().unwrap();
+        assert_eq!((&said.bots, &said.files), (&ids, &None));
         // Last on this session: the server closes it after a refusal.
         assert!(matches!(
             asked.file_read(general, ask.id(), 0, 0).await,
@@ -372,7 +311,7 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
         ));
     }
 
-    // A person's message naming all 40 with a file: fields 8 and 10.
+    // A person's message naming all 40 with a file.
     let up = person
         .file_begin(
             general,
@@ -400,12 +339,12 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
     let (_, n) = bots.last().unwrap();
     let last_key = key(*n);
     let mut asked = e.open_bot(&last_key, group).await.unwrap();
-    let rows = asked.mentions(None).await.unwrap().rows;
+    let rows = asked.mentions(0, None, false).await.unwrap().rows;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].row.message.id, all.id());
-    assert!(rows[0].row.extension.is_some());
-    assert_eq!(rows[0].row.mentions(), ids);
-    assert!(rows[0].row.files.is_some());
-    assert!(rows[0].ask.is_none());
+    assert_eq!(rows[0].post.id(), all.id());
+    let said = rows[0].post.said.as_ref().unwrap();
+    assert_eq!(said.bots, ids);
+    assert!(said.files.is_some());
+    assert!(rows[0].root.is_none());
     server.shutdown().await;
 }

@@ -94,6 +94,46 @@ fn one_operation_at_the_same_time_creates_one_group() {
     }
 }
 
+/// Any member can ask for what is not there, again and again. Checking the
+/// whole file each time would stop everybody else.
+#[test]
+fn an_answer_keeps_the_file_and_a_fault_closes_it() {
+    use crate::{account::Refusal, Error};
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let a = store.create(&key(), [1; 16], "Atlas", "Mina").unwrap();
+    let old_link = spaces_core::wire::messages::List {
+        channel: a.general,
+        parent: None,
+        at: spaces_core::wire::messages::At::Around([9; 16]),
+        limit: 9,
+    };
+    let mina = store.session(a.group, &key()).unwrap();
+    let gone = mina.listing(&old_link, 1000, 1000);
+    assert!(matches!(gone, Err(Error::Gone)));
+    assert_eq!(store.opened.unused(), 1);
+    let kept_after = |e: Error| {
+        let _ = store.with(a.group, |_| Err::<(), _>(e));
+        store.opened.unused() == 1
+    };
+    for answer in [
+        Error::Policy(spaces_core::Error::Denied),
+        Error::ReadersChanged,
+        Error::Unconfirmed,
+        Error::Account(Refusal::TicketUnknown),
+        Error::Request,
+        Error::QuestionChanged,
+        Error::QuestionRemoved,
+        Error::QuestionAnswered,
+        Error::UpdateRequired,
+    ] {
+        let name = answer.to_string();
+        assert!(kept_after(answer), "{name}");
+    }
+    assert!(!kept_after(Error::Invalid));
+    assert!(!kept_after(Error::Storage(rusqlite::Error::InvalidQuery)));
+}
+
 /// More Groups than files are kept, used by several threads at once.
 #[test]
 fn the_files_of_many_busy_groups_stay_bounded() {

@@ -4,7 +4,7 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use mousse_spaces_client::{Operation, Owed, Profile, CAPABILITIES, CAPABILITIES_V1, FRAME, LIMIT};
+use mousse_spaces_client::{Operation, Owed, Profile, FRAME, LIMIT};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
@@ -84,9 +84,9 @@ struct Unwatch {
 #[serde(deny_unknown_fields)]
 struct Hello {
     version: u32,
-    /// What the desktop's readers take past old caps (version 2): announced
-    /// to the member's other devices. A desktop sends it only once its
-    /// readers take larger values.
+    /// What the desktop's readers take past old caps: announced to the
+    /// member's other devices. A desktop sends it only once its readers take
+    /// larger values.
     #[serde(default)]
     abilities: Vec<String>,
 }
@@ -98,25 +98,15 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T> {
     serde_json::from_str(raw).map_err(|_| INVALID)
 }
 
-/// The reply, the version, and the abilities the desktop declared (set on
-/// the profile once it is loaded).
-fn hello(input: &str) -> Result<(Value, u32, Vec<String>)> {
-    // Version 1 keeps its original list. Version 2 adds the Group edit ops
-    // and `groups.watch`.
+/// The one version of this protocol.
+const VERSION: u32 = 2;
+
+/// The abilities the desktop declared, set on the profile once it is loaded.
+fn hello(input: &str) -> Result<Vec<String>> {
     let h = object::<Hello>(input)?;
-    match h.version {
-        1 if h.abilities.is_empty() => Ok((
-            json!({"version":1, "capabilities":CAPABILITIES_V1}),
-            1,
-            Vec::new(),
-        )),
-        2 => Ok((
-            json!({"version":2, "capabilities":CAPABILITIES.as_slice()}),
-            2,
-            h.abilities,
-        )),
-        _ => Err("unsupported"),
-    }
+    (h.version == VERSION)
+        .then_some(h.abilities)
+        .ok_or("unsupported")
 }
 
 fn frame(reader: &mut impl Read, first: u8) -> io::Result<Vec<u8>> {
@@ -317,7 +307,6 @@ async fn serve(
     let mut writer = io::stdout().lock();
     let mut ids = HashSet::new();
     let mut profile: Option<Profile> = None;
-    let mut version = 0;
     let queue = Queue::default();
     let mut watches = tokio::task::JoinSet::new();
     let mut next_watch = 0u64;
@@ -346,9 +335,11 @@ async fn serve(
             Next::Owed => {
                 if let (Some(p), Some((watch, owed))) = (profile.as_mut(), later.take()) {
                     if queue.live(watch) {
+                        // Written at once: the queue may be full, and nothing
+                        // but this loop empties it.
                         if let Some(mut event) = p.settle(&owed).await {
                             event["watchId"] = json!(watch.to_string());
-                            queue.push(watch, event);
+                            guarded(dog, &mut writer, &event)?;
                         }
                         for ev in p.take_events() {
                             guarded(dog, &mut writer, &ev)?;
@@ -372,9 +363,7 @@ async fn serve(
                     {
                         p.raise_approvals(&group, Some(&conversation)).await;
                         for ev in p.take_events() {
-                            if version >= 2 {
-                                guarded(dog, &mut writer, &ev)?;
-                            }
+                            guarded(dog, &mut writer, &ev)?;
                         }
                     }
                 }
@@ -435,159 +424,59 @@ async fn serve(
             if req.op == "hello" {
                 Err(INVALID)
             } else if req.op == "groups.watch" {
-                // Pushed events go only to a parent that said hello v2.
-                if version < 2 {
-                    Err("unsupported")
-                } else {
-                    let result = p.start_watch(input).await.map_err(|e| e.code()).map(
-                        |(mut value, w, owed)| {
-                            next_watch += 1;
-                            value["watchId"] = json!(next_watch.to_string());
-                            queue.open(next_watch, w.group_id());
-                            let task = watches.spawn(forward(w, next_watch, queue.clone()));
-                            running.insert(next_watch, task);
-                            later.owe(next_watch, owed);
-                            value
-                        },
-                    );
-                    // Hosted Groups raise pass events before the reply to `groups.watch`.
-                    for ev in p.take_events() {
-                        if version >= 2 {
-                            guarded(dog, &mut writer, &ev)?;
+                let started = p.start_watch(input).await.map_err(|e| e.code());
+                let result = started.map(|(mut value, w, owed)| {
+                    next_watch += 1;
+                    value["watchId"] = json!(next_watch.to_string());
+                    queue.open(next_watch, w.group_id());
+                    let task = watches.spawn(forward(w, next_watch, queue.clone()));
+                    running.insert(next_watch, task);
+                    later.owe(next_watch, owed);
+                    value
+                });
+                // Hosted Groups raise pass events before the reply to `groups.watch`.
+                for ev in p.take_events() {
+                    guarded(dog, &mut writer, &ev)?;
+                }
+                result
+            } else if req.op == "groups.unwatch" {
+                object::<Unwatch>(input).map(|u| {
+                    unwatched.clear();
+                    // Same barrier as an ended watch: queued notices are
+                    // dropped and `ended` is its last frame, after this reply.
+                    let ended = queue.unwatch(&p.watched_handle(&u.group_id));
+                    unwatched.extend(ended.iter().copied());
+                    for id in &ended {
+                        if let Some(task) = running.remove(id) {
+                            task.abort();
                         }
                     }
-                    result
-                }
-            } else if req.op == "groups.unwatch" {
-                if version < 2 {
-                    Err("unsupported")
-                } else {
-                    object::<Unwatch>(input).map(|u| {
-                        unwatched.clear();
-                        // Same barrier as an ended watch: queued notices are
-                        // dropped and `ended` is its last frame, after this reply.
-                        let ended = queue.unwatch(&p.watched_handle(&u.group_id));
-                        unwatched.extend(ended.iter().copied());
-                        for id in &ended {
-                            if let Some(task) = running.remove(id) {
-                                task.abort();
-                            }
-                        }
-                        json!({"groupId":u.group_id,"unwatched":!ended.is_empty()})
-                    })
-                }
+                    json!({"groupId":u.group_id,"unwatched":!ended.is_empty()})
+                })
             } else {
                 let op = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&req.op);
                 let result = match Operation::deserialize(op) {
-                    // The runner's view of a personal bot: version 2 only.
-                    Ok(Operation::RightsRead)
-                        if version < 2 && mousse_spaces_client::runner_asked(input) =>
-                    {
-                        Err("access_denied")
-                    }
-                    // Hosted Groups need events, so their operations are version 2 only.
-                    Ok(op)
-                        if version >= 2
-                            || !matches!(
-                                op,
-                                Operation::Create
-                                    | Operation::CreateStatus
-                                    | Operation::PassSupply
-                                    | Operation::IssuersSet
-                                    | Operation::BotsPrepare
-                                    | Operation::BotsRegister
-                                    | Operation::BotsApprove
-                                    | Operation::BotsRemove
-                                    | Operation::BotsList
-                                    | Operation::BotsPending
-                                    | Operation::BotsMentions
-                                    | Operation::BotsReply
-                                    | Operation::BotsReplyStatus
-                                    | Operation::Retention
-                                    | Operation::ChannelPosting
-                                    | Operation::ChannelMute
-                                    | Operation::Leave
-                                    | Operation::Delete
-                                    | Operation::TransferOffer
-                                    | Operation::TransferPending
-                                    | Operation::TransferAccept
-                                    | Operation::TransferStatus
-                                    | Operation::ApprovalsDraftContext
-                                    | Operation::ApprovalsDraftSupply
-                                    | Operation::ApprovalsDraftFail
-                                    | Operation::OwnerRequests
-                                    | Operation::OwnerCommit
-                                    | Operation::OwnerJournalRead
-                                    | Operation::OwnerJournalAppend
-                                    | Operation::OwnerReceipts
-                                    | Operation::OwnerReceiptsRecord
-                                    | Operation::OwnerPublicationLookup
-                                    | Operation::OwnerPublicationCommit
-                                    | Operation::OwnerCurrent
-                                    | Operation::OwnerVerified
-                                    | Operation::WakeTake
-                                    | Operation::WakeVerified
-                                    | Operation::WakeOpen
-                                    | Operation::OwnerToolsObserve
-                                    | Operation::OwnerSession
-                                    | Operation::OwnerAccess
-                                    | Operation::OwnerReceipt
-                                    | Operation::PersonalList
-                                    | Operation::PersonalAdd
-                                    | Operation::PersonalStatus
-                                    | Operation::PhonePersonalReserve
-                                    | Operation::PhonePersonalConfirm
-                                    | Operation::PhonePersonalEnd
-                                    | Operation::PhonePersonalExpire
-                                    | Operation::PhonePersonalStatus
-                                    | Operation::PhonePersonalPending
-                                    | Operation::PhonePersonalRevoke
-                                    | Operation::ServersList
-                                    | Operation::ServersRemove
-                                    | Operation::ServerReview
-                                    | Operation::ServerTrust
-                                    | Operation::Reactions
-                                    | Operation::React
-                                    | Operation::Abilities
-                            ) =>
-                    {
-                        p.request(op, input).await.map_err(|e| e.code())
-                    }
+                    Ok(op) => p.request(op, input).await.map_err(|e| e.code()),
                     _ => Err("unsupported"),
                 };
                 // Pass events go just before the reply that raised them.
                 for ev in p.take_events() {
-                    if version >= 2 {
-                        guarded(dog, &mut writer, &ev)?;
-                    }
+                    guarded(dog, &mut writer, &ev)?;
                 }
-                // Wakes only to a version 2 desktop session; taken only then,
-                // so they wait for one rather than being lost.
-                if version >= 2 {
-                    for ev in p.take_wakes() {
-                        guarded(dog, &mut writer, &ev)?;
-                    }
+                for ev in p.take_wakes() {
+                    guarded(dog, &mut writer, &ev)?;
                 }
                 result
             }
         } else if req.op == "hello" {
-            hello(input).and_then(|(mut response, v, declared)| {
+            hello(input).and_then(|declared| {
                 let mut loaded = desktop::load()?;
-                version = v;
-                if version >= 2 {
-                    response["capabilities"] = json!(loaded.capabilities());
-                }
+                let mut response = json!({"version":VERSION, "capabilities":loaded.capabilities()});
                 // Only when declared: the reply stays as it was for others.
                 if !declared.is_empty() {
                     response["abilities"] = json!(loaded.declare_abilities(&declared));
                 }
                 profile = Some(loaded);
-                if version < 2 {
-                    if let Some(p) = profile.as_mut() {
-                        p.hide_hosted();
-                        p.without_floor();
-                    }
-                }
                 Ok(response)
             })
         } else {
@@ -602,10 +491,10 @@ async fn serve(
         for event in queue.take_watches(&std::mem::take(&mut unwatched)) {
             guarded(dog, &mut writer, &event)?;
         }
-        // After the first version 2 hello (so after a restart): draft jobs
-        // still waiting for this owner's desktop are announced again, with
-        // no watch needed. After the reply, never part of it; bounded.
-        if greeted && version >= 2 {
+        // After the hello (so after a restart): draft jobs still waiting for
+        // this owner's desktop are announced again, with no watch needed.
+        // After the reply, never part of it; bounded.
+        if greeted {
             if let Some(p) = profile.as_mut() {
                 p.announce_drafts().await;
                 for ev in p.take_events() {
@@ -656,12 +545,14 @@ impl Default for Later {
     }
 }
 impl Later {
-    /// A newer watch of a Group takes over what an older one still owes it.
+    /// A newer watch of a Group takes over what an older one still owes it,
+    /// apart from a notice that the older one asked for.
     fn owe(&mut self, watch: u64, owed: Vec<Owed>) {
         if self.owed.is_empty() {
             self.waited = 0;
         }
-        self.owed.retain(|(_, o)| !owed.contains(o));
+        let told = |o: &Owed| matches!(o, Owed::Abilities { asked: true, .. });
+        self.owed.retain(|(_, o)| told(o) || !owed.contains(o));
         self.owed.extend(owed.into_iter().map(|o| (watch, o)));
     }
     fn served(&mut self) {
@@ -687,18 +578,10 @@ impl Later {
     }
 }
 
-/// Soft threshold per watch before queued mention messages also coalesce to
-/// the newest head per channel. Plain messages, revisions, read marks and floor
-/// resets always coalesce so memory stays bounded without ending the watch.
-const QUEUED: usize = 256;
-
-fn decimal_field(event: &Value, key: &str) -> u64 {
-    event
-        .get(key)
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
-}
+/// Notices of one watch that may wait to be written. Then the watch reads no
+/// further until one is: a slow parent costs a bounded amount of memory, and
+/// nothing is left out or told in another order.
+const QUEUED: usize = 32;
 
 #[derive(Default)]
 struct Pending {
@@ -708,16 +591,21 @@ struct Pending {
     live: std::collections::HashMap<u64, String>,
 }
 
-/// The IPC event queue. Memory is bounded by merging updates to the newest
-/// state per watch/channel rather than dropping notices or ending the watch.
-/// When a watch ends (for example on `access_denied`), its unwritten notices
-/// are dropped and its `ended` notice is the next and last one written for it:
-/// a revocation barrier per watch.
+#[derive(Default)]
+struct Shared {
+    pending: std::sync::Mutex<Pending>,
+    added: tokio::sync::Notify,
+    taken: tokio::sync::Notify,
+}
+
+/// The IPC event queue. When a watch ends (for example on `access_denied`),
+/// its unwritten notices are dropped and its `ended` notice is the next and
+/// last one written for it: a revocation barrier per watch.
 #[derive(Clone, Default)]
-struct Queue(std::sync::Arc<(std::sync::Mutex<Pending>, tokio::sync::Notify)>);
+struct Queue(std::sync::Arc<Shared>);
 impl Queue {
     fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
-        self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn open(&self, watch: u64, group: &str) {
         self.lock().live.insert(watch, group.to_owned());
@@ -743,166 +631,28 @@ impl Queue {
         }
         ids
     }
-    /// Queue a notice, merging redundant updates in place instead of ending
-    /// the watch on backpressure. Returns `false` once the watch has ended.
-    fn push(&self, watch: u64, event: Value) -> bool {
-        let mut p = self.lock();
-        if !p.live.contains_key(&watch) {
-            return false;
+    /// Queue a notice once there is room for it. Returns `false` when the
+    /// watch has ended.
+    async fn push(&self, watch: u64, event: Value) -> bool {
+        loop {
+            let taken = self.0.taken.notified();
+            {
+                let mut p = self.lock();
+                if !p.live.contains_key(&watch) {
+                    return false;
+                }
+                if p.items.iter().filter(|(w, _)| *w == watch).count() < QUEUED {
+                    p.items.push_back((watch, event));
+                    break;
+                }
+            }
+            taken.await;
         }
-        let reason = event.get("reason").and_then(Value::as_str);
-        let channel = event.get("channelId").and_then(Value::as_str);
-        let merged = match (event.get("ev").and_then(Value::as_str), reason) {
-            (Some("groups.changed"), Some("revision")) => {
-                if let Some((_, existing)) = p.items.iter_mut().find(|(w, v)| {
-                    *w == watch && v.get("reason").and_then(Value::as_str) == Some("revision")
-                }) {
-                    let mut merged = event.clone();
-                    let ids = |v: &Value, key: &str| -> std::collections::BTreeSet<String> {
-                        v.get(key)
-                            .and_then(Value::as_array)
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                    let old_added = ids(existing, "channelsAdded");
-                    let old_removed = ids(existing, "channelsRemoved");
-                    let new_added = ids(&event, "channelsAdded");
-                    let new_removed = ids(&event, "channelsRemoved");
-                    let net_added: Vec<String> = old_added
-                        .union(&new_added)
-                        .filter(|id| !new_removed.contains(*id))
-                        .cloned()
-                        .collect();
-                    let net_removed: Vec<String> = old_removed
-                        .union(&new_removed)
-                        .filter(|id| !new_added.contains(*id))
-                        .cloned()
-                        .collect();
-                    if net_added.is_empty() {
-                        merged.as_object_mut().unwrap().remove("channelsAdded");
-                    } else {
-                        merged["channelsAdded"] = json!(net_added);
-                    }
-                    if net_removed.is_empty() {
-                        merged.as_object_mut().unwrap().remove("channelsRemoved");
-                    } else {
-                        merged["channelsRemoved"] = json!(net_removed);
-                    }
-                    *existing = merged;
-                    true
-                } else {
-                    false
-                }
-            }
-            (Some("groups.changed"), Some("read")) if channel.is_some() => {
-                if let Some((_, existing)) = p.items.iter_mut().find(|(w, v)| {
-                    *w == watch
-                        && v.get("reason").and_then(Value::as_str) == Some("read")
-                        && v.get("channelId").and_then(Value::as_str) == channel
-                }) {
-                    if decimal_field(&event, "maxRead") >= decimal_field(existing, "maxRead") {
-                        *existing = event.clone();
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            (Some("groups.changed"), Some("reset")) if channel.is_some() => {
-                let floor = decimal_field(&event, "floor");
-                p.items.retain(|(w, v)| {
-                    !(*w == watch
-                        && v.get("reason").and_then(Value::as_str) == Some("message")
-                        && v.get("channelId").and_then(Value::as_str) == channel
-                        && decimal_field(v, "head") <= floor)
-                });
-                if let Some((_, existing)) = p.items.iter_mut().find(|(w, v)| {
-                    *w == watch
-                        && v.get("reason").and_then(Value::as_str) == Some("reset")
-                        && v.get("channelId").and_then(Value::as_str) == channel
-                }) {
-                    if floor >= decimal_field(existing, "floor") {
-                        *existing = event.clone();
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            // One notice per message, at its highest version: notices for
-            // different messages never replace each other.
-            (Some("groups.changed"), Some("reaction")) if channel.is_some() => {
-                let message = event.get("messageId").and_then(Value::as_str);
-                if let Some((_, existing)) = p.items.iter_mut().find(|(w, v)| {
-                    *w == watch
-                        && v.get("reason").and_then(Value::as_str) == Some("reaction")
-                        && v.get("channelId").and_then(Value::as_str) == channel
-                        && v.get("messageId").and_then(Value::as_str) == message
-                }) {
-                    if decimal_field(&event, "version") >= decimal_field(existing, "version") {
-                        *existing = event.clone();
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            (Some("groups.changed"), Some("message")) if channel.is_some() => {
-                let has_mentions = event.get("mentions").is_some();
-                let over_soft_cap = p.items.iter().filter(|(w, _)| *w == watch).count() >= QUEUED;
-                let existing = p.items.iter_mut().find(|(w, v)| {
-                    *w == watch
-                        && v.get("reason").and_then(Value::as_str) == Some("message")
-                        && v.get("channelId").and_then(Value::as_str) == channel
-                        && (over_soft_cap || v.get("mentions").is_none() || has_mentions)
-                });
-                if let Some((_, existing)) = existing {
-                    if decimal_field(&event, "head") >= decimal_field(existing, "head") {
-                        *existing = event.clone();
-                    }
-                    if over_soft_cap {
-                        // Collapse all earlier queued messages for this channel
-                        // down to the single newest entry so memory stays bounded.
-                        let newest_head = decimal_field(existing, "head");
-                        let kept = existing.clone();
-                        let mut placed = false;
-                        p.items.retain_mut(|(w, v)| {
-                            let same = *w == watch
-                                && v.get("reason").and_then(Value::as_str) == Some("message")
-                                && v.get("channelId").and_then(Value::as_str) == channel;
-                            if !same {
-                                return true;
-                            }
-                            if !placed && decimal_field(v, "head") == newest_head {
-                                *v = kept.clone();
-                                placed = true;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-        if !merged {
-            p.items.push_back((watch, event));
-        }
-        drop(p);
-        self.0 .1.notify_one();
+        self.0.added.notify_one();
         true
     }
     /// End a watch: drop its unwritten notices and queue its end notice.
-    fn end(&self, watch: u64, error: &str, group: &Value) -> bool {
+    fn end(&self, watch: u64, error: &str, group: &Value) {
         let mut p = self.lock();
         if p.live.remove(&watch).is_some() {
             p.items.retain(|(w, _)| *w != watch);
@@ -913,8 +663,8 @@ impl Queue {
             ));
         }
         drop(p);
-        self.0 .1.notify_one();
-        false
+        self.0.added.notify_one();
+        self.0.taken.notify_waiters();
     }
     /// Remove and return every queued notice of `watches`, in order.
     fn take_watches(&self, watches: &[u64]) -> Vec<Value> {
@@ -935,21 +685,21 @@ impl Queue {
     /// Wait for the oldest notice without removing it.
     async fn next(&self) -> (u64, Value) {
         loop {
-            let notified = self.0 .1.notified();
+            let added = self.0.added.notified();
             if let Some(front) = self.lock().items.front().cloned() {
                 return front;
             }
-            notified.await;
+            added.await;
         }
     }
     /// Remove and return `event` if it is still the oldest notice.
     fn take_if_current(&self, event: (u64, Value)) -> Option<Value> {
         let mut p = self.lock();
-        if p.items.front() == Some(&event) {
-            p.items.pop_front().map(|(_, v)| v)
-        } else {
-            None
+        if p.items.front() != Some(&event) {
+            return None;
         }
+        self.0.taken.notify_waiters();
+        p.items.pop_front().map(|(_, v)| v)
     }
 }
 
@@ -983,7 +733,7 @@ async fn forward(mut watch: mousse_spaces_client::Watch, id: u64, queue: Queue) 
                 if event["ev"] == "groups.changed" {
                     event["watchId"] = json!(id.to_string());
                 }
-                if !queue.push(id, event) {
+                if !queue.push(id, event).await {
                     return;
                 }
             }

@@ -323,16 +323,7 @@ async fn hosted_group_create_open_send_and_renew() {
         input
     };
 
-    // Version 1 has no events, so it cannot reach hosted Groups.
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
     let create = json!({"target":"hosted","opId":OP,"name":"Team","displayName":"Ada"});
-    let (events, reply) = v1.call("groups.create", &create);
-    assert!(events.is_empty());
-    assert_eq!(reply["error"], "unsupported");
-    drop(v1.0.stdin.take());
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.call("hello", &json!({"version":2}));
     // First call: a device key is journaled and the parent is asked for an
@@ -535,21 +526,6 @@ async fn hosted_group_create_open_send_and_renew() {
     assert_eq!(reply["result"]["messages"][0]["text"], "hello hosted");
     drop(p.0.stdin.take());
     p.finish();
-
-    // Version 1 lists exactly the private Groups and cannot reach hosted ones.
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let (events, reply) = v1.call("groups.list", &json!({}));
-    assert!(events.is_empty());
-    let groups = reply["result"]["groups"].as_array().unwrap();
-    assert_eq!(groups.len(), 1, "{reply}");
-    assert_eq!(groups[0]["name"], "Atlas");
-    assert!(reply["result"].get("next").is_none());
-    let (events, reply) = v1.call("groups.info", &json!({"groupId":group}));
-    assert!(events.is_empty());
-    assert_eq!(reply["error"], "access_denied");
-    drop(v1.0.stdin.take());
-    v1.finish();
 
     // The node committed initialize but the child stopped before recording
     // it. Recovery opens the Space with an open pass and checks ownership.
@@ -905,14 +881,6 @@ async fn hosted_only_profile_and_issuer_refresh() {
         .collect();
     assert!(watcher_caps.contains(&"groups.watch"), "{watcher_caps:?}");
     assert!(watcher_caps.contains(&"groups.unwatch"), "{watcher_caps:?}");
-    assert!(
-        watcher_caps.contains(&"groups.watch.mentions"),
-        "{watcher_caps:?}"
-    );
-    assert!(
-        watcher_caps.contains(&"groups.watch.resume"),
-        "{watcher_caps:?}"
-    );
     let open = pass(&issuer, &device, "open", 120_000);
     // Watching before a pass is supplied emits pass.needed before pass_required.
     let watch_req = json!({"groupId":group,"channelIds":[channel]});
@@ -971,8 +939,8 @@ async fn hosted_only_profile_and_issuer_refresh() {
     assert_eq!(live["ev"], "groups.changed", "{live}");
     assert_eq!(live["groupId"], group);
     assert_eq!(live["channelId"], channel);
-    assert_eq!(live["reason"], "message");
-    assert_eq!(live["head"], "2");
+    assert_eq!(live["reason"], "messages");
+    assert_eq!(live["messages"][0]["sequence"], "2");
     let (_, unwatched) = p.call("groups.unwatch", &json!({"groupId":group}));
     assert_eq!(unwatched["result"]["unwatched"], true, "{unwatched}");
     let ended = p.frame();
@@ -1277,7 +1245,9 @@ async fn hosted_bot_lifecycle_and_reauth() {
         "botId": bot_id,
         "opId": "rep-unasked",
         "channelId": channel,
-        "text": "nobody asked"
+        "text": "nobody asked",
+        "replyTo": "11".repeat(16),
+        "version": "0"
     });
     assert_eq!(
         p.call("groups.bots.reply", &unasked).1["error"],
@@ -1318,7 +1288,8 @@ async fn hosted_bot_lifecycle_and_reauth() {
             "opId": "rep-1",
             "channelId": channel,
             "text": "hi from hosted bot",
-            "replyTo": ask_id
+            "replyTo": ask_id,
+            "version": "0"
         }),
     );
     assert_eq!(replied["result"]["sequence"], "2", "{replied}");
@@ -1365,7 +1336,8 @@ async fn hosted_bot_lifecycle_and_reauth() {
             "opId": "rep-denied",
             "channelId": channel,
             "text": "should be denied",
-            "replyTo": ask_id
+            "replyTo": ask_id,
+            "version": "0"
         }),
     );
     assert_eq!(denied_reply["error"], "access_denied", "{denied_reply}");
@@ -1776,7 +1748,7 @@ fn hosted_guest(
     let (_, r) = g.call("groups.send", &send);
     assert_eq!(r["result"]["sequence"], "3", "{r}");
     let (_, r) = owner.call(
-        "groups.open",
+        "groups.history",
         &json!({"groupId":group,"channelId":joined["channelId"],"after":"2"}),
     );
     assert_eq!(r["result"]["messages"][0]["text"], "Hello Ada", "{r}");
@@ -4100,8 +4072,7 @@ async fn a_late_event_from_the_same_mousse_ids_other_device_adds_no_unread() {
     let handle = seen["groupId"].as_str().unwrap().to_owned();
     let info = json!({"groupId": handle}).to_string();
     let target = json!({"groupId": handle, "channelId": general}).to_string();
-    let opened = laptop.request(Operation::Open, &target).await.unwrap();
-    let head = opened["head"].as_str().unwrap_or("0").to_owned();
+    laptop.request(Operation::Open, &target).await.unwrap();
 
     // The laptop's count, read three ways.
     async fn unread(p: &mut Profile, target: &str, info: &str) -> [Value; 3] {
@@ -4114,15 +4085,12 @@ async fn a_late_event_from_the_same_mousse_ids_other_device_adds_no_unread() {
             listed["groups"][0]["channels"][0]["unread"].clone(),
         ]
     }
-    let watch = |after: &str| {
-        json!({"groupId": handle, "channelIds": [general], "resume": true, "readSync": true,
-            "cursors": {general.clone(): after}})
-        .to_string()
-    };
-    async fn message(w: &mut mousse_spaces_client::Watch, head: &Value) {
+    let watch = json!({"groupId": handle, "channelIds": [general]});
+    async fn message(w: &mut mousse_spaces_client::Watch, seq: &Value) {
         loop {
             let ev = w.next().await.unwrap();
-            if ev["reason"] == "message" && ev["head"] == *head {
+            let messages = ev["messages"].as_array();
+            if messages.is_some_and(|all| all.iter().any(|m| m["sequence"] == *seq)) {
                 return;
             }
         }
@@ -4132,7 +4100,9 @@ async fn a_late_event_from_the_same_mousse_ids_other_device_adds_no_unread() {
             "text": text, "mentions": []})
         .to_string()
     };
-    let (_, mut w) = laptop.watch(&watch(&head)).await.unwrap();
+    let (reply, mut w) = laptop.watch(&watch.to_string()).await.unwrap();
+    let mut again = watch;
+    again["places"] = json!({ general.clone(): reply["channels"][0]["place"] });
 
     // The desk writes; the node stops before the laptop reads the event.
     let late = desk
@@ -4165,7 +4135,7 @@ async fn a_late_event_from_the_same_mousse_ids_other_device_adds_no_unread() {
         .await
         .unwrap();
     assert_eq!(unread(&mut laptop, &target, &info).await, [0, 0, 0]);
-    let (_, mut w) = laptop.watch(&watch(&head)).await.unwrap();
+    let (_, mut w) = laptop.watch(&again.to_string()).await.unwrap();
     message(&mut w, &late).await;
     assert_eq!(unread(&mut laptop, &target, &info).await, [0, 0, 0]);
 
@@ -4295,8 +4265,8 @@ async fn a_discovered_groups_listed_handle_works_for_every_op() {
     };
     let sent = desk.request(Operation::Send, &say("d1")).await.unwrap();
     let event = live.next().await.unwrap();
-    assert_eq!(event["reason"], "message", "{event}");
-    assert_eq!(event["head"], sent["sequence"]);
+    assert_eq!(event["reason"], "messages", "{event}");
+    assert_eq!(event["messages"][0]["sequence"], sent["sequence"]);
     assert_eq!(event["groupId"], bound.as_str());
 
     // Other ops take the listed handle too, and groups.info then names the
@@ -4828,6 +4798,43 @@ async fn a_phone_reads_older_history_through_plus() {
     assert!(phone.take_events().is_empty(), "the need was met");
 }
 
+/// Somebody's phone puts their picture into a Group on Mousse Plus and reads
+/// it there, and their computer has it in its list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_sets_and_reads_a_picture_through_plus() {
+    use sha2::{Digest, Sha256};
+    let mut atlas = atlas([1; 16]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let well = phone_plus(atlas.port, |_| Space::Well);
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    discover(&mut phone, &[SPACE]).await;
+    let group = tap_all(&mut phone, well.clone()).await.remove(0).unwrap();
+    // Four by four pixels.
+    let data = "UklGRh4AAABXRUJQVlA4TBEAAAAvA8AAAAdQreIVuf+BiOh/AAA=";
+    let raw = "524946461e000000574542505650384c110000002f03c000000750ade215b9ff8188e87f0000";
+    let picture = json!(hex::encode(Sha256::digest(hex::decode(raw).unwrap())));
+    let set = json!({"groupId":group["groupId"],"opId":"p-1",
+        "expectedRevision":group["revision"],"picture":{"data":data}});
+    let done = phone
+        .plus_request("groups.picture.set", &set.to_string(), well.clone())
+        .await
+        .unwrap();
+    assert_eq!(done["picture"], picture);
+    let read = json!({"groupId":group["groupId"],"memberId":group["myMemberId"],
+        "picture":picture});
+    let got = phone
+        .plus_request("groups.picture.read", &read.to_string(), well)
+        .await
+        .unwrap();
+    assert_eq!(got["data"], data);
+
+    let list = phone_plus(atlas.port, |_| Space::Well);
+    let group = phone_list(&mut atlas.maker, list.clone()).await.unwrap()[0].clone();
+    let input = json!({"groupId":group["groupId"]}).to_string();
+    let info = atlas.maker.plus_request("groups.info", &input, list).await;
+    assert_eq!(info.unwrap()["members"][0]["picture"], picture);
+}
+
 /// A device the node refuses gets `access_denied` from history, as from open,
 /// after at most one renewal. A channel it may not read is denied with no
 /// renewal at all.
@@ -4926,18 +4933,17 @@ async fn a_bad_history_read_reaches_nothing() {
         input.to_string()
     };
     for (input, code) in [
-        (read(json!({"before":"0"})), "invalid_request"),
         (read(json!({"before":"01"})), "invalid_request"),
         (read(json!({"before":"-1"})), "invalid_request"),
         (read(json!({"before":"x"})), "invalid_request"),
         (read(json!({"before":2})), "invalid_request"),
-        (read(json!({})), "invalid_request"),
         (read(json!({"before":"2","after":"1"})), "invalid_request"),
         (
             read(json!({"before":"2","channelId":"00"})),
             "invalid_request",
         ),
         // A discovered Group is not enrolled by history.
+        (read(json!({})), "access_denied"),
         (read(json!({"before":"2"})), "access_denied"),
     ] {
         let error = phone

@@ -34,7 +34,6 @@ use super::{
     Purpose, Result, SignedEnvelope, SpaceSigner, Value::*,
 };
 use crate::{Id, PublicKey};
-use sha2::{Digest, Sha256};
 
 pub const DOMAIN: &str = "mousse-spaces-message-files-v1";
 /// Longest file name, in bytes.
@@ -174,6 +173,13 @@ impl MessageFiles {
     /// record whose `fallback` is set must come with the fallback line as
     /// the message text.
     pub fn verify(raw: &[u8], message: &Message, digest: Hash) -> Result<Self> {
+        let record = Self::of(raw, message, digest)?;
+        ensure(!record.fallback || message.text == fallback_text(record.files.len()))?;
+        Ok(record)
+    }
+    /// The same for a message whose words were changed since: its first text,
+    /// which the fallback line would have to be, is gone.
+    pub fn of(raw: &[u8], message: &Message, digest: Hash) -> Result<Self> {
         ensure(raw.len() <= RECORD)?;
         let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
         let mut f = Fields::decode(&env.record)?;
@@ -197,7 +203,6 @@ impl MessageFiles {
                 && id == message.id
                 && record_digest == digest
                 && author == message.author
-                && (!fallback || message.text == fallback_text(files.len()))
                 && env.verify(&author).is_ok(),
         )?;
         Ok(Self {
@@ -221,32 +226,6 @@ impl MessageFiles {
         public(&mut f, 7)?;
         f.array(8)?.into_iter().map(File::decode).collect()
     }
-    /// SHA-256 of a signed file record's content (name, type, size and
-    /// hash of each file, in order, and everything else it binds), not of
-    /// its signature. A retry re-signs the same record, and a platform
-    /// signer gives another signature each time; the digest stays the same.
-    pub fn digest(raw: &[u8]) -> Result<Hash> {
-        let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
-        Ok(Sha256::digest(env.record).into())
-    }
-}
-
-/// D5 (PENDING #152): `slot(files)` of the message identity,
-/// `0x00` with no file record and `0x01 || SHA-256(record)` with one, the
-/// record's content as [`MessageFiles::digest`] takes it. This is
-/// the single place it is defined; #152's identity appends it after
-/// `slot(body)`. Until #152 lands, a retry compares the stored record digest
-/// directly (`spaces-store`), so the record is verifiable on its own.
-pub fn identity_slot(record: Option<&[u8]>) -> Result<Vec<u8>> {
-    Ok(match record {
-        None => vec![0],
-        Some(raw) => {
-            let mut slot = Vec::with_capacity(33);
-            slot.push(1);
-            slot.extend_from_slice(&MessageFiles::digest(raw)?);
-            slot
-        }
-    })
 }
 
 #[cfg(test)]
@@ -401,7 +380,7 @@ mod tests {
         assert!(Frame::decode(&frame("file.part", CHUNK + 1024)).is_err());
         assert!(Frame::decode(&frame("send", super::super::FRAME - 64)).is_err());
         assert!(Frame::decode(&frame("file.read", CONTROL)).is_err());
-        assert!(Frame::decode(&frame("event", MESSAGE + 4096)).is_err());
+        assert!(Frame::decode(&frame("info", MESSAGE + 4096)).is_err());
     }
 
     #[test]
@@ -483,42 +462,5 @@ mod tests {
             .unwrap();
         assert!(MessageFiles::verify(&record, &m, d).is_err());
         assert_eq!(fallback_text(1), "Sent a file. Update Mousse to see it.");
-    }
-
-    #[test]
-    fn the_identity_slot_and_digest_cover_the_record_not_its_signature() {
-        assert_eq!(identity_slot(None).unwrap(), vec![0]);
-        let k = key(1);
-        let (signed, _, _) = message(&k, "hi");
-        let record = MessageFiles::for_message(&signed, vec![file("a")], false)
-            .unwrap()
-            .signed_with(&k)
-            .unwrap();
-        let slot = identity_slot(Some(&record)).unwrap();
-        assert_eq!(slot[0], 1);
-        assert_eq!(&slot[1..], &MessageFiles::digest(&record).unwrap());
-        // The same record under another signature: the same digest.
-        let env = SignedEnvelope::decode(&record).unwrap();
-        let other = SignedEnvelope::decode(&signed).unwrap().signature;
-        let resigned = SignedEnvelope {
-            record: env.record.clone(),
-            signature: other,
-        }
-        .encode();
-        assert_ne!(resigned, record);
-        assert_eq!(
-            MessageFiles::digest(&resigned).unwrap(),
-            MessageFiles::digest(&record).unwrap()
-        );
-        // Another file list: another digest.
-        let changed = MessageFiles::for_message(&signed, vec![file("b")], false)
-            .unwrap()
-            .signed_with(&k)
-            .unwrap();
-        assert_ne!(
-            MessageFiles::digest(&changed).unwrap(),
-            MessageFiles::digest(&record).unwrap()
-        );
-        assert!(identity_slot(Some(b"not a record")).is_err());
     }
 }

@@ -1,102 +1,131 @@
-//! Member-scoped synced read positions. Created lazily so existing Groups
-//! need no migration, exempt from `read_only` / `max_bytes`, and clamped to
-//! `retention::head` so purged tail messages behave cleanly.
-use crate::{retention, Connection, Id, Principal, Result, Session};
+//! How far each person has read, on all their devices: in a channel's main
+//! list, and in the replies to one message. Exempt from `read_only` and
+//! `max_bytes`, never bumps the Group's revision.
+//!
+//! The same row says from which reply on they follow the others, so that
+//! those count as unread for them: they wrote the message, wrote there, or
+//! were named there. That says nothing about what they read.
+use crate::{
+    current::{counter, integer},
+    retention, stream, unread, Connection, Id, Principal, Result, Session,
+};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use spaces_core::Error::Denied;
+use spaces_core::{wire::messages::Place, Error::Denied};
 
-fn has_table(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='member_reads')",
-        [],
-        |r| r.get(0),
-    )?)
+/// How a list is stored: the message replied to, empty for the main list.
+pub(crate) fn list(parent: &Option<Id>) -> &[u8] {
+    parent.as_ref().map_or(&[], |id| id)
 }
 
-fn ensure_table(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS member_reads (
-            member_id BLOB NOT NULL REFERENCES members(id),
-            channel_id BLOB NOT NULL REFERENCES channels(id),
-            seq INTEGER NOT NULL CHECK(seq >= 0),
-            PRIMARY KEY(member_id, channel_id)
-        ) STRICT;",
+/// The last number `member` read in a list. `None`: nothing yet.
+pub(crate) fn place(
+    db: &Connection,
+    member: Id,
+    channel: Id,
+    parent: Option<Id>,
+) -> Result<Option<u64>> {
+    db.prepare_cached(
+        "SELECT seq FROM read_places WHERE channel=? AND parent=? AND member=? AND seq>0",
+    )?
+    .query_row(params![channel, list(&parent), member], |r| r.get(0))
+    .optional()?
+    .map(counter)
+    .transpose()
+}
+
+/// A person follows the replies to `parent` from the reply `seq` on.
+pub(crate) fn follow(db: &Connection, member: Id, channel: Id, parent: Id, seq: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO read_places(member,channel,parent,seq,follows)
+         SELECT id,?2,?3,0,?4-1 FROM members WHERE id=?1 AND active
+         ON CONFLICT(channel,parent,member) DO UPDATE
+            SET follows=excluded.follows WHERE follows IS NULL",
+        params![member, channel, parent, seq],
     )?;
     Ok(())
 }
 
-/// Read the member's highest recorded read sequence for `channel`, if any.
-/// Never creates the table on read.
-pub(crate) fn read_seq(db: &Connection, member_id: Id, channel: Id) -> Result<Option<u64>> {
-    if !has_table(db)? {
-        return Ok(None);
-    }
-    let val: Option<i64> = db
-        .query_row(
-            "SELECT seq FROM member_reads WHERE member_id=? AND channel_id=?",
-            params![member_id, channel],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(val.and_then(|v| u64::try_from(v).ok()))
-}
-
-/// Remove synced read positions for one departed member, or all members on delete.
-pub(crate) fn clear(db: &Connection, member_id: Option<Id>) -> Result<()> {
-    if !has_table(db)? {
-        return Ok(());
-    }
-    match member_id {
-        Some(id) => {
-            db.execute("DELETE FROM member_reads WHERE member_id=?", [id])?;
-        }
-        None => {
-            db.execute("DELETE FROM member_reads", [])?;
-        }
-    }
+/// Forget the places of one departed member, or all of a deleted Group.
+pub(crate) fn clear(db: &Connection, member: Option<Id>) -> Result<()> {
+    match member {
+        Some(id) => db.execute("DELETE FROM read_places WHERE member=?", [id])?,
+        None => db.execute("DELETE FROM read_places", [])?,
+    };
     Ok(())
 }
 
+/// Forget the places in replies that all expire with the messages of
+/// `channel` up to `seq`. Call it before those are deleted.
+pub(crate) fn expire(db: &Connection, channel: Id, seq: i64) -> Result<()> {
+    db.execute(
+        "DELETE FROM read_places WHERE channel=?1
+         AND parent IN (SELECT parent FROM messages
+            WHERE channel=?1 AND seq<=?2 AND parent IS NOT NULL)
+         AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.parent=read_places.parent AND m.seq>?2)",
+        params![channel, seq],
+    )?;
+    Ok(())
+}
+
+/// Where a person's place in a list is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadPlace {
+    pub member: Id,
+    pub seq: u64,
+    /// Still unread there. `None`: replies that don't count for them.
+    pub unread: Option<u64>,
+    /// Where the channel is with all of this in it.
+    pub here: Place,
+}
+
 impl Session<'_> {
-    /// Monotonically advance the caller member's synced read position in
-    /// `channel`, clamped to `retention::head`. Never bumps `space.revision`
-    /// and is exempt from `read_only` / `max_bytes`.
-    pub fn advance_read(&self, channel: Id, seq: u64) -> Result<(Id, u64)> {
+    /// Move the caller's place in the main list of `channel`, or in the
+    /// replies to `parent`, forward to `seq`, at most to the newest there.
+    pub fn advance_read(&self, channel: Id, parent: Option<Id>, seq: u64) -> Result<ReadPlace> {
         self.transaction(TransactionBehavior::Immediate, |db, actor| {
-            let Principal::Person { id: member_id, .. } = actor else {
+            let Principal::Person { id: member, .. } = actor else {
                 return Err(Denied.into());
             };
             actor.channel(db, channel)?;
-            ensure_table(db)?;
-            let head =
-                u64::try_from(retention::head(db, channel)?).map_err(|_| crate::Error::Invalid)?;
-            let clamped = seq.min(head);
-            db.execute(
-                "INSERT INTO member_reads(member_id, channel_id, seq) VALUES(?,?,?)
-                 ON CONFLICT(member_id, channel_id) DO UPDATE SET seq=max(seq, excluded.seq)",
-                params![member_id, channel, clamped as i64],
-            )?;
-            let updated: i64 = db.query_row(
-                "SELECT seq FROM member_reads WHERE member_id=? AND channel_id=?",
-                params![member_id, channel],
-                |r| r.get(0),
-            )?;
-            Ok((member_id, u64::try_from(updated).unwrap_or(clamped)))
+            let head = match parent {
+                None => retention::head(db, channel)?,
+                Some(parent) => db.query_row(
+                    "SELECT coalesce(max(seq),0) FROM messages WHERE parent=? AND +channel=?",
+                    [parent, channel],
+                    |r| r.get(0),
+                )?,
+            };
+            let at = place(db, member, channel, parent)?.unwrap_or(0);
+            let seq = seq.min(counter(head)?).max(at);
+            if seq > at {
+                // A new row: its number says that this move is the newest.
+                db.execute(
+                    "INSERT OR REPLACE INTO read_places(member,channel,parent,seq,follows)
+                     VALUES(?1,?2,?3,?4,(SELECT follows FROM read_places
+                        WHERE channel=?2 AND parent=?3 AND member=?1))",
+                    params![member, channel, list(&parent), integer(seq)?],
+                )?;
+            }
+            let floor = retention::floor(db, channel, retention::now())?;
+            Ok(ReadPlace {
+                member,
+                seq,
+                here: stream::here(db, channel, 0)?,
+                unread: match parent {
+                    None => Some(unread::main(db, member, channel, seq.max(floor))?),
+                    Some(parent) => unread::replies(db, member, channel, parent, floor)?,
+                },
+            })
         })
     }
 
-    /// Read the caller member's synced read positions for `channels`.
-    pub fn read_positions(&self, channels: &[Id]) -> Result<(Option<Id>, Vec<u64>)> {
-        self.transaction(TransactionBehavior::Deferred, |db, actor| {
-            let Principal::Person { id: member_id, .. } = actor else {
-                return Ok((None, vec![0; channels.len()]));
-            };
-            let mut out = Vec::with_capacity(channels.len());
-            for &ch in channels {
-                actor.channel(db, ch)?;
-                out.push(read_seq(db, member_id, ch)?.unwrap_or(0));
-            }
-            Ok((Some(member_id), out))
+    /// The person of this session; `None` for a bot.
+    pub fn person(&self) -> Result<Option<Id>> {
+        self.transaction(TransactionBehavior::Deferred, |_, actor| {
+            Ok(match actor {
+                Principal::Person { id, .. } => Some(id),
+                Principal::Bot(_) => None,
+            })
         })
     }
 }
@@ -145,25 +174,26 @@ mod tests {
 
         // Advance past head clamps to 2 and does not bump revision.
         let rev_before = s_owner.view().unwrap().revision;
-        let (_, r1) = s_owner.advance_read(g.general, 99).unwrap();
-        assert_eq!(r1, 2);
+        assert_eq!(s_owner.advance_read(g.general, None, 99).unwrap().seq, 2);
         // Going backwards is ignored (monotonic).
-        let (_, r2) = s_owner.advance_read(g.general, 1).unwrap();
-        assert_eq!(r2, 2);
+        assert_eq!(s_owner.advance_read(g.general, None, 1).unwrap().seq, 2);
         assert_eq!(s_owner.view().unwrap().revision, rev_before);
 
         // Does not leak to Bob.
-        assert_eq!(s_bob.read_positions(&[g.general]).unwrap().1, vec![0]);
+        assert_eq!(
+            s_bob.channel_info(g.general).unwrap().summary.max_read,
+            None
+        );
 
-        // Advance Bob then remove Bob -> clears Bob's member_reads row.
-        assert_eq!(s_bob.advance_read(g.general, 1).unwrap().1, 1);
+        // Advance Bob then remove Bob -> clears Bob's place.
+        assert_eq!(s_bob.advance_read(g.general, None, 1).unwrap().seq, 1);
         s_owner
             .apply([3; 16], 2, Command::RemoveMember(bob_id))
             .unwrap();
         let db = service.database(g.group).unwrap();
         let left: i64 = db
             .query_row(
-                "SELECT count(*) FROM member_reads WHERE member_id=?",
+                "SELECT count(*) FROM read_places WHERE member=?",
                 [bob_id],
                 |r| r.get(0),
             )

@@ -152,6 +152,8 @@ impl Session<'_> {
                     crate::rights::personal(db, *bot)?
                         && crate::rights::may_edit(db, *bot, id, false)?
                 }
+                // Always the signer's own.
+                SetPicture(_) => true,
             };
             if !authorized {
                 return Err(Denied.into());
@@ -377,6 +379,7 @@ impl Session<'_> {
                     crate::approvals::forget_member(db, target)?;
                     crate::owner::forget_member(db, target)?;
                     crate::account::forget_member(db, target)?;
+                    crate::pictures::forget(db, target)?;
                     target
                 }
                 WithdrawPersonalBot(bot) => {
@@ -547,6 +550,10 @@ impl Session<'_> {
                     successor
                 }
                 DeleteGroup => {
+                    if let crate::Source::Local(store) = &self.source {
+                        let file = crate::files::space(&store.spaces, self.group);
+                        crate::before::remove(&file)?;
+                    }
                     crate::departure::record(db, self.key, op)?;
                     // Keep the structural owner row; with every device revoked
                     // no session can authenticate or continue.
@@ -554,6 +561,8 @@ impl Session<'_> {
                         "DELETE FROM messages;
                          DELETE FROM channel_members;
                          DELETE FROM channel_bots;
+                         DELETE FROM bot_receipts;
+                         DELETE FROM member_pictures;
                          UPDATE invites SET closed=1;
                          UPDATE bots SET enabled=0;
                          UPDATE devices SET revoked=1;
@@ -561,11 +570,8 @@ impl Session<'_> {
                     )?;
                     pending_table(db)?;
                     db.execute("DELETE FROM pending_bots", [])?;
-                    // Bot reply receipts count toward usage; the replies are gone.
-                    crate::bots::forget_receipts(db)?;
                     // Uploads not yet sent; attached files went with their messages.
                     crate::message_files::forget(db)?;
-                    crate::message_body::forget(db)?;
                     // A hosted roster lists no one, not even the structural
                     // owner row; its delete trigger bumps the roster sequence.
                     let tracked: bool = db.query_row(
@@ -580,6 +586,10 @@ impl Session<'_> {
                     crate::read_state::clear(db, None)?;
                     crate::account::forget_all(db)?;
                     self.group
+                }
+                SetPicture(picture) => {
+                    crate::pictures::set(db, id, picture)?;
+                    id
                 }
                 SetRetention { days, now } => {
                     crate::retention::set(db, days, now)?;

@@ -1,13 +1,18 @@
-//! A registered bot's connection: its channels, mentions of it and replies.
+//! A registered bot's connection: its channels, who asks it, and its replies.
 use crate::{
-    decode_history, history_request, outline, random, transport::Transport, Ack, Draft, Endpoint,
-    Error, History, InFlight, Outline, Result, Row,
+    messages::{self, Page, Post},
+    outline, random,
+    transport::Transport,
+    Ack, Draft, Endpoint, Error, InFlight, Outline, Result,
 };
 use mousse_net_core::identity::SoftwareKey;
 use spaces_core::{
     wire::{
+        bots::{self, Ask, Asked, Feed, Place, Reply},
         bytes, count,
-        directory::{ChannelSummary, Item, Page, PAGE_LIMIT},
+        directory::{self, ChannelSummary, Item, PAGE_LIMIT},
+        ensure, flag,
+        messages::List,
         pack, Fields, Login, Message,
         Value::*,
     },
@@ -37,32 +42,45 @@ pub struct BotClient<'a> {
     server: PublicKey,
 }
 
-/// A mention of this bot. Pass `cursor` back to read later ones.
+/// A question to this bot. Pass `cursor` back to read later ones.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Mention {
     pub cursor: u64,
-    pub row: Row,
-    /// From a server with roles: whether its author may ask this bot now.
-    /// For a bot's mention: whether its root's author and the calling bot's
-    /// owner both may.
-    pub allowed: Option<bool>,
-    /// Set for a mention in another bot's reply
-    /// ([`BotClient::mentions_with`]).
-    pub ask: Option<Ask>,
+    /// The question as it stands now.
+    pub post: Post,
+    /// Whether everybody who asks may ask this bot now.
+    pub allowed: bool,
+    /// The bot replied to it already.
+    pub answered: bool,
+    /// For another bot's question, the person's message the chain began with.
+    pub root: Option<Post>,
 }
 
-/// Where a bot's mention of this bot comes from.
-pub struct Ask {
-    /// The bot whose reply mentions this one.
-    pub caller: Id,
-    /// The person's message the chain started from, verified: in this
-    /// Group and channel, signed, and not a bot's.
-    pub root: Message,
+impl Mention {
+    /// The version of the words this bot must not have missed: a person's.
+    /// What a bot wrote never changes.
+    pub fn version(&self) -> Option<Id> {
+        self.root.as_ref().unwrap_or(&self.post).version()
+    }
 }
 
-/// One page of mentions and the newest mention cursor in the Group.
+/// One page of mentions, and where the Group's list of them is now.
 pub struct Mentions {
     pub rows: Vec<Mention>,
-    pub head: u64,
+    pub head: Place,
+    /// The server was restored from a copy that is older than the place asked
+    /// for. The numbers go on where that copy ends.
+    pub reset: bool,
+}
+
+impl Mentions {
+    /// Where to go on once `mention` is handled.
+    pub fn place(&self, mention: &Mention) -> Place {
+        Place {
+            cursor: mention.cursor,
+            runs: self.head.runs.clone(),
+        }
+    }
 }
 
 /// What happened to a reply whose acknowledgement was lost.
@@ -122,6 +140,10 @@ impl Endpoint {
         if f.text(7)? != "bot" {
             return Err(Error::Invalid);
         }
+        // An older server would take an answer to words that changed.
+        if !transport.server_changes {
+            return Err(Error::ServerUpdateRequired);
+        }
         let client = BotClient {
             transport,
             key,
@@ -133,6 +155,15 @@ impl Endpoint {
         count(&mut f, 6)?;
         f.finish()?;
         Ok(client)
+    }
+}
+
+impl messages::Reader for BotClient<'_> {
+    fn group(&self) -> Id {
+        self.group
+    }
+    async fn ask(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
+        self.transport.exchange(kind, body, "ok").await
     }
 }
 
@@ -170,7 +201,7 @@ impl BotClient<'_> {
         &mut self,
         after: Option<Id>,
         limit: u64,
-    ) -> Result<Page<ChannelSummary>> {
+    ) -> Result<directory::Page<ChannelSummary>> {
         if !(1..=PAGE_LIMIT).contains(&limit) {
             return Err(Error::Limit);
         }
@@ -179,167 +210,115 @@ impl BotClient<'_> {
             .transport
             .exchange(list.verb(), list.request(after, limit), "ok")
             .await?;
-        Ok(Page::decode(f, after, limit)?)
+        Ok(directory::Page::decode(f, after, limit)?)
     }
 
-    pub async fn history(&mut self, channel: Id, before: Option<u64>) -> Result<History> {
-        let f = self
-            .transport
-            .exchange("history", history_request(channel, before), "ok")
-            .await?;
-        let files = self.transport.server_files;
-        decode_history(f, self.group, channel, before, files)
+    /// A page of a list of messages.
+    pub async fn history(&mut self, ask: &List) -> Result<Page> {
+        messages::page(self, ask).await
     }
 
-    /// The newest mention cursor. A runner starting for the first time reads
-    /// it before anything else, persists it, and invokes only on mentions
+    /// Where the list of mentions is now. A runner starting for the first time
+    /// reads it before anything else, persists it, and invokes only on mentions
     /// after it. Earlier mentions are catch-up context, never invocations.
-    pub async fn mention_head(&mut self) -> Result<u64> {
-        Ok(self.mentions(Some(spaces_core::wire::MAX)).await?.head)
+    pub async fn mention_head(&mut self) -> Result<Place> {
+        Ok(self.feed(Place::default(), None, 0, false).await?.head)
     }
 
-    /// People's mentions of this bot after `after`, oldest first. A bot's
-    /// mention never appears here ([`Self::mentions_with`] reads those).
+    async fn feed(
+        &mut self,
+        after: Place,
+        start: Option<Place>,
+        limit: u64,
+        bots: bool,
+    ) -> Result<Feed> {
+        let ask = Ask {
+            after,
+            limit,
+            bots,
+            start,
+        };
+        let feed = self.transport.exchange(bots::FEED, ask.encode(), "ok");
+        Ok(Feed::decode(feed.await?, &ask)?)
+    }
+
+    /// Who asks this bot after the place `after`, oldest first: people, and
+    /// with `bots` other bots too, each with the person's message its chain
+    /// began with.
     ///
-    /// Runners invoke only on live mentions: after the head they recorded at
-    /// first start, and from senders they have authorized locally. The feed
-    /// is replayable: the same mention comes back for any earlier cursor,
-    /// including after a reconnect. Persist the last handled cursor and
-    /// dedupe by cursor and message ID before invoking, so one mention never
-    /// runs twice.
-    pub async fn mentions(&mut self, after: Option<u64>) -> Result<Mentions> {
-        self.mentions_with(after, false).await
-    }
-
-    /// Whether [`Self::mentions_with`] can return bots' mentions: the server
-    /// echoed `bot-asks-v1`.
-    pub fn bot_asks(&self) -> bool {
-        self.transport.server_bot_asks
-    }
-
-    /// [`Self::mentions`], and with `bots`, on a server that has them
-    /// ([`Self::bot_asks`]), also other bots' mentions of this bot, each with
-    /// the person's message it descends from ([`Ask`]). Elsewhere it reads
-    /// people's mentions only.
-    pub async fn mentions_with(&mut self, after: Option<u64>, bots: bool) -> Result<Mentions> {
-        let bots = bots && self.transport.server_bot_asks;
-        let mut body = vec![(2, Uint(12))];
-        if let Some(cursor) = after {
-            body.push((1, Uint(cursor)))
-        }
-        if bots {
-            body.push((3, Uint(1)));
-        }
-        let mut f = self
-            .transport
-            .exchange("mentions", pack(body), "ok")
-            .await?;
-        let data = f.array(1)?;
-        let head = count(&mut f, 3)?;
-        if data.len() > 12 {
-            return Err(Error::Invalid);
-        }
-        let mut last = after.unwrap_or(0);
-        let mut out = Vec::with_capacity(data.len());
-        for item in data {
-            let mut row = Fields::from_value(item)?;
-            let cursor = count(&mut row, 1)?;
-            let channel: Id = row.fixed(2)?;
-            let seq = count(&mut row, 3)?;
-            let committed = count(&mut row, 4)?;
-            let signed = row.bytes(5)?;
-            let allowed = match row.optional(7) {
+    /// Runners invoke only on live mentions: after `start`, the head they
+    /// recorded at first start, and from senders they have authorized locally.
+    /// A server that was restored from a copy finds both in its own list. The
+    /// feed is replayable: the same mention comes back for any earlier place,
+    /// including after a reconnect, always with the words of now, until its
+    /// message is removed or no longer names this bot. Persist the place of
+    /// the last handled one ([`Mentions::place`]).
+    pub async fn mentions(
+        &mut self,
+        after: impl Into<Place>,
+        start: Option<Place>,
+        bots: bool,
+    ) -> Result<Mentions> {
+        let feed = self.feed(after.into(), start, bots::MOST, bots).await?;
+        let mut rows = Vec::with_capacity(feed.rows.len());
+        for row in feed.rows {
+            let root = match row.root {
                 None => None,
-                Some(Uint(n)) if n <= 1 => Some(n == 1),
-                Some(_) => return Err(Error::Invalid),
-            };
-            let extension = crate::optional_bytes(&mut row, 8)?;
-            let (message, meta, extension) =
-                crate::verified_extended(&signed, Some(row.bytes(6)?), extension)?;
-            let root = match row.optional(9) {
-                None => None,
-                Some(value) if bots => {
-                    let mut f = Fields::from_value(value)?;
-                    let (root, root_meta, _) =
-                        crate::verified_extended(&f.bytes(1)?, Some(f.bytes(2)?), None)?;
-                    f.finish()?;
-                    Some((root, root_meta))
+                Some(id) => {
+                    let (_, mut found) = messages::by_id(self, row.channel, &[id]).await?;
+                    match found.pop() {
+                        Some(root) if root.said.is_ok() => Some(root),
+                        // It went since the feed was read, and the question
+                        // with it.
+                        _ => continue,
+                    }
                 }
-                Some(_) => return Err(Error::Invalid),
             };
-            // The mention's file record (`files-v1`), read with `file_read`.
-            let record = match (self.transport.server_files, row.optional(10)) {
-                (_, None) => None,
-                (true, Some(Bytes(raw))) => Some(raw),
-                _ => return Err(Error::Invalid),
-            };
-            let files = crate::files::verified_files(&signed, record)?;
-            // A long message's body record (`parts-v1`), read with `long_text`.
-            let body = crate::body::verified_body(&signed, crate::optional_bytes(&mut row, 11)?)?;
-            row.finish()?;
-            // Named in the annotation or the extension.
-            let named = meta.as_ref().is_some_and(|m| {
-                spaces_core::wire::mentions::merged(m, extension.as_ref()).contains(&self.bot)
-            });
-            let by = meta.as_ref().and_then(|m| m.bot);
-            let ask = match (by, root) {
-                (None, None) => None,
-                // A bot's mention descends from a person's message in this
-                // channel, and a bot never invokes itself.
-                (Some(caller), Some((root, root_meta)))
-                    if caller != self.bot
-                        && root.group == self.group
-                        && root.channel == channel
-                        && root.id != message.id
-                        && root_meta.as_ref().is_some_and(|m| m.bot.is_none()) =>
-                {
-                    Some(Ask { caller, root })
-                }
-                _ => return Err(Error::Invalid),
-            };
-            if cursor <= last
-                || seq == 0
-                || message.group != self.group
-                || message.channel != channel
-                || !named
-            {
-                return Err(Error::Invalid);
-            }
-            if cursor > head {
-                return Err(Error::Invalid);
-            }
-            last = cursor;
-            out.push(Mention {
-                cursor,
-                allowed,
-                ask,
-                row: Row {
-                    message,
-                    meta,
-                    extension,
-                    files,
-                    body,
-                    seq,
-                    committed,
-                },
-            });
+            rows.push(self.mention(row, root)?);
         }
-        Ok(Mentions { rows: out, head })
+        Ok(Mentions {
+            rows,
+            head: feed.head,
+            reset: feed.reset,
+        })
     }
 
-    /// The whole long body (`parts-v1`) of a message this bot read, in a
-    /// mention or its history, checked against its record and lead-in.
-    pub async fn long_text(&mut self, row: &Row) -> Result<String> {
-        if row.body.is_some() && !(self.transport.server_parts && self.transport.server_files) {
-            return Err(Error::UpdateRequired);
-        }
-        crate::body::read_long(&mut self.transport, row).await
+    fn mention(&self, row: Asked, root: Option<Post>) -> Result<Mention> {
+        let post = Post::verify(self.group, row.channel, row.question)?;
+        let named = post.said.as_ref().is_ok_and(|s| s.bots.contains(&self.bot));
+        // A bot's question comes from a person's message in this channel, and
+        // a bot never asks itself.
+        let caller = post.wrote.bot;
+        ensure(
+            named
+                && caller.is_some() == root.is_some()
+                && caller != Some(self.bot)
+                && root.as_ref().is_none_or(|r| r.wrote.bot.is_none()),
+        )?;
+        Ok(Mention {
+            cursor: row.cursor,
+            post,
+            allowed: row.allowed,
+            answered: row.answered,
+            root,
+        })
     }
 
-    /// Sign a reply as this bot. On a server with [`Self::bot_asks`], each
-    /// bot it names is invoked once under the person's message the answered
-    /// mention descends from; elsewhere its mentions are only kept.
-    pub fn prepare_reply(&self, channel: Id, text: &str, mut mentions: Vec<Id>) -> Result<Draft> {
+    /// The words of a message that are too long to come with it.
+    pub async fn long_words(&mut self, post: &Post) -> Result<String> {
+        messages::words(&mut self.transport, post).await
+    }
+
+    /// Sign a reply as this bot, under the message `parent` if it was asked
+    /// there. Each bot it names is asked once under the person's message the
+    /// chain began with.
+    pub fn prepare_reply(
+        &self,
+        channel: Id,
+        text: &str,
+        mut mentions: Vec<Id>,
+        parent: Option<Id>,
+    ) -> Result<Draft> {
         mentions.sort_unstable();
         mentions.dedup();
         let key = self.key.as_ref();
@@ -353,10 +332,16 @@ impl BotClient<'_> {
             text: text.into(),
         };
         let signed = message.signed(key)?;
-        Draft::sign(self.server, message, signed, mentions, Some(self.bot), key)
+        Draft::sign(self.server, message, signed, mentions, Some(self.bot), key)?.within(
+            parent,
+            false,
+            vec![],
+            None,
+            key,
+        )
     }
 
-    fn check(&self, draft: &Draft) -> Result<()> {
+    fn own(&self, draft: &Draft) -> Result<()> {
         let m = &draft.message;
         if draft.server != self.server
             || m.group != self.group
@@ -366,19 +351,6 @@ impl BotClient<'_> {
             return Err(Error::Denied);
         }
         Ok(())
-    }
-
-    /// Recover a reply this bot prepared, from its private record
-    /// ([`Draft::record`]), to read its status or send it again. The record
-    /// must be this bot's, for the same channel and text.
-    pub fn restore_reply(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
-        let (server, signed, meta, extension) = crate::decode_record(record, crate::RECORD)?;
-        let draft = Draft::open(server, signed, meta, extension)?;
-        self.check(&draft)?;
-        if draft.message.channel != channel || draft.message.text != text {
-            return Err(Error::Conflict);
-        }
-        Ok(draft)
     }
 
     /// A reply this bot prepared again, from its [`Outline`] and its text.
@@ -398,36 +370,13 @@ impl BotClient<'_> {
         )
     }
 
-    /// Send a reply. If the acknowledgement is lost, reconnect with `open_bot`
-    /// and call `reply_status` before sending the same draft again.
-    pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
-        self.transmit_reply(draft, None).await
-    }
-
-    /// Send a reply naming the mention it answers. A server with roles
-    /// commits it only if that mention's author may ask this bot now.
-    pub async fn transmit_reply(
-        &mut self,
-        draft: &Draft,
-        reply_to: Option<Id>,
-    ) -> Result<InFlight<'_>> {
-        self.transmit_authorized(draft, reply_to, None, None).await
-    }
-
-    /// Send a reply naming the mention it answers, with the bot owner's
-    /// answer authorization (`spaces_core::wire::answer`, PENDING REVIEW),
-    /// which a personal bot's reply needs: send field 4. With `expected`
-    /// (send field 9) it commits only while the Group is at that revision,
-    /// else `Stale`; `Unsupported`, with nothing sent, where the server did
-    /// not echo `guarded-send-v1`.
-    pub async fn transmit_authorized(
-        &mut self,
-        draft: &Draft,
-        reply_to: Option<Id>,
-        authorization: Option<&[u8]>,
-        expected: Option<u64>,
-    ) -> Result<InFlight<'_>> {
-        let body = self.reply_body(draft, reply_to, authorization, expected)?;
+    /// Send a reply to the question `to` names. If the acknowledgement is
+    /// lost, reconnect with `open_bot` and call `reply_status` before sending
+    /// the same draft again. Where `to` names a revision, `Stale` when the
+    /// Group is at another, and `Unsupported`, with nothing sent, where the
+    /// server did not echo `guarded-send-v1`.
+    pub async fn transmit(&mut self, draft: &Draft, to: &Reply) -> Result<InFlight<'_>> {
+        let body = self.reply_body(draft, to)?;
         let request = random()?;
         self.transport.write("send", request, body).await?;
         Ok(InFlight {
@@ -437,78 +386,39 @@ impl BotClient<'_> {
         })
     }
 
-    /// Whether [`Self::transmit_authorized`] would send this reply: every
-    /// check it makes before writing, and nothing sent. `update_required`
-    /// when the reply needs the mentions extension and the server did not
-    /// echo `unbounded-v1`, `limit` when its frame would pass the session's
-    /// `send` bound.
-    pub fn ready_reply(
-        &self,
-        draft: &Draft,
-        reply_to: Option<Id>,
-        authorization: Option<&[u8]>,
-        expected: Option<u64>,
-    ) -> Result<()> {
-        self.reply_body(draft, reply_to, authorization, expected)
-            .map(|_| ())
+    /// Whether [`Self::transmit`] would send this reply: every check it makes
+    /// before writing, and nothing sent. `limit` when its frame would pass
+    /// the session's `send` bound.
+    pub fn ready_reply(&self, draft: &Draft, to: &Reply) -> Result<()> {
+        self.reply_body(draft, to).map(|_| ())
     }
 
-    /// The `send` body of a reply, after every local check.
-    fn reply_body(
-        &self,
-        draft: &Draft,
-        reply_to: Option<Id>,
-        authorization: Option<&[u8]>,
-        expected: Option<u64>,
-    ) -> Result<Vec<u8>> {
-        self.check(draft)?;
-        crate::check_unbounded(&self.transport, draft)?;
-        if authorization.is_some_and(|a| a.len() > spaces_core::wire::answer::MAX) {
-            return Err(Error::Invalid);
-        }
-        // Never sent where it would not be enforced: the reply is not sent.
-        if expected.is_some() && !self.transport.server_guarded {
+    fn reply_body(&self, draft: &Draft, to: &Reply) -> Result<Vec<u8>> {
+        self.own(draft)?;
+        // Never sent where it would not be enforced.
+        if to.expected.is_some() && !self.transport.server_guarded {
             return Err(Error::Unsupported);
         }
-        if expected.is_some_and(|rev| rev > spaces_core::wire::MAX) {
-            return Err(Error::Invalid);
-        }
-        let body = match (reply_to, authorization) {
-            (None, None) if expected.is_none() => draft.send_body(),
-            // An authorization, or a revision, always comes with the mention
-            // the reply answers.
-            (None, _) => return Err(Error::Invalid),
-            (Some(id), authorization) => {
-                // A server without roles would refuse the extra field.
-                if !self.transport.server_roles {
-                    return Err(Error::UpdateRequired);
-                }
-                let mut f = Fields::decode(&draft.send_body())?;
-                let mut fields = vec![(1, bytes(&f.bytes(1)?))];
-                if let Some(Bytes(raw)) = f.optional(2) {
-                    fields.push((2, bytes(&raw)));
-                }
-                fields.push((3, bytes(&id)));
-                if let Some(a) = authorization {
-                    fields.push((4, bytes(a)));
-                }
-                if let Some(Bytes(raw)) = f.optional(5) {
-                    fields.push((5, bytes(&raw)));
-                }
-                if let Some(rev) = expected {
-                    fields.push((9, Uint(rev)));
-                }
-                pack(fields)
-            }
-        };
+        let mut fields = draft.send_fields();
+        fields.extend(to.fields());
+        let body = pack(fields);
         crate::check_send_frame(self.group, &body, false)?;
         Ok(body)
+    }
+
+    /// Ask right before an act outside whether the question still stands as
+    /// this bot read it, and whether it may answer it. The answer to these
+    /// words is taken from here on, also when they change.
+    pub async fn check(&mut self, channel: Id, on: &Reply) -> Result<()> {
+        let body = bots::check(channel, on);
+        let f = self.transport.exchange(bots::CHECK, body, "ok").await?;
+        Ok(f.finish()?)
     }
 
     /// Whether a reply committed, by its message ID. Never sends it. Only
     /// `NotCommitted` allows transmitting the same draft again.
     pub async fn reply_status(&mut self, draft: &Draft) -> Result<ReplyStatus> {
-        self.check(draft)?;
+        self.own(draft)?;
         self.status_of(draft.id()).await
     }
 
@@ -530,7 +440,7 @@ impl BotClient<'_> {
                     seq,
                     committed: count(&mut f, 4)?,
                 };
-                if wire_flag(&mut f)? {
+                if flag(&mut f, 5)? {
                     ReplyStatus::Purged(ack)
                 } else {
                     ReplyStatus::Committed(ack)
@@ -543,10 +453,6 @@ impl BotClient<'_> {
     }
 }
 
-fn wire_flag(f: &mut Fields) -> Result<bool> {
-    Ok(spaces_core::wire::flag(f, 5)?)
-}
-
 impl BotClient<'_> {
     /// Bytes of file `index` of a message that mentions this bot. The server
     /// serves no other message's files to a bot.
@@ -557,9 +463,6 @@ impl BotClient<'_> {
         index: u64,
         offset: u64,
     ) -> Result<crate::FileBytes> {
-        if !self.transport.server_files {
-            return Err(Error::UpdateRequired);
-        }
         let body = crate::files::read_request(channel, message, index, offset);
         let f = self.transport.exchange("file.read", body, "ok").await?;
         crate::files::read_answer(f, offset)

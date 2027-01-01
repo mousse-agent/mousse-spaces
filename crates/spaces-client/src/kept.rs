@@ -9,7 +9,7 @@
 //! sign-in: after a removal the next request is refused.
 use crate::{transport::Transport, Address, Client, Endpoint, Error, Result, SpaceSigner};
 use spaces_core::{
-    wire::{count, pack, Fields, Value::Bytes},
+    wire::{self, count, pack, Fields, Value::Bytes},
     Id, PublicKey,
 };
 use std::{
@@ -305,9 +305,12 @@ fn reads(kind: &str) -> bool {
             | "file.read"
             | "group.info"
             | "group.roster"
-            | "history"
             | "log.head"
             | "log.since"
+            | wire::messages::GET
+            | wire::messages::LIST
+            | wire::messages::REACTIONS
+            | wire::pictures::READ
             | "owner.current"
             | "owner.load"
             | "owner.lookup"
@@ -316,7 +319,6 @@ fn reads(kind: &str) -> bool {
             | "private.find"
             | "private.list"
             | "private.open"
-            | "reactions"
             | "right.read"
             | "role.list"
     )
@@ -386,7 +388,12 @@ impl<'a, K: SpaceSigner + ?Sized> Client<'a, K> {
     pub(crate) async fn sign_in_again(&mut self) -> Result<()> {
         let again = self.again.ok_or(Error::Transport)?;
         self.transport.home = None;
+        let had_all = self.transport.server_changes;
         *self = again.sign_in().await?;
+        // Whoever asks looked at the old one. The server may be older now.
+        if had_all {
+            self.whole_messages()?;
+        }
         Ok(())
     }
 }
@@ -425,6 +432,6 @@ mod tests {
         ] {
             assert!(!super::reads(kind), "{kind}");
         }
-        assert!(super::reads("history"));
+        assert!(super::reads(spaces_core::wire::messages::LIST));
     }
 }

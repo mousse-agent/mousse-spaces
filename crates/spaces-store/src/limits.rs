@@ -1,6 +1,6 @@
 //! Host-only accounting. The host's policy is stored and reported, never
 //! enforced: a Group takes any number of people and bytes, frozen or not.
-//! Reporting counts every row; [`crate::usage`] keeps a running total of them.
+//! Reporting counts every row.
 use crate::{
     exchange::supports_enrollment, view::read_revision, Connection, Error, Id, Result, Service,
 };
@@ -121,8 +121,7 @@ impl GroupLimits {
         self.validate()?;
         match current(tx)? {
             Some(old) if old == self => {
-                ensure_message_sizes(tx)?;
-                return crate::usage::total(tx).map(|_| ());
+                return ensure_message_sizes(tx);
             }
             Some(old) if old.version > self.version => return Err(Stale.into()),
             Some(old) if old.version == self.version => return Err(Conflict.into()),
@@ -153,13 +152,11 @@ impl GroupLimits {
                 self.read_only
             ],
         )?;
-        crate::usage::total(tx)?;
         Ok(())
     }
 }
 
-/// The full count: what usage is by definition. [`crate::usage::total`]
-/// must always equal it.
+/// What a Group holds, counted row by row.
 pub(crate) fn measure(db: &Connection) -> Result<GroupUsage> {
     // Older files only acquire this table on their first approval.
     let tracked: bool = db.query_row(
@@ -172,20 +169,13 @@ pub(crate) fn measure(db: &Connection) -> Result<GroupUsage> {
     } else {
         0
     };
-    Ok(db.query_row(
-        include_str!("usage_v1.sql"),
-        [
-            approvals,
-            crate::bots::usage_bytes(db)?
-                + crate::message_files::usage_bytes(db)?
-                + crate::reactions::usage_bytes(db)?,
-        ],
-        |r| {
+    Ok(
+        db.query_row(include_str!("usage_v1.sql"), [approvals], |r| {
             Ok(GroupUsage {
                 accounting_version: 1,
                 active_people: read_revision(r, 0)?,
                 logical_bytes: read_revision(r, 1)?,
             })
-        },
-    )?)
+        })?,
+    )
 }

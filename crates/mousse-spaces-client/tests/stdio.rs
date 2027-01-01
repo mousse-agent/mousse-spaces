@@ -3,12 +3,17 @@ mod common;
 #[cfg(unix)]
 use common::protect;
 use common::{
-    key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, serve_legacy, serve_relayed,
-    Loopback, Relay,
+    key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, serve_relayed, Loopback, Relay,
 };
 use serde_json::{json, Value};
-use spaces_client::Trust;
-use spaces_core::{wire::Action, Command, Selection};
+use spaces_client::{messages::Text, Trust};
+use spaces_core::{
+    wire::{
+        messages::{At, List},
+        Action,
+    },
+    Command, Selection,
+};
 use spaces_store::Service;
 use std::{
     fs,
@@ -105,7 +110,7 @@ fn framing_and_handshake_fail_closed() {
     p.finish();
     let mut p = Pipe::start(root.path());
     assert_eq!(
-        p.call("hello", &json!({"version":1}))["error"],
+        p.call("hello", &json!({"version":2}))["error"],
         "storage_unavailable"
     );
     p.finish();
@@ -190,13 +195,7 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     };
     provision([0; 32]);
     let mut wrong = Pipe::start(dir);
-    // Version 1 keeps exactly its original five operations.
-    assert_eq!(
-        wrong.call("hello", &json!({"version":1}))["result"],
-        json!({"version":1,"capabilities":[
-            "groups.list","groups.info","groups.channels.info","groups.open","groups.send"
-        ]})
-    );
+    wrong.hello();
     let listed = wrong.call("groups.list", &json!({}));
     assert_eq!(
         listed["result"]["groups"][0]["unreachable"], "trust_failed",
@@ -207,7 +206,7 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     let mut p = Pipe::start(dir);
     p.hello();
     assert_eq!(
-        p.call("hello", &json!({"version":1}))["error"],
+        p.call("hello", &json!({"version":2}))["error"],
         "invalid_request"
     );
     assert_eq!(p.call("groups.unknown", &json!({}))["error"], "unsupported");
@@ -257,7 +256,7 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     request["text"] = json!("first");
     request["mentions"] = json!([]);
     let mut invalid = request.clone();
-    invalid["parentId"] = json!(hex::encode([1; 16]));
+    invalid["replyTo"] = json!(hex::encode([1; 16]));
     assert_eq!(p.call("groups.send", &invalid)["error"], "invalid_request");
     assert_eq!(
         p.call("groups.list", &json!({"cursor":null}))["error"],
@@ -269,9 +268,16 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     p.finish();
 
     let mut observer = e.open(&owner, g.group).await.unwrap();
-    let page = observer.history(shared, None).await.unwrap();
+    let newest = List {
+        channel: shared,
+        parent: None,
+        at: At::Newest,
+        limit: 50,
+    };
+    let page = observer.list(&newest).await.unwrap();
     assert_eq!(page.head, 1);
-    let message = hex::encode(page.rows[0].message.id);
+    let first = &page.posts[0];
+    let message = hex::encode(first.id());
     let mut p = Pipe::start(dir);
     p.hello();
     let mut changed = request.clone();
@@ -292,8 +298,9 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     let opened = p.call("groups.open", &target);
     assert_eq!(
         opened["result"]["messages"],
-        json!([{"messageId":message,"sequence":"1","memberId":hex::encode(guest),"text":"first",
-            "created":page.rows[0].message.created,"committed":page.rows[0].committed}])
+        json!([{"messageId":message,"sequence":"1","clock":"1","memberId":hex::encode(guest),
+            "text":"first","version":"0","created":first.wrote.created,
+            "committed":first.committed}])
     );
     assert_eq!(
         p.call("groups.channels.info", &target)["result"]["unread"],
@@ -316,12 +323,8 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
             .unwrap();
     }
     let mut page = target.clone();
-    page["after"] = json!("0");
-    assert_eq!(p.call("groups.open", &page)["error"], "limit");
     page["after"] = json!("01");
-    assert_eq!(p.call("groups.open", &page)["error"], "invalid_request");
-    page["after"] = json!("1");
-    assert_eq!(p.call("groups.open", &page)["error"], "limit");
+    assert_eq!(p.call("groups.history", &page)["error"], "invalid_request");
     assert_eq!(
         p.call("groups.channels.info", &target)["result"]["unread"],
         12
@@ -338,10 +341,8 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
         p.call("groups.channels.info", &target)["result"]["unread"],
         0
     );
-    page["after"] = json!("6");
-    assert_eq!(p.call("groups.open", &page)["result"], latest["result"]);
     page["after"] = json!("11");
-    let opened = p.call("groups.open", &page);
+    let opened = p.call("groups.history", &page);
     assert_eq!(opened["result"]["messages"][0]["sequence"], "12");
     assert_eq!(opened["result"]["messages"][1]["sequence"], "13");
     observer
@@ -356,7 +357,7 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     }
     assert_eq!(p.call("groups.send", &request)["error"], "access_denied");
     assert_eq!(p.call("groups.send", &moved)["error"], "access_denied");
-    assert_eq!(observer.history(shared, None).await.unwrap().head, 13);
+    assert_eq!(observer.list(&newest).await.unwrap().head, 13);
     p.1 = 0;
     p.write("groups.list", &json!({}));
     p.finish();
@@ -1613,31 +1614,29 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
         "groups.watch",
         &json!({"groupId":jo_handle,"channelIds":[general]}),
     );
+    let channels = &jo_watch["result"]["channels"];
+    assert_eq!(
+        channels,
+        &json!([{"channelId":general,"head":"0","place":channels[0]["place"]}])
+    );
     assert_eq!(
         jo_watch["result"],
-        json!({"groupId":jo_handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1"})
+        json!({"groupId":jo_handle,"channels":channels,"revision":"2","watchId":"1"})
     );
     jo.0.stdin.take();
     jo.finish();
 
-    // Version 1 never sees the op or an event.
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let watch = json!({"groupId":handle,"channelIds":[general]});
-    assert_eq!(v1.call("groups.watch", &watch)["error"], "unsupported");
-    v1.0.stdin.take();
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watch = json!({"groupId":handle,"channelIds":[general]});
     let started = p.call("groups.watch", &watch);
     // The owner's first list sent the Group's local genesis, so the server
     // offers private conversations to this watch.
     assert_eq!(
         started["result"],
-        json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}],
-            "private":true,"watchId":"1"})
+        json!({"groupId":handle,"channels":started["result"]["channels"],
+            "revision":"2","private":true,"watchId":"1"})
     );
     // A message from another session arrives unsolicited.
     let owner = key(3);
@@ -1654,7 +1653,8 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     assert_eq!(
         event,
         json!({"ev":"groups.changed","groupId":handle,"channelId":general,
-            "reason":"message","head":"1","watchId":"1"})
+            "reason":"messages","place":event["place"],"clock":"1",
+            "messages":event["messages"],"watchId":"1"})
     );
     // Requests still work alongside the watch.
     assert!(p.call("groups.info", &json!({"groupId":handle}))["result"].is_object());
@@ -1795,9 +1795,7 @@ async fn watch_events_start_strictly_after_the_acknowledged_heads() {
     let busy = hex::encode(ids[0]);
     let watch =
         json!({"groupId":handle,"channelIds":ids.iter().map(hex::encode).collect::<Vec<_>>()});
-    // A fixed number of posts, never racing the watch: five before it
-    // starts, three once it has answered, so all that is read after the
-    // acknowledged head fits one page.
+    // Five before the watch starts, three once it has answered.
     let post = |n: usize| {
         let e = e.clone();
         let ids = ids.clone();
@@ -1825,35 +1823,14 @@ async fn watch_events_start_strictly_after_the_acknowledged_heads() {
         .unwrap();
     assert_eq!(acked, 5, "{ack}");
     post(3).await;
-    let first = tokio::task::block_in_place(|| loop {
-        let frame = p.next_frame();
-        if frame["channelId"] == busy {
-            break frame;
-        }
-    });
-    let head: u64 = first["head"].as_str().unwrap().parse().unwrap();
-    // Notices that wait for the parent are merged to the newest head, so the
-    // first one can be further on. Nothing is skipped: what is read after the
-    // acknowledged head starts right there.
-    assert!(
-        head > acked,
-        "first event {head} after acknowledged head {acked}"
-    );
-    p.write(
-        "groups.open",
-        &json!({"groupId":handle,"channelId":busy,"after":acked.to_string()}),
-    );
-    let page = tokio::task::block_in_place(|| loop {
-        let frame = p.next_frame();
-        if frame.get("re").is_some() {
-            break frame;
-        }
-    });
-    assert_eq!(
-        page["result"]["messages"][0]["sequence"],
-        json!((acked + 1).to_string()),
-        "{page}"
-    );
+    let mut told = Vec::new();
+    while told.len() < 3 {
+        let event = tokio::task::block_in_place(|| p.next_frame());
+        assert_eq!(event["channelId"], busy, "{event}");
+        let messages = event["messages"].as_array().unwrap().iter();
+        told.extend(messages.map(|m| m["sequence"].clone()));
+    }
+    assert_eq!(told, ["6", "7", "8"]);
     p.0.stdin.take();
     let _ = p.0.wait();
     stop.send(()).unwrap();
@@ -2054,7 +2031,7 @@ async fn an_out_of_range_test_delay_is_ignored() {
     let _ = p.0.wait();
     let data = data.expect("the out-of-range delay was applied");
     let event: Value = serde_json::from_slice(&data[1..]).unwrap();
-    assert_eq!(event["reason"], "message");
+    assert_eq!(event["reason"], "messages");
     drop(writer);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -2068,16 +2045,10 @@ async fn unwatch_ends_the_watch_and_frees_its_slot() {
     protect(dir, 0o700);
     let (e, stop, task, group, ids) = one_group(dir, 1).await;
 
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let unwatch = json!({"groupId":handle});
-    assert_eq!(v1.call("groups.unwatch", &unwatch)["error"], "unsupported");
-    v1.0.stdin.take();
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let unwatch = json!({"groupId":handle});
     // Nothing to end yet.
     assert_eq!(
         p.call("groups.unwatch", &unwatch)["result"],
@@ -2174,14 +2145,6 @@ async fn a_member_registers_lists_and_removes_its_own_bot() {
     protect(dir, 0o700);
     let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
 
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let list = json!({"groupId":handle});
-    assert_eq!(v1.call("groups.bots.list", &list)["error"], "unsupported");
-    v1.0.stdin.take();
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     let hello = p.call("hello", &json!({"version":2}))["result"].clone();
     for op in [
@@ -2198,6 +2161,8 @@ async fn a_member_registers_lists_and_removes_its_own_bot() {
             "{op}"
         );
     }
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let list = json!({"groupId":handle});
     let info = p.call("groups.info", &list)["result"].clone();
     let me = info["myMemberId"].clone();
     let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
@@ -2381,24 +2346,9 @@ async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
     let (e, stop, task, group, ids) = one_group(dir, 1).await;
     let general = hex::encode(ids[0]);
 
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    for op in [
-        "groups.bots.mentions",
-        "groups.bots.reply",
-        "groups.bots.reply.status",
-    ] {
-        assert_eq!(
-            v1.call(op, &json!({"groupId":handle}))["error"],
-            "unsupported"
-        );
-    }
-    v1.0.stdin.take();
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
     let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
     let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
         "name":"Helper"});
@@ -2464,7 +2414,7 @@ async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
         live["mentions"]
     );
     let mut after = feed.clone();
-    after["after"] = rows[0]["cursor"].clone();
+    after["after"] = rows[0]["place"].clone();
     assert_eq!(
         p.call("groups.bots.mentions", &after)["result"]["mentions"],
         json!([])
@@ -2472,7 +2422,7 @@ async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
 
     // A reply is journaled under its opId: a retry reads its status and never sends twice.
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
-        "text":"On it","replyTo":hex::encode(ask.id())});
+        "text":"On it","replyTo":hex::encode(ask.id()),"version":"0"});
     let sent = p.call("groups.bots.reply", &reply)["result"].clone();
     assert_eq!(sent["messageId"].as_str().unwrap().len(), 32);
     assert_eq!(p.call("groups.bots.reply", &reply)["result"], sent);
@@ -2519,6 +2469,232 @@ async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
     task.await.unwrap().unwrap();
 }
 
+/// The question changes while the bot works: its desktop hears so, nothing of
+/// the draft is kept, and the row it reads again has the words, and the
+/// version to answer, of now. A bot asked in replies answers there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bots_desktop_answers_the_words_that_stand() {
+    use spaces_client::messages::Outcome;
+    use spaces_core::wire::change::{State, Words};
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    answer_everyone(&mut p, &handle, &bot);
+    let (owner, channel) = (key(3), ids[0]);
+    let mut writer = e.open(&owner, group).await.unwrap();
+    let me = writer.member();
+    let topic = writer.prepare(channel, "The poster").unwrap();
+    let ask = writer
+        .prepare_mentioning(channel, "Print it", vec![bot_id])
+        .unwrap();
+    let ask = writer
+        .in_context(ask, Some(topic.id()), false, vec![me], None)
+        .unwrap();
+    for draft in [&topic, &ask] {
+        let sent = writer.transmit(draft).await.unwrap();
+        sent.acknowledge().await.unwrap();
+    }
+    let feed = json!({"groupId":handle,"botId":bot});
+    let row = |p: &mut Pipe| {
+        let page = p.call("groups.bots.mentions", &feed);
+        page["result"]["mentions"][0].clone()
+    };
+    let seen = row(&mut p);
+    let (_, mut post) = writer.posts(channel, &[ask.id()]).await.unwrap();
+    let post = post.remove(0);
+    let want = json!({"cursor":seen["cursor"],"place":seen["place"],"channelId":hex::encode(channel),
+        "messageId":hex::encode(ask.id()),"memberId":hex::encode(me),"sequence":"2",
+        "text":"Print it","version":"0","parentId":hex::encode(topic.id()),
+        "people":[hex::encode(me)],"allowed":true,
+        "created":post.wrote.created,"committed":post.committed});
+    assert_eq!(seen, want);
+
+    // Longer words than one message holds, and still asking the bot.
+    let long = "Print it twice. ".repeat(2_000);
+    let words = Words {
+        bots: vec![bot_id],
+        ..Default::default()
+    };
+    let now = spaces_client::now().unwrap();
+    let words = State::Words(words);
+    let edit = writer.sign_change(channel, [7; 16], now, post.wrote, words, &long);
+    let edit = writer.change(&edit.unwrap(), &long).await;
+    let Ok((Outcome::Saved(edited), _)) = edit else {
+        panic!("not saved");
+    };
+    let on = json!({"groupId":handle,"botId":bot,"channelId":hex::encode(channel),
+        "replyTo":seen["messageId"],"version":"0"});
+    let reply = |op: &str, on: &Value, more: &[(&str, &Value)]| {
+        let mut reply = on.clone();
+        (reply["opId"], reply["text"]) = (json!(op), json!("Printed"));
+        for (field, value) in more {
+            reply[*field] = (*value).clone();
+        }
+        reply
+    };
+    assert_eq!(
+        p.call("groups.bots.check", &on)["error"],
+        "question_changed"
+    );
+    let parent = ("parentId", &seen["parentId"]);
+    let stale = p.call("groups.bots.reply", &reply("one", &on, &[parent]));
+    assert_eq!(stale["error"], "question_changed");
+    let status = json!({"groupId":handle,"botId":bot,"opId":"one"});
+    let kept = p.call("groups.bots.reply.status", &status);
+    assert_eq!(kept["error"], "unknown_operation");
+
+    let again = row(&mut p);
+    let version = json!(hex::encode(edited.version().unwrap()));
+    assert_eq!(again["cursor"], seen["cursor"]);
+    assert_eq!(
+        (&again["text"], &again["version"]),
+        (&json!(long), &version)
+    );
+    let mut on = on;
+    on["version"] = version;
+    let checked = p.call("groups.bots.check", &on);
+    assert_eq!(checked["result"], json!({"current":true}), "{checked}");
+    let outside = p.call("groups.bots.reply", &reply("one", &on, &[]));
+    assert_eq!(outside["error"], "invalid_request");
+    let first = p.call("groups.bots.reply", &reply("one", &on, &[parent]))["result"].clone();
+    assert!(first["messageId"].is_string(), "{first}");
+    assert_eq!(row(&mut p)["answered"], true);
+
+    // More of the same answer names its first message; another answer is none.
+    let more = [parent, ("first", &first["messageId"])];
+    let second = p.call("groups.bots.reply", &reply("two", &on, &more));
+    assert!(second["result"]["messageId"].is_string(), "{second}");
+    let other = p.call("groups.bots.reply", &reply("three", &on, &[parent]));
+    assert_eq!(other["error"], "question_answered");
+    let mut act = on.clone();
+    let done = p.call("groups.bots.check", &act);
+    assert_eq!(done["error"], "question_answered");
+    act["first"] = first["messageId"].clone();
+    let going_on = p.call("groups.bots.check", &act);
+    assert_eq!(going_on["result"], checked["result"], "{going_on}");
+    let remove = writer.sign_change(channel, [8; 16], now, edited.wrote, State::Removed, "");
+    let removed = writer.change(&remove.unwrap(), "").await;
+    assert!(matches!(removed, Ok((Outcome::Saved(_), _))));
+    let late = p.call("groups.bots.reply", &reply("four", &on, &more));
+    assert_eq!(late["error"], "question_removed");
+    assert_eq!(row(&mut p), Value::Null);
+    // What was said before stays said.
+    let settled = p.call("groups.bots.reply", &reply("one", &on, &[parent]));
+    assert_eq!(settled["result"], first);
+
+    drop(writer);
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Three answers of a bot that the app from before the update kept: one the
+/// server acknowledged, one whose acknowledgement was lost, and one that never
+/// went out. The update says a retry differently; none is sent twice or stuck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bots_answers_from_before_the_update_are_settled() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
+    let general = hex::encode(ids[0]);
+    let ops = ["acked", "lost", "unsent"];
+    let asked = ops.map(|op| mention(&mut p, &handle, &general, &bot, op));
+    let answer = |n: usize| {
+        json!({"groupId":handle,"botId":bot,"opId":ops[n],"channelId":general,
+            "text":"On it","replyTo":asked[n],"version":"0"})
+    };
+    let acked = p.call("groups.bots.reply", &answer(0))["result"].clone();
+    assert!(acked["sequence"].is_string());
+    close(p);
+
+    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let question = |n: usize| -> [u8; 16] {
+        let id = hex::decode(asked[n].as_str().unwrap()).unwrap();
+        id.try_into().unwrap()
+    };
+    // As that app kept what it was asked: the text and the question alone.
+    let digest = |n: usize| -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::new().chain_update(b"mousse reply to v1");
+        hash.chain_update(question(n))
+            .chain_update("On it")
+            .finalize()
+            .into()
+    };
+    let db = database(dir);
+    let secret: [u8; 32] = db
+        .query_row("SELECT secret FROM bot_keys", [], |r| r.get(0))
+        .unwrap();
+    let key = mousse_net_core::identity::SoftwareKey::from_secret_bytes(&secret).unwrap();
+    let mut runner = e.open_bot(&key, group).await.unwrap();
+    db.execute("UPDATE bot_replies SET digest=?", [digest(0)])
+        .unwrap();
+    let mut lost = [0; 16];
+    for (n, op) in ops.iter().enumerate().skip(1) {
+        let draft = runner.prepare_reply(ids[0], "On it", vec![], None).unwrap();
+        db.execute(
+            "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
+             VALUES(?,?,?,?,?,?,?)",
+            rusqlite::params![
+                handle.as_str().unwrap(),
+                bot_id,
+                op,
+                ids[0],
+                digest(n),
+                draft.id(),
+                draft.outline().encode()
+            ],
+        )
+        .unwrap();
+        if *op == "lost" {
+            lost = draft.id();
+            let to = answering(question(n));
+            let sent = runner.transmit(&draft, &to).await.unwrap();
+            sent.acknowledge().await.unwrap();
+        }
+    }
+    db.execute_batch("DROP TABLE removals").unwrap();
+    drop((db, runner));
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(p.call("groups.bots.reply", &answer(0))["result"], acked);
+    let found = p.call("groups.bots.reply", &answer(1));
+    assert_eq!(found["result"]["messageId"], hex::encode(lost), "{found}");
+    let status = json!({"groupId":handle,"botId":bot,"opId":"unsent"});
+    let state = p.call("groups.bots.reply.status", &status)["result"]["state"].clone();
+    assert_eq!(state, "not_committed");
+    // It is checked like any other: these were never the words.
+    let mut other = answer(2);
+    other["version"] = json!("99".repeat(16));
+    let refused = p.call("groups.bots.reply", &other);
+    assert_eq!(refused["error"], "question_changed");
+    let sent = p.call("groups.bots.reply", &answer(2));
+    assert_eq!(sent["result"]["sequence"], "6", "{sent}");
+    assert_eq!(
+        p.call("groups.bots.reply", &answer(2))["result"],
+        sent["result"]
+    );
+    let mut other = answer(2);
+    other["text"] = json!("Something else");
+    assert_eq!(p.call("groups.bots.reply", &other)["error"], "id_conflict");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// A Group with a registered bot whose mention start is recorded.
 async fn bot_group(
     dir: &Path,
@@ -2561,6 +2737,14 @@ fn answer_everyone(p: &mut Pipe, handle: &Value, bot: &Value) {
         "abilities":[{"abilityId":"answer","version":1,"to":[{"kind":"everyone"}]}]});
     let saved = p.call("groups.rights.save", &save)["result"].clone();
     assert_eq!(saved["set"], true, "{saved}");
+}
+
+/// An answer to the first words of a question, for a bot's own client.
+fn answering(question: [u8; 16]) -> spaces_core::wire::bots::Reply {
+    spaces_core::wire::bots::Reply {
+        question,
+        ..Default::default()
+    }
 }
 
 /// This profile's member mentions `bot` in `channel`: what a reply may answer.
@@ -2661,7 +2845,7 @@ async fn own_sends_are_not_unread_but_others_and_bots_are() {
     let asked = mention(&mut p, &handle, &general, &bot, "ask-1");
     assert_eq!(unread(&mut p), 2);
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
-        "text":"On it","replyTo":asked});
+        "text":"On it","replyTo":asked,"version":"0"});
     assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
     assert_eq!(unread(&mut p), 3);
 
@@ -2876,8 +3060,11 @@ fn unread_everywhere(p: &mut Pipe, target: &Value) -> [Value; 3] {
     ]
 }
 
-fn is_message(head: &'static str) -> impl Fn(&Value) -> bool {
-    move |ev| ev["reason"] == "message" && ev["head"] == head
+fn is_message(seq: &'static str) -> impl Fn(&Value) -> bool {
+    move |ev| {
+        let messages = ev["messages"].as_array();
+        messages.is_some_and(|all| all.iter().any(|m| m["sequence"] == seq))
+    }
 }
 
 fn ended(ev: &Value) -> bool {
@@ -2913,11 +3100,10 @@ async fn a_late_event_for_an_own_message_adds_no_unread() {
     let general = hex::encode(g.general);
     let target = json!({"groupId":handle,"channelId":general});
     assert!(answer(&mut p, "groups.open", &target).1["result"].is_object());
-    let watch = |after: &str| {
-        json!({"groupId":handle,"channelIds":[general],"resume":true,"readSync":true,
-            "cursors":{general.clone(): after}})
-    };
-    assert!(answer(&mut p, "groups.watch", &watch("0")).1["result"].is_object());
+    let mut watch = json!({"groupId":handle,"channelIds":[general]});
+    let first = answer(&mut p, "groups.watch", &watch).1["result"].clone();
+    // Every later watch goes on from here, so it tells everything again.
+    watch["places"] = json!({ general.clone(): first["channels"][0]["place"] });
     let send = |p: &mut Pipe, id: &str| {
         let send = json!({"groupId":handle,"channelId":general,"clientMessageId":id,
             "text":"mine","mentions":[]});
@@ -2929,12 +3115,15 @@ async fn a_late_event_for_an_own_message_adds_no_unread() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     let lost = events_until(&mut p, ended);
-    assert!(!lost.iter().any(|ev| ev["reason"] == "message"), "{lost:?}");
+    assert!(
+        !lost.iter().any(|ev| ev["reason"] == "messages"),
+        "{lost:?}"
+    );
 
     // Back online: the catch-up and the replayed event add nothing.
     let (_, stop, task) = server.serve(addr, store(), key(2).public_key()).await;
     assert_eq!(unread_everywhere(&mut p, &target), [0, 0, 0]);
-    assert!(answer(&mut p, "groups.watch", &watch("0")).1["result"].is_object());
+    assert!(answer(&mut p, "groups.watch", &watch).1["result"].is_object());
     events_until(&mut p, is_message("1"));
     assert_eq!(unread_everywhere(&mut p, &target), [0, 0, 0]);
 
@@ -2943,7 +3132,7 @@ async fn a_late_event_for_an_own_message_adds_no_unread() {
     assert_eq!(send(&mut p, "own-2")["result"]["sequence"], "2");
     let mina_key = key(3);
     let mut mina = e.open(&mina_key, g.group).await.unwrap();
-    assert_eq!(mina.advance_read(g.general, 2).await.unwrap(), Some(2));
+    assert_eq!(mina.read_to(g.general, None, 2).await.unwrap().at, 2);
     events_until(&mut p, is_message("2"));
     assert_eq!(unread_everywhere(&mut p, &target), [0, 0, 0]);
 
@@ -2985,11 +3174,10 @@ async fn a_message_missed_during_a_disconnect_counts_once() {
     let general = hex::encode(g.general);
     let target = json!({"groupId":handle,"channelId":general});
     assert!(answer(&mut p, "groups.open", &target).1["result"].is_object());
-    let watch = |after: &str| {
-        json!({"groupId":handle,"channelIds":[general],"resume":true,"readSync":true,
-            "cursors":{general.clone(): after}})
-    };
-    assert!(answer(&mut p, "groups.watch", &watch("0")).1["result"].is_object());
+    let mut watch = json!({"groupId":handle,"channelIds":[general]});
+    let first = answer(&mut p, "groups.watch", &watch).1["result"].clone();
+    // Every later watch goes on from here, so it tells everything again.
+    watch["places"] = json!({ general.clone(): first["channels"][0]["place"] });
     assert_eq!(unread_everywhere(&mut p, &target), [0, 0, 0]);
 
     // The server restarts; Jo writes before this device reconnects.
@@ -3003,11 +3191,11 @@ async fn a_message_missed_during_a_disconnect_counts_once() {
     assert_eq!(unread_everywhere(&mut p, &target), [1, 1, 1]);
 
     // The reconnect replays it: still one.
-    assert!(answer(&mut p, "groups.watch", &watch("0")).1["result"].is_object());
+    assert!(answer(&mut p, "groups.watch", &watch).1["result"].is_object());
     events_until(&mut p, is_message("1"));
     assert_eq!(unread_everywhere(&mut p, &target), [1, 1, 1]);
     // A second watch replays it again alongside the first: still one.
-    assert!(answer(&mut p, "groups.watch", &watch("0")).1["result"].is_object());
+    assert!(answer(&mut p, "groups.watch", &watch).1["result"].is_object());
     events_until(&mut p, is_message("1"));
     assert_eq!(unread_everywhere(&mut p, &target), [1, 1, 1]);
 
@@ -3022,117 +3210,6 @@ async fn a_message_missed_during_a_disconnect_counts_once() {
     // Jo's next message adds exactly one.
     say(&mut jo, g.general, "two").await;
     assert_eq!(unread_everywhere(&mut p, &target), [2, 2, 2]);
-
-    drop(jo);
-    close(p);
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-}
-
-/// A server that offers `channel.unread` but fails it (here its Group file
-/// lost the column the count reads, while every other read still works):
-/// the Group stays listed and usable, and unread falls back to this
-/// device's own count, without moving any read position.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_count_falls_back_and_keeps_the_group() {
-    let profile = tempfile::tempdir().unwrap();
-    let dir = profile.path();
-    #[cfg(unix)]
-    protect(dir, 0o700);
-    let root = tempfile::tempdir().unwrap();
-    let mut store = Service::open(root.path()).unwrap();
-    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
-    let admit = Command::Admit {
-        display: "Jo".into(),
-        key: key(4).public_key(),
-        admin: false,
-    };
-    store
-        .session(g.group, &key(3))
-        .unwrap()
-        .apply([2; 16], 1, admit)
-        .unwrap();
-    let (e, stop, task) = serve(store).await;
-    provision(dir, &e, 9, &[(g.group, 3)]);
-    let mut p = Pipe::start(dir);
-    p.hello();
-    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
-    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
-        "name":"Helper"});
-    let bot = p.call("groups.bots.register", &register)["result"]["botId"].clone();
-    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let feed = json!({"groupId":handle,"botId":bot});
-    assert!(p.call("groups.bots.mentions", &feed)["result"].is_object());
-    answer_everyone(&mut p, &handle, &bot);
-    let general = hex::encode(g.general);
-    let target = json!({"groupId":handle,"channelId":general});
-    assert!(p.call("groups.open", &target)["result"].is_object());
-
-    // Jo asks the bot, Mina writes here, Jo again, Mina's bot answers Jo.
-    let jo_key = key(4);
-    let mut jo = e.open(&jo_key, g.group).await.unwrap();
-    let ask = jo
-        .prepare_mentioning(g.general, "Helper?", vec![bot_id])
-        .unwrap();
-    jo.transmit(&ask)
-        .await
-        .unwrap()
-        .acknowledge()
-        .await
-        .unwrap();
-    let mut send = target.clone();
-    send["clientMessageId"] = json!("own-1");
-    send["text"] = json!("mine");
-    send["mentions"] = json!([]);
-    assert!(p.call("groups.send", &send)["result"].is_object());
-    say(&mut jo, g.general, "two").await;
-    let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
-        "text":"On it","replyTo":hex::encode(ask.id())});
-    assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
-    close(p);
-
-    let file = root
-        .path()
-        .join("spaces")
-        .join(hex::encode(g.group))
-        .join("space.sqlite");
-    rusqlite::Connection::open(file)
-        .unwrap()
-        .execute_batch("ALTER TABLE message_meta RENAME COLUMN bot TO bot_before")
-        .unwrap();
-    // The server offers the count and fails it.
-    let mina_key = key(3);
-    let mut mina = e.open(&mina_key, g.group).await.unwrap();
-    assert!(mina.counts_unread());
-    assert_eq!(
-        mina.unread_counts(&[(g.general, 0)]).await,
-        Err(spaces_client::Error::StorageUnavailable)
-    );
-    drop(mina);
-
-    let mut p = Pipe::start(dir);
-    p.hello();
-    let listed = p.call("groups.list", &json!({}));
-    assert_eq!(listed["result"]["groups"][0]["groupId"], handle);
-    assert_eq!(listed["result"]["groups"][0]["channels"][0]["unread"], 3);
-    let info = p.call("groups.info", &json!({"groupId":handle}));
-    assert_eq!(info["result"]["channels"][0]["unread"], 3);
-    let channel = p.call("groups.channels.info", &target);
-    assert_eq!(channel["result"]["unread"], 3);
-    close(p);
-    assert_eq!(count(dir, "SELECT max(head) FROM positions"), 0);
-    // Still usable: opening reads the channel and marks it read.
-    let mut p = Pipe::start(dir);
-    p.hello();
-    assert_eq!(p.call("groups.open", &target)["result"]["head"], "4");
-    assert_eq!(
-        p.call("groups.channels.info", &target)["result"]["unread"],
-        0
-    );
 
     drop(jo);
     close(p);
@@ -3188,7 +3265,7 @@ async fn a_full_mention_page_is_cut_to_fit_one_frame() {
             assert!(row.get("truncated").is_none());
         }
         seen += rows.len();
-        after = Some(rows.last().unwrap()["cursor"].clone());
+        after = Some(rows.last().unwrap()["place"].clone());
     }
     assert_eq!(seen, 12);
     drop(writer);
@@ -3207,7 +3284,7 @@ async fn removing_a_bot_forgets_its_start_and_replies_also_through_status() {
     answer_everyone(&mut p, &handle, &bot);
     let asked = mention(&mut p, &handle, &hex::encode(ids[0]), &bot, "ask-1");
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1",
-        "channelId":hex::encode(ids[0]),"text":"On it","replyTo":asked});
+        "channelId":hex::encode(ids[0]),"text":"On it","replyTo":asked,"version":"0"});
     assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
     // The grant moved the revision on from the registration's.
     let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
@@ -3265,7 +3342,7 @@ async fn a_bots_reply_invokes_the_bots_it_names_for_a_desktop_that_asks() {
     // Mentions are unique bot IDs, never the bot itself.
     let reply = |op: &str, mentions: Value| {
         json!({"groupId":handle,"botId":helper,"opId":op,"channelId":channel,
-            "text":"Second, over to you","replyTo":asked,"mentions":mentions})
+            "text":"Second, over to you","replyTo":asked,"version":"0","mentions":mentions})
     };
     // Uppercase with letters in it, whatever digits the random IDs have.
     let upper = hex::encode([0xabu8; 16]).to_uppercase();
@@ -3285,7 +3362,7 @@ async fn a_bots_reply_invokes_the_bots_it_names_for_a_desktop_that_asks() {
     // and nothing is kept: the same opId then goes out with a shorter list.
     let fake: Vec<String> = (1..=200u8).map(|n| hex::encode([n; 16])).collect();
     let big = json!({"groupId":handle,"botId":helper,"opId":"reply-1","channelId":channel,
-        "text":"x".repeat(spaces_core::wire::MESSAGE - 100),"replyTo":asked,"mentions":fake});
+        "text":"x".repeat(spaces_core::wire::MESSAGE - 100),"replyTo":asked,"version":"0","mentions":fake});
     assert_eq!(p.call("groups.bots.reply", &big)["error"], "limit");
     let sent = p.call("groups.bots.reply", &reply("reply-1", json!([second])))["result"].clone();
     assert!(sent["messageId"].is_string(), "{sent}");
@@ -3330,56 +3407,9 @@ async fn a_bots_reply_invokes_the_bots_it_names_for_a_desktop_that_asks() {
 
     // Second answers the bot's mention.
     let answer = json!({"groupId":handle,"botId":second,"opId":"reply-2","channelId":channel,
-        "text":"Done","replyTo":sent["messageId"]});
+        "text":"Done","replyTo":sent["messageId"],"version":"0"});
     assert!(p.call("groups.bots.reply", &answer)["result"].is_object());
     close(p);
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-}
-
-/// On a server without `unbounded-v1`, a reply whose mentions need the
-/// extension is `update_required` before anything is sent or kept, so the
-/// same opId then commits with a list that fits the annotation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reply_needing_the_extension_on_an_older_server_keeps_nothing() {
-    let profile = tempfile::tempdir().unwrap();
-    let dir = profile.path();
-    #[cfg(unix)]
-    protect(dir, 0o700);
-    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-    let mut store = Service::open(root.path()).unwrap();
-    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
-    let (e, stop, task) = serve_legacy(store).await;
-    provision(dir, &e, 9, &[(g.group, 3)]);
-    let mut p = Pipe::start(dir);
-    p.hello();
-    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
-    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
-        "name":"Helper"});
-    let bot = p.call("groups.bots.register", &register)["result"]["botId"].clone();
-    assert!(bot.is_string(), "{bot}");
-    let feed = json!({"groupId":handle,"botId":bot});
-    assert_eq!(
-        p.call("groups.bots.mentions", &feed)["result"]["mentions"],
-        json!([])
-    );
-    answer_everyone(&mut p, &handle, &bot);
-    let channel = hex::encode(g.general);
-    let asked = mention(&mut p, &handle, &channel, &bot, "ask-1");
-    let reply = |mentions: Value| {
-        json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":channel,
-            "text":"On it","replyTo":asked,"mentions":mentions})
-    };
-    let fake: Vec<String> = (1..=40u8).map(|n| hex::encode([n; 16])).collect();
-    assert_eq!(
-        p.call("groups.bots.reply", &reply(json!(fake)))["error"],
-        "update_required"
-    );
-    let sent = p.call("groups.bots.reply", &reply(json!([])))["result"].clone();
-    assert!(sent["messageId"].is_string(), "{sent}");
-    close(p);
-    assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), 1);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -3395,8 +3425,9 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
     answer_everyone(&mut p, &handle, &bot);
     let asked = mention(&mut p, &handle, &channel, &bot, "ask-1");
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":channel,
-        "text":"On it","replyTo":asked});
-    assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
+        "text":"On it","replyTo":asked,"version":"0"});
+    let first = p.call("groups.bots.reply", &reply)["result"]["messageId"].clone();
+    assert!(first.is_string());
     close(p);
     // Once committed, only a receipt is kept: no signed draft.
     assert_eq!(
@@ -3444,6 +3475,7 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
     p.hello();
     let mut next = reply.clone();
     next["opId"] = json!("reply-2");
+    next["first"] = first;
     let sent = p.call("groups.bots.reply", &next)["result"].clone();
     assert!(sent.is_object());
     close(p);
@@ -3472,7 +3504,7 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
+async fn a_page_says_where_removed_messages_end() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
     let mut store = Service::open(root.path()).unwrap();
     let mina = key(3);
@@ -3506,67 +3538,12 @@ async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
     protect(dir, 0o700);
     provision(dir, &e, 9, &[(g.group, 3)]);
 
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let general = json!({"groupId":handle,"channelId":hex::encode(g.general)});
-    // A version 1 parent validates replies exactly: a page with a gap is an error, never a page.
-    assert_eq!(v1.call("groups.open", &general)["error"], "update_required");
-    // Version 1 has no way to ask which sends arrived, not even for none.
-    for ids in [json!([]), json!(["m-1"])] {
-        assert_eq!(
-            v1.call("groups.open", &asking(&general, ids))["error"],
-            "invalid_request"
-        );
-    }
-    let mut older = general.clone();
-    older["before"] = json!("3");
-    assert_eq!(
-        v1.call("groups.history", &older)["error"],
-        "update_required"
-    );
-    for (op, input) in [
-        (
-            "groups.retention",
-            json!({"groupId":handle,"opId":"r","expectedRevision":"2","retentionDays":7}),
-        ),
-        (
-            "groups.channels.posting",
-            json!({"groupId":handle,"opId":"p","expectedRevision":"2",
-            "channelId":hex::encode(g.general),"adminsOnly":true}),
-        ),
-        (
-            "groups.channels.mute",
-            json!({"groupId":handle,"opId":"m","channelId":hex::encode(g.general),"muted":true}),
-        ),
-        (
-            "groups.leave",
-            json!({"groupId":handle,"opId":"l","expectedRevision":"2"}),
-        ),
-        (
-            "groups.delete",
-            json!({"groupId":handle,"opId":"d","expectedRevision":"2"}),
-        ),
-        (
-            "groups.transfer.offer",
-            json!({"groupId":handle,"opId":"t","expectedRevision":"2","successorMemberId":hex::encode([9u8; 16])}),
-        ),
-        ("groups.transfer.pending", json!({"groupId":handle})),
-        (
-            "groups.transfer.accept",
-            json!({"groupId":handle,"opId":"a","transferId":hex::encode([9u8; 16]),"expectedRevision":"2"}),
-        ),
-        (
-            "groups.transfer.status",
-            json!({"groupId":handle,"opId":"t"}),
-        ),
-    ] {
-        assert_eq!(v1.call(op, &input)["error"], "unsupported", "{op}");
-    }
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let general = json!({"groupId":handle,"channelId":hex::encode(g.general)});
+    let mut older = general.clone();
+    older["before"] = json!("3");
     let page = p.call("groups.open", &general)["result"].clone();
     assert_eq!(page["floor"], "2");
     assert_eq!(page["head"], "3");
@@ -3578,7 +3555,8 @@ async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
     assert_eq!(asked_page["result"]["floor"], page["floor"]);
     assert_eq!(asked_page["result"]["messages"], page["messages"]);
     let asked_below = p.call("groups.history", &asking(&older, asked));
-    assert_eq!(asked_below["result"], below);
+    assert_eq!(asked_below["result"]["floor"], below["floor"]);
+    assert_eq!(asked_below["result"]["messages"], below["messages"]);
     assert_eq!(below["messages"].as_array().unwrap().len(), 0);
     p.finish();
     stop.send(()).unwrap();
@@ -4126,7 +4104,7 @@ async fn lost_transfer_reply_recovers_and_denied_lookup_is_uncertain() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watch_passes_live_mentions_only_when_present() {
+async fn a_watch_tells_whom_a_message_asks_and_what_a_bot_answers() {
     let root = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -4159,82 +4137,37 @@ async fn watch_passes_live_mentions_only_when_present() {
     let mut p = Pipe::start(dir);
     p.hello();
     let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    // Without `mentions: true`, existing v2 parents keep receiving the unchanged frame.
-    let plain_watch = json!({"groupId":handle,"channelIds":[general]});
-    assert!(p.call("groups.watch", &plain_watch)["result"].is_object());
-    let early = writer
-        .prepare_mentioning(g.general, "Build early", vec![bot])
-        .unwrap();
-    writer
-        .transmit(&early)
-        .await
-        .unwrap()
-        .acknowledge()
-        .await
-        .unwrap();
-    let ev0 = tokio::task::block_in_place(|| p.next_frame());
-    assert_eq!(
-        ev0,
-        json!({"ev":"groups.changed","groupId":handle,"channelId":general,
-            "reason":"message","head":"1","watchId":"1"})
-    );
-    assert!(p.call("groups.unwatch", &json!({"groupId":handle}))["result"]["unwatched"] == true);
-    let _ended = tokio::task::block_in_place(|| p.next_frame());
-
-    // Opting in with `mentions: true` passes verified mentions through.
-    let watch = json!({"groupId":handle,"channelIds":[general],"mentions":true});
+    let watch = json!({"groupId":handle,"channelIds":[general]});
     assert!(p.call("groups.watch", &watch)["result"].is_object());
-
-    // 1. Plain message: no mentions field on groups.changed.
-    let plain = writer.prepare(g.general, "hello").unwrap();
-    writer
-        .transmit(&plain)
-        .await
-        .unwrap()
-        .acknowledge()
-        .await
-        .unwrap();
-    let ev1 = tokio::task::block_in_place(|| p.next_frame());
-    assert_eq!(
-        ev1,
-        json!({"ev":"groups.changed","groupId":handle,"channelId":general,
-            "reason":"message","head":"2","watchId":"2"})
-    );
-
-    // 2. Message mentioning a bot: mentions array is passed through on groups.changed.
-    let mentioned = writer
+    let asked = writer
         .prepare_mentioning(g.general, "Build check this", vec![bot])
         .unwrap();
-    writer
-        .transmit(&mentioned)
-        .await
-        .unwrap()
-        .acknowledge()
-        .await
-        .unwrap();
-    let ev2 = tokio::task::block_in_place(|| p.next_frame());
+    let sent = writer.transmit(&asked).await.unwrap();
+    sent.acknowledge().await.unwrap();
+    let event = tokio::task::block_in_place(|| p.next_frame());
+    let question = &event["messages"][0];
+    assert_eq!(question["messageId"], hex::encode(asked.id()));
     assert_eq!(
-        ev2,
-        json!({"ev":"groups.changed","groupId":handle,"channelId":general,
-            "reason":"message","head":"3","mentions":[bot_hex],
-            "messageId":hex::encode(mentioned.id()),"watchId":"2"})
+        (&question["mentions"], question.get("botId")),
+        (&json!([bot_hex]), None)
     );
 
-    // 3. Bot reply with no mentions, answering the one above: mentions field is omitted.
     let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
-    let reply = runner.prepare_reply(g.general, "All good", vec![]).unwrap();
-    runner
-        .transmit_reply(&reply, Some(mentioned.id()))
-        .await
-        .unwrap()
-        .acknowledge()
-        .await
+    let reply = runner
+        .prepare_reply(g.general, "All good", vec![], None)
         .unwrap();
-    let ev3 = tokio::task::block_in_place(|| p.next_frame());
+    let sent = runner.transmit(&reply, &answering(asked.id())).await;
+    sent.unwrap().acknowledge().await.unwrap();
+    let event = tokio::task::block_in_place(|| p.next_frame());
+    let answer = &event["messages"][0];
+    assert_eq!(answer["messageId"], hex::encode(reply.id()));
     assert_eq!(
-        ev3,
-        json!({"ev":"groups.changed","groupId":handle,"channelId":general,
-            "reason":"message","head":"4","watchId":"2"})
+        (&answer["botId"], answer.get("mentions")),
+        (&json!(bot_hex), None)
+    );
+    assert_eq!(
+        answer["question"],
+        json!({"messageId":hex::encode(asked.id())})
     );
 
     drop(runner);
@@ -4245,7 +4178,7 @@ async fn watch_passes_live_mentions_only_when_present() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_looks_and_message_meta_are_opt_in() {
+async fn bot_looks_are_opt_in() {
     let root = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -4256,7 +4189,6 @@ async fn bot_looks_and_message_meta_are_opt_in() {
     let g = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
     let (e, stop, task) = serve(store).await;
     provision(dir, &e, 9, &[(g.group, 3)]);
-    let general = hex::encode(g.general);
 
     let mut writer = e.open(&owner, g.group).await.unwrap();
     let bot_key = key(21);
@@ -4273,27 +4205,6 @@ async fn bot_looks_and_message_meta_are_opt_in() {
         .unwrap()
         .unwrap();
     let bot_hex = hex::encode(bot);
-    grant_everyone(&mut writer, [13; 16], bot).await;
-    let mentioned = writer
-        .prepare_mentioning(g.general, "Helper ping", vec![bot])
-        .unwrap();
-    writer
-        .transmit(&mentioned)
-        .await
-        .unwrap()
-        .acknowledge()
-        .await
-        .unwrap();
-    let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
-    let reply = runner.prepare_reply(g.general, "Ready", vec![]).unwrap();
-    runner
-        .transmit_reply(&reply, Some(mentioned.id()))
-        .await
-        .unwrap()
-        .acknowledge()
-        .await
-        .unwrap();
-
     let mut p = Pipe::start(dir);
     p.hello();
     let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
@@ -4316,12 +4227,12 @@ async fn bot_looks_and_message_meta_are_opt_in() {
         &json!({
             "groupId": handle,
             "opId": "look-1",
-            "expectedRevision": "3",
+            "expectedRevision": "2",
             "botId": bot_hex,
             "look": look
         }),
     );
-    assert_eq!(set["result"]["revision"], "4");
+    assert_eq!(set["result"]["revision"], "3");
     // Without includeLook, groups.info keeps the original shape.
     let plain_info = p.call("groups.info", &json!({"groupId": handle}));
     assert!(plain_info["result"]["bots"][0].get("look").is_none());
@@ -4330,37 +4241,6 @@ async fn bot_looks_and_message_meta_are_opt_in() {
         &json!({"groupId": handle, "includeLook": true}),
     );
     assert_eq!(look_info["result"]["bots"][0]["look"], look);
-    // Without includeMeta, groups.open and groups.history omit botId and mentions.
-    let plain_open = p.call(
-        "groups.open",
-        &json!({"groupId": handle, "channelId": general}),
-    );
-    assert!(plain_open["result"]["messages"][0]
-        .get("mentions")
-        .is_none());
-    assert!(plain_open["result"]["messages"][1].get("botId").is_none());
-    let meta_open = p.call(
-        "groups.open",
-        &json!({"groupId": handle, "channelId": general, "includeMeta": true}),
-    );
-    assert_eq!(
-        meta_open["result"]["messages"][0]["mentions"],
-        json!([bot_hex])
-    );
-    assert!(meta_open["result"]["messages"][0].get("botId").is_none());
-    assert_eq!(meta_open["result"]["messages"][1]["botId"], bot_hex);
-    assert!(meta_open["result"]["messages"][1].get("mentions").is_none());
-    let meta_hist = p.call(
-        "groups.history",
-        &json!({"groupId": handle, "channelId": general, "before": "3", "includeMeta": true}),
-    );
-    assert_eq!(
-        meta_hist["result"]["messages"][0]["mentions"],
-        json!([bot_hex])
-    );
-    assert_eq!(meta_hist["result"]["messages"][1]["botId"], bot_hex);
-
-    drop(runner);
     drop(writer);
     p.finish();
     stop.send(()).unwrap();
@@ -4400,27 +4280,6 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
     provision(mina_dir, &e, 1, &[(g.group, 3)]);
     provision(ada_dir, &e, 2, &[(g.group, 4)]);
 
-    // Version 1 refuses the new ops.
-    let mut v1 = Pipe::start(ada_dir);
-    v1.call("hello", &json!({"version":1}));
-    let ada_handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    assert_eq!(
-        v1.call(
-            "groups.bots.prepare",
-            &json!({"groupId":ada_handle,"opId":"prep-v1","name":"AdaBot"})
-        )["error"],
-        "unsupported"
-    );
-    assert_eq!(
-        v1.call(
-            "groups.bots.approve",
-            &json!({"groupId":ada_handle,"opId":"app-v1","expectedRevision":"2","botId":hex::encode([1; 16]),"publicKey":hex::encode(key(9).public_key().as_bytes())})
-        )["error"],
-        "unsupported"
-    );
-    v1.finish();
-
-    // Version 2 advertises both new ops.
     let mut ada = Pipe::start(ada_dir);
     let hello = ada.call("hello", &json!({"version":2}))["result"].clone();
     for op in ["groups.bots.prepare", "groups.bots.approve"] {
@@ -4432,6 +4291,8 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
             "{op}"
         );
     }
+
+    let ada_handle = ada.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
 
     // 1. Owner (Ada) prepares a bot key locally; only the public key is returned.
     let prep = json!({"groupId":ada_handle,"opId":"prep-1","name":"AdaBot"});
@@ -4613,7 +4474,7 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
     assert!(ada.call(
         "groups.bots.reply",
         &json!({"groupId":ada_handle,"botId":bot_id,"opId":"rep-1","channelId":general,
-                "text":"Hello from AdaBot","replyTo":asked})
+                "text":"Hello from AdaBot","replyTo":asked,"version":"0"})
     )["result"]["messageId"]
         .is_string());
     assert_eq!(
@@ -4866,12 +4727,12 @@ async fn send_mentions_delivers_to_bots_across_members() {
         "id_conflict"
     );
 
-    // History with includeMeta returns sorted unique bot IDs.
+    // A page has sorted unique bot IDs.
     let mut expected_mentions = vec![mina_bot.clone(), ada_bot.clone()];
     expected_mentions.sort();
     let opened = mina.call(
         "groups.open",
-        &json!({"groupId":mina_handle,"channelId":general,"includeMeta":true}),
+        &json!({"groupId":mina_handle,"channelId":general}),
     );
     assert_eq!(
         opened["result"]["messages"][0]["mentions"],
@@ -4985,14 +4846,13 @@ async fn sent_text_never_reaches_the_disk_and_a_killed_client_still_retries_once
         .open(&key(3), group)
         .await
         .unwrap()
-        .history(ids[0], None)
+        .list(&List::newest(ids[0], 100))
         .await
         .unwrap()
-        .rows[0]
-        .message
-        .id;
+        .posts[0]
+        .id();
     let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":hex::encode(ids[0]),
-        "text":REPLY,"replyTo":hex::encode(asked)});
+        "text":REPLY,"replyTo":hex::encode(asked),"version":"0"});
     assert_eq!(
         p.call("groups.bots.reply", &reply)["error"],
         "storage_unavailable"
@@ -5034,7 +4894,7 @@ async fn sent_text_never_reaches_the_disk_and_a_killed_client_still_retries_once
         .open(&owner, group)
         .await
         .unwrap()
-        .history(ids[0], None)
+        .list(&List::newest(ids[0], 100))
         .await
         .unwrap();
     assert_eq!(page.head, 2, "each committed once");
@@ -5087,12 +4947,12 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
     drop(client);
     let mut runner = e.open_bot(&bot_key, group).await.unwrap();
     let replies = [
-        runner.prepare_reply(ids[0], REPLY, vec![]).unwrap(),
-        runner.prepare_reply(ids[0], REPLY, vec![]).unwrap(),
+        runner.prepare_reply(ids[0], REPLY, vec![], None).unwrap(),
+        runner.prepare_reply(ids[0], REPLY, vec![], None).unwrap(),
     ];
     // Both answer the acknowledged mention.
     runner
-        .transmit_reply(&replies[0], Some(acked.id()))
+        .transmit(&replies[0], &answering(acked.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -5137,7 +4997,6 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
         store_draft(&format!("gone-{n}"), &unsent.record(), None);
     }
     for (op, draft) in ["r-sent", "r-unsent"].iter().zip(&replies) {
-        use sha2::Digest;
         db.execute(
             "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
              VALUES(?,?,?,?,?,?,?,?)",
@@ -5146,13 +5005,7 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
                 bot_id,
                 op,
                 ids[0],
-                // As kept for a reply naming the mention it answers.
-                sha2::Sha256::new()
-                    .chain_update(b"mousse reply to v1")
-                    .chain_update(acked.id())
-                    .chain_update(REPLY)
-                    .finalize()
-                    .to_vec(),
+                [0u8; 32],
                 draft.id(),
                 draft.record(),
                 REPLY
@@ -5233,31 +5086,31 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
             );
             assert_eq!(refused["error"], error, "{token}");
         }
-        for (op, draft) in ["r-sent", "r-unsent"].iter().zip(&replies) {
-            let sent = p.call(
-                "groups.bots.reply",
-                &json!({"groupId":handle,"botId":bot,"opId":op,"channelId":hex::encode(ids[0]),
-                    "text":REPLY,"replyTo":hex::encode(acked.id())}),
-            )["result"]
-                .clone();
-            assert_eq!(sent["messageId"], hex::encode(draft.id()), "{op}");
-            round.push(sent["sequence"].clone());
+        // What became of a bot's replies can still be read.
+        for (op, draft, state) in [
+            ("r-sent", &replies[0], "committed"),
+            ("r-unsent", &replies[1], "not_committed"),
+        ] {
+            let status = json!({"groupId":handle,"botId":bot,"opId":op});
+            let known = p.call("groups.bots.reply.status", &status)["result"].clone();
+            assert_eq!(known["messageId"], hex::encode(draft.id()), "{op}");
+            assert_eq!(known["state"], state, "{op}");
         }
         close(p);
         sequences.push(round);
         assert_eq!(files_with(dir, SENT), Vec::<String>::new());
         assert_eq!(files_with(dir, REPLY), Vec::<String>::new());
     }
-    assert_eq!(sequences[0], ["1", "2", "4", "3", "5"].map(|n| json!(n)));
+    assert_eq!(sequences[0], ["1", "2", "4"].map(|n| json!(n)));
     assert_eq!(sequences[0], sequences[1]);
     let page = e
         .open(&owner, group)
         .await
         .unwrap()
-        .history(ids[0], None)
+        .list(&List::newest(ids[0], 100))
         .await
         .unwrap();
-    assert_eq!(page.head, 5, "each message exactly once");
+    assert_eq!(page.head, 4, "each message exactly once");
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -5346,7 +5199,7 @@ async fn a_damaged_outline_is_never_sent_as_a_new_message() {
         .open(&key(3), group)
         .await
         .unwrap()
-        .history(ids[0], None)
+        .list(&List::newest(ids[0], 100))
         .await
         .unwrap();
     assert_eq!(page.head, 1);
@@ -5860,9 +5713,9 @@ async fn stdio_watch_more_than_eight_groups_and_channels_at_once() {
         .await
         .unwrap();
     let ev = tokio::task::block_in_place(|| p.next_frame());
-    assert_eq!(ev["reason"], "message");
+    assert_eq!(ev["reason"], "messages");
     assert_eq!(ev["channelId"], hex::encode(tenth));
-    assert_eq!(ev["head"], "1");
+    assert_eq!(ev["messages"][0]["sequence"], "1");
     drop(writer);
     p.0.stdin.take();
     let _ = p.0.wait();
@@ -5871,7 +5724,7 @@ async fn stdio_watch_more_than_eight_groups_and_channels_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stdio_watch_resume_floor_visibility_and_reset_required() {
+async fn a_watch_tells_what_expired_and_which_channels_came() {
     let root = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -5907,8 +5760,6 @@ async fn stdio_watch_resume_floor_visibility_and_reset_required() {
     .signed(&owner)
     .unwrap();
     s.send(&kept_msg, ts).unwrap();
-    s.apply([2; 16], 1, Command::SetRetention { days: 1, now: ts })
-        .unwrap();
     let (e, stop, task) = serve(store).await;
     provision(dir, &e, 9, &[(g.group, 3)]);
     let general = hex::encode(g.general);
@@ -5917,33 +5768,25 @@ async fn stdio_watch_resume_floor_visibility_and_reset_required() {
     p.hello();
     let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
 
-    let mut ahead_cursors = serde_json::Map::new();
-    ahead_cursors.insert(general.clone(), json!("99"));
-    let ahead = p.call(
-        "groups.watch",
-        &json!({"groupId":handle,"channelIds":[general],"cursors":ahead_cursors}),
-    );
-    assert_eq!(ahead["error"], "reset_required");
-
-    let mut zero_cursors = serde_json::Map::new();
-    zero_cursors.insert(general.clone(), json!("0"));
-    let started = p.call(
-        "groups.watch",
-        &json!({"groupId":handle,"channelIds":[general],"cursors":zero_cursors,"readSync":true}),
-    );
-    assert_eq!(started["result"]["revision"], "2");
-    assert_eq!(started["result"]["channels"][0]["floor"], "1");
-    assert_eq!(started["result"]["channels"][0]["head"], "2");
-    assert_eq!(started["result"]["channels"][0]["maxRead"], "0");
-    let reset_ev = tokio::task::block_in_place(|| p.next_frame());
-    assert_eq!(reset_ev["reason"], "reset");
-    assert_eq!(reset_ev["cause"], "floor");
-    assert_eq!(reset_ev["floor"], "1");
-    let msg_ev = tokio::task::block_in_place(|| p.next_frame());
-    assert_eq!(msg_ev["reason"], "message");
-    assert_eq!(msg_ev["head"], "2");
-
+    let watch = json!({"groupId":handle,"channelIds":[general]});
+    let started = p.call("groups.watch", &watch)["result"].clone();
+    assert_eq!(started["revision"], "1");
+    assert!(started["channels"][0].get("floor").is_none());
     let mut writer = e.open(&owner, g.group).await.unwrap();
+    let keep = Action::SetRetention(1);
+    writer.command([2; 16], keep).await.unwrap();
+    let expired = events_until(&mut p, |ev| ev["reason"] == "reset");
+    let expired = expired.last().unwrap();
+    assert_eq!(
+        (&expired["cause"], &expired["floor"]),
+        (&json!("floor"), &json!("1"))
+    );
+    // A place told with it is one to go on from.
+    let mut again = watch.clone();
+    again["places"] = json!({ general.clone(): expired["place"] });
+    let again = answer(&mut p, "groups.watch", &again).1["result"].clone();
+    assert_eq!(again["channels"][0]["floor"], "1");
+    assert!(again["channels"][0].get("reset").is_none());
     let added = writer
         .command(
             [12; 16],
@@ -5956,8 +5799,8 @@ async fn stdio_watch_resume_floor_visibility_and_reset_required() {
         .await
         .unwrap()
         .unwrap();
-    let rev_ev = tokio::task::block_in_place(|| p.next_frame());
-    assert_eq!(rev_ev["reason"], "revision");
+    let came = events_until(&mut p, |ev| ev.get("channelsAdded").is_some());
+    let rev_ev = came.last().unwrap();
     assert_eq!(rev_ev["channelsAdded"], json!([hex::encode(added)]));
     drop(writer);
     p.0.stdin.take();
@@ -6121,8 +5964,8 @@ async fn a_message_is_posted_once_however_many_were_sent_before_its_retry() {
     close(p);
     let owner = key(3);
     let mut observer = e.open(&owner, group).await.unwrap();
-    let page = observer.history(general, None).await.unwrap();
-    assert_eq!((page.head, page.rows.len()), (2, 2), "each is there once");
+    let page = observer.list(&List::newest(general, 100)).await.unwrap();
+    assert_eq!((page.head, page.posts.len()), (2, 2), "each is there once");
     assert_eq!(
         count(dir, "SELECT count(*) FROM drafts"),
         2 + 4096 + later() as i64
@@ -6331,7 +6174,11 @@ async fn a_group_is_handed_over_once_with_4096_transfers_before_each_retry() {
     let done = twice(od, None, "groups.transfer.status", &status);
     assert_eq!(done["state"], "committed");
 
-    let head = observer.history(g.general, None).await.unwrap().head;
+    let head = observer
+        .list(&List::newest(g.general, 100))
+        .await
+        .unwrap()
+        .head;
     assert_eq!(head, 2, "one offer and one acceptance");
     assert_eq!(observer.group_info().await.unwrap().revision, revision + 1);
     drop(observer);
@@ -6379,7 +6226,7 @@ async fn a_wiped_profile_is_not_written_again_by_an_open_or_by_what_this_version
         asked = sent["messageId"].clone();
     }
     let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":channel,"text":REPLY,
-        "replyTo":asked});
+        "replyTo":asked,"version":"0"});
     assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
     let mute = json!({"groupId":handle,"opId":"mute","channelId":channel,"muted":true});
     assert!(p.call("groups.channels.mute", &mute)["result"].is_object());
@@ -6679,7 +6526,11 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
     p.0.kill().unwrap();
     p.0.wait().unwrap();
     assert_eq!(
-        observer.history(g.general, None).await.unwrap().head,
+        observer
+            .list(&List::newest(g.general, 100))
+            .await
+            .unwrap()
+            .head,
         2,
         "the server has it"
     );
@@ -6715,7 +6566,14 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
     assert_eq!(retried["messageId"], rows[1]["messageId"]);
     let asked = p.call("groups.open", &asking(&mine, ids));
     assert_eq!(named(&asked), names(&[("2", "canary-local-id")]));
-    assert_eq!(observer.history(g.general, None).await.unwrap().head, 2);
+    assert_eq!(
+        observer
+            .list(&List::newest(g.general, 100))
+            .await
+            .unwrap()
+            .head,
+        2
+    );
     p.finish();
     other.finish();
     drop((observer, relay));
@@ -6776,7 +6634,7 @@ async fn asking_about_sends_reads_a_page_as_before_and_changes_nothing() {
     let mut newest = read.clone();
     newest["before"] = json!("15");
     let asked = p.call("groups.history", &asking(&newest, ids.clone()));
-    assert_eq!(named(&asked), names(&[("14", "m-14")]));
+    assert_eq!(named(&asked), names(&[("1", "m-1"), ("14", "m-14")]));
     // Own sends are never unread. Nothing was marked as read: no shared
     // position, and the journal below holds the sends and no position.
     let info = p.call("groups.channels.info", &read)["result"].clone();
@@ -6818,14 +6676,14 @@ async fn asking_about_sends_reads_a_page_as_before_and_changes_nothing() {
     assert_eq!(named(&asked), names(&[("13", "m-13")]));
     assert_eq!(p.call("groups.channels.info", &read)["result"]["unread"], 0);
     let plain = p.call("groups.open", &read)["result"].clone();
-    assert_eq!(plain["messages"].as_array().unwrap().len(), 12);
+    assert_eq!(plain["messages"].as_array().unwrap().len(), 14);
     assert_eq!(
         p.call("groups.open", &asking(&read, json!([])))["result"],
         plain
     );
     let mut tail = read.clone();
     tail["after"] = json!("13");
-    let asked = p.call("groups.open", &asking(&tail, json!(["m-13", "m-14"])));
+    let asked = p.call("groups.history", &asking(&tail, json!(["m-13", "m-14"])));
     assert_eq!(asked["result"]["messages"].as_array().unwrap().len(), 1);
     assert_eq!(named(&asked), names(&[("14", "m-14")]));
     // Another Group's send is found in that Group only.
@@ -6943,7 +6801,7 @@ async fn a_record_that_disagrees_with_the_message_names_nothing() {
     let asked = p.call("groups.send", &send)["result"].clone();
     assert_eq!(asked["sequence"], "1");
     let reply = json!({"groupId":handle,"botId":hex::encode(bot),"opId":"r-1",
-        "channelId":hex::encode(general),"text":"Yes","replyTo":asked["messageId"]});
+        "channelId":hex::encode(general),"text":"Yes","replyTo":asked["messageId"],"version":"0"});
     assert_eq!(
         p.call("groups.bots.reply", &reply)["result"]["sequence"],
         "2"
@@ -6961,24 +6819,33 @@ async fn a_record_that_disagrees_with_the_message_names_nothing() {
     let theirs = other.prepare(general, "Helper, are you there?").unwrap();
     let sent = other.transmit(&theirs).await.unwrap();
     assert_eq!(sent.acknowledge().await.unwrap().seq, 3);
-    let rows = mine.history(general, None).await.unwrap().rows;
+    let list = List {
+        channel: general,
+        parent: None,
+        at: At::Newest,
+        limit: 50,
+    };
+    let posts = mine.list(&list).await.unwrap().posts;
     let forged = |seq: u64, secret: [u8; 32]| {
-        let row = rows.iter().find(|r| r.seq == seq).unwrap();
-        let m = &row.message;
+        let post = posts.iter().find(|p| p.seq == seq).unwrap();
+        let (m, said) = (&post.wrote, post.said.as_ref().unwrap());
+        let Text::Whole(text) = &said.text else {
+            panic!("a long text");
+        };
         Forged {
             server: e.server,
             message: spaces_core::wire::Message {
-                group: m.group,
-                channel: m.channel,
-                id: m.id,
+                group,
+                channel: post.channel,
+                id: m.message,
                 member: m.member,
                 author: m.author,
                 created: m.created,
-                text: m.text.clone(),
+                text: text.clone(),
             },
             secret,
-            mentions: row.meta.as_ref().map_or(vec![], |m| m.mentions.clone()),
-            bot: row.meta.as_ref().and_then(|m| m.bot),
+            mentions: said.bots.clone(),
+            bot: m.bot,
         }
     };
     close(p);
@@ -6992,14 +6859,13 @@ async fn a_record_that_disagrees_with_the_message_names_nothing() {
     );
 
     type Change = fn(&mut Forged);
-    let changes: [(&str, Change); 9] = [
+    let changes: [(&str, Change); 8] = [
         ("id", |f| f.message.id[0] ^= 1),
         ("group", |f| f.message.group[0] ^= 1),
         ("channel", |f| f.message.channel[0] ^= 1),
         ("member", |f| f.message.member[0] ^= 1),
         ("created", |f| f.message.created -= 1),
         ("server", |f| f.server = key(9).public_key()),
-        ("mentions", |f| f.mentions.clear()),
         ("bot", |f| f.bot = Some([4; 16])),
         ("author", |f| {
             f.secret = [6; 32];
@@ -7071,294 +6937,6 @@ async fn a_record_that_disagrees_with_the_message_names_nothing() {
     task.await.unwrap().unwrap();
 }
 
-/// Names count towards the frame like everything else on a page.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_name_that_no_longer_fits_leaves_out_the_oldest_message() {
-    let profile = tempfile::tempdir().unwrap();
-    let dir = profile.path();
-    #[cfg(unix)]
-    protect(dir, 0o700);
-    let (_, stop, task, _, ids) = one_group(dir, 1).await;
-    let mut p = Pipe::start(dir);
-    p.hello();
-    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let read = json!({"groupId":handle,"channelId":hex::encode(ids[0])});
-    let token = |n: usize| format!("{n}{}", "-".repeat(127));
-    let send = |n: usize, text: &str| {
-        let mut send = read.clone();
-        send["clientMessageId"] = json!(token(n));
-        send["text"] = json!(text);
-        send["mentions"] = json!([]);
-        send
-    };
-    let limit = spaces_core::wire::MESSAGE;
-    // A newline takes two bytes in JSON.
-    let large = format!("a{}", "\n".repeat(limit - 1));
-    for n in 1..=7 {
-        assert!(p
-            .call("groups.send", &send(n, &large))
-            .get("result")
-            .is_some());
-    }
-    let page = p.call("groups.open", &read)["result"].clone();
-    assert_eq!(page["messages"].as_array().unwrap().len(), 7);
-    let bytes = |v: &Value| serde_json::to_vec(v).unwrap().len();
-    // An eighth message that fills the frame but for the read position, which a later open adds.
-    let used = 1 + bytes(&json!({"re":u32::MAX,"result":page}));
-    let around = bytes(&page["messages"][0]) - bytes(&page["messages"][0]["text"]) + 2;
-    let left = mousse_spaces_client::FRAME - used - 1 - around - 20;
-    let newlines = left / 2 - 100;
-    let last = format!(
-        "{}{}",
-        "a".repeat(left - 2 * newlines),
-        "\n".repeat(newlines)
-    );
-    assert!(last.len() <= limit);
-    let sent = p.call("groups.send", &send(8, &last));
-    assert_eq!(sent["result"]["sequence"], "8", "{sent}");
-
-    let asked = json!([token(8), token(1)]);
-    let mut all = read.clone();
-    all["after"] = json!("0");
-    assert_eq!(
-        p.call("groups.open", &asking(&all, asked.clone()))["error"],
-        "limit"
-    );
-    // Own sends are never unread. The refused page marked nothing: this
-    // profile's own position is still 7.
-    assert_eq!(p.call("groups.channels.info", &read)["result"]["unread"], 0);
-    let (q, head) = local_head(p, dir, &read);
-    p = q;
-    assert_eq!(head, 7);
-    let mut newest = read.clone();
-    newest["before"] = json!("9");
-    for (op, read) in [("groups.history", &newest), ("groups.open", &read)] {
-        let whole = p.call(op, read);
-        let whole = whole["result"]["messages"].as_array().unwrap();
-        assert_eq!(whole.len(), 8, "{op}");
-        let page = p.call(op, &asking(read, asked.clone()));
-        let rows = page["result"]["messages"].as_array().unwrap();
-        assert_eq!((rows.len(), &rows[0]["sequence"]), (7, &json!("2")), "{op}");
-        assert_eq!(named(&page), names(&[("8", &token(8))]), "{op}");
-    }
-    assert_eq!(
-        p.call("groups.open", &all)["result"]["messages"]
-            .as_array()
-            .unwrap()
-            .len(),
-        8
-    );
-    // The one left out is on the next older page, with its name.
-    let mut older = read.clone();
-    older["before"] = json!("2");
-    let page = p.call("groups.history", &asking(&older, asked));
-    assert_eq!(named(&page), names(&[("1", &token(1))]));
-    close(p);
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-}
-
-/// Fill a channel so that the last eight messages leave exactly `room` bytes
-/// of a frame, without a read position or any name. The last one is unread.
-fn fill(p: &mut Pipe, read: &Value, room: usize) {
-    let send = |p: &mut Pipe, n: usize, text: &str| {
-        let mut send = read.clone();
-        send["clientMessageId"] = json!(long_id(read, n));
-        send["text"] = json!(text);
-        send["mentions"] = json!([]);
-        let sent = p.call("groups.send", &send);
-        assert!(sent.get("result").is_some(), "{sent}");
-        sent["result"]["sequence"].clone()
-    };
-    let limit = spaces_core::wire::MESSAGE;
-    // A newline takes two bytes in JSON.
-    let large = format!("a{}", "\n".repeat(limit - 1));
-    for n in 1..=7 {
-        send(p, n, &large);
-    }
-    let mut page = p.call("groups.open", read)["result"].clone();
-    page.as_object_mut().unwrap().remove("maxRead");
-    let rows = page["messages"].as_array_mut().unwrap();
-    rows.drain(..rows.len() - 7);
-    let bytes = |v: &Value| serde_json::to_vec(v).unwrap().len();
-    let used = 1 + bytes(&json!({"re":u32::MAX,"result":page}));
-    let around = bytes(&page["messages"][6]) - bytes(&page["messages"][6]["text"]) + 2;
-    let left = mousse_spaces_client::FRAME - used - 1 - around - room;
-    let newlines = left / 2 - 100;
-    let last = "a".repeat(left - 2 * newlines) + &"\n".repeat(newlines);
-    assert!(last.len() <= limit);
-    let head: usize = page["head"].as_str().unwrap().parse().unwrap();
-    assert_eq!(send(p, 8, &last), (head + 1).to_string());
-}
-
-/// This profile's own read position in `read`'s channel, from its file: the
-/// child is closed for the read and started again.
-fn local_head(p: Pipe, dir: &Path, read: &Value) -> (Pipe, i64) {
-    close(p);
-    let channel = read["channelId"].as_str().unwrap();
-    let sql = format!("SELECT coalesce(max(head),0) FROM positions WHERE channel=x'{channel}'");
-    let head = count(dir, &sql);
-    let mut p = Pipe::start(dir);
-    p.hello();
-    (p, head)
-}
-
-/// The longest client message ID, of the n-th message of this channel.
-fn long_id(read: &Value, n: usize) -> String {
-    let channel = read["channelId"].as_str().unwrap();
-    format!("{n}-{channel:-<126}")
-}
-
-/// What a name and a one-digit read position add to a page.
-const NAME: usize = r#","clientMessageId":"""#.len() + 128;
-const POSITION: usize = r#","maxRead":"8""#.len();
-
-/// A page that does not fit is refused before anything is marked as read, here or on the server. One byte more and it
-/// is whole.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_page_is_marked_as_read_only_when_it_fits_with_its_read_position() {
-    let (profile, fresh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let dir = profile.path();
-    #[cfg(unix)]
-    for dir in [dir, fresh.path()] {
-        protect(dir, 0o700);
-    }
-    let rooms = [
-        // Fits until the position is added.
-        (true, NAME),
-        (true, NAME + POSITION - 1),
-        (true, NAME + POSITION),
-        (false, POSITION - 1),
-        (false, POSITION),
-        (false, 0),
-    ];
-    let (e, stop, task, group, ids) = one_group(dir, rooms.len()).await;
-    let mut p = Pipe::start(dir);
-    p.hello();
-    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let rows = |reply: &Value| -> Vec<u64> {
-        let rows = reply["result"]["messages"].as_array().expect("a page");
-        rows.iter()
-            .map(|m| m["sequence"].as_str().unwrap().parse().unwrap())
-            .collect()
-    };
-    for ((name, room), id) in rooms.into_iter().zip(&ids) {
-        let read = json!({"groupId":handle,"channelId":hex::encode(id)});
-        fill(&mut p, &read, room);
-        // Both positions: this profile's own, read from its file, and the
-        // shared one as the server has it. Own sends are never unread.
-        let position = |p: Pipe| {
-            let (mut p, local) = local_head(p, dir, &read);
-            let info = p.call("groups.channels.info", &read)["result"].clone();
-            assert_eq!(info["unread"], 0);
-            (p, (local, info["maxRead"].as_str().map(str::to_owned)))
-        };
-        let (q, before) = position(p);
-        p = q;
-        assert_eq!(before.0, 7);
-        let open = if name {
-            asking(&read, json!([long_id(&read, 8)]))
-        } else {
-            read.clone()
-        };
-        let mut all = open.clone();
-        all["after"] = json!("0");
-        let fits = room >= POSITION + if name { NAME } else { 0 };
-        let whole = p.call("groups.open", &all);
-        if fits {
-            assert_eq!(rows(&whole), (1..=8).collect::<Vec<_>>(), "{name} {room}");
-            assert_eq!(whole["result"]["maxRead"], "8");
-        } else {
-            let (q, after) = position(p);
-            p = q;
-            assert_eq!(after, before, "{name} {room}: {}", whole["error"]);
-            assert_eq!(whole["error"], "limit", "{name} {room}");
-        }
-        // Without `after` the oldest message gives way.
-        let latest = p.call("groups.open", &open);
-        let first = if fits { 1 } else { 2 };
-        assert_eq!(rows(&latest), (first..=8).collect::<Vec<_>>());
-        assert_eq!(latest["result"]["maxRead"], "8");
-        let (q, after) = position(p);
-        p = q;
-        assert_eq!(after, (8, Some("8".into())));
-        let named_rows = if name {
-            vec![("8".into(), long_id(&read, 8))]
-        } else {
-            vec![]
-        };
-        assert_eq!(named(&latest), named_rows);
-        // An older page has no read position to make room for.
-        let mut older = read.clone();
-        older["before"] = json!("9");
-        assert_eq!(rows(&p.call("groups.history", &older)).len(), 8);
-    }
-    close(p);
-    // The first open of a profile has none either: it fits to the last byte.
-    provision(fresh.path(), &e, 8, &[(group, 3)]);
-    let mut p = Pipe::start(fresh.path());
-    p.hello();
-    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let read = json!({"groupId":handle,"channelId":hex::encode(ids.last().unwrap()),"after":"0"});
-    let first = p.call("groups.open", &read);
-    assert_eq!(rows(&first).len(), 8);
-    assert!(first["result"].get("maxRead").is_none());
-    close(p);
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-}
-
-/// Another device reads on while a full page is on its way. The position that comes back has a digit more than the
-/// page has room for.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_read_position_that_grew_too_long_never_costs_the_page() {
-    let Some(ip) = lan_ip() else {
-        eprintln!("skipped: no non-loopback interface");
-        return;
-    };
-    let root = tempfile::tempdir().unwrap();
-    let mut store = Service::open(root.path()).unwrap();
-    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
-    let (e, stop, task, relay) = serve_lan_relayed(store, ip).await;
-    let owner = key(3);
-    let mut other = e.open(&owner, g.group).await.unwrap();
-    let post = async |other: &mut spaces_client::Client<'_>| {
-        let draft = other.prepare(g.general, "hello").unwrap();
-        let sent = other.transmit(&draft).await.unwrap();
-        sent.acknowledge().await.unwrap().seq
-    };
-    let profile = tempfile::tempdir().unwrap();
-    let dir = profile.path();
-    #[cfg(unix)]
-    protect(dir, 0o700);
-    provision(dir, &e, 9, &[(g.group, 3)]);
-    let mut p = Pipe::start(dir);
-    p.hello();
-    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let read = json!({"groupId":handle,"channelId":hex::encode(g.general)});
-    assert_eq!(post(&mut other).await, 1);
-    fill(&mut p, &read, POSITION);
-    let mut tail = read.clone();
-    tail["after"] = json!("1");
-    // The page is the first answer. It has 9 messages when it leaves the server.
-    let wait = std::time::Duration::from_secs(2);
-    relay.hold(1, wait);
-    relay.count_from_now();
-    p.write("groups.open", &tail);
-    relay.wait_for_hold().await;
-    assert_eq!(post(&mut other).await, 10);
-    assert_eq!(other.advance_read(g.general, 10).await.unwrap(), Some(10));
-    assert!(now_ms() < relay.held() + 1900, "too late to prove anything");
-    let page = p.next_frame();
-    assert_eq!(page["result"]["head"], "9", "{}", page["error"]);
-    assert_eq!(page["result"]["messages"].as_array().unwrap().len(), 8);
-    assert!(page["result"].get("maxRead").is_none());
-    close(p);
-    drop((other, relay));
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-}
-
 /// A send as an app keeps it, to repeat it unchanged.
 fn recoverable(read: &Value, n: u8) -> Value {
     let mut send = read.clone();
@@ -7420,10 +6998,10 @@ async fn a_repeated_send_gets_its_first_receipt_from_an_older_and_from_a_new_sto
         assert_eq!(next["result"]["sequence"], "2");
         close(p);
         let mut observer = e.open(&owner, group).await.unwrap();
-        let there = observer.history(*id, None).await.unwrap();
-        assert_eq!((there.head, there.rows.len()), (2, 2));
-        assert_eq!(first["messageId"], hex::encode(there.rows[1].message.id));
-        assert_eq!(send["createdAt"], there.rows[1].message.created);
+        let there = observer.list(&List::newest(*id, 100)).await.unwrap();
+        assert_eq!((there.head, there.posts.len()), (2, 2));
+        assert_eq!(first["messageId"], hex::encode(there.posts[0].id()));
+        assert_eq!(send["createdAt"], there.posts[0].wrote.created);
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -7483,7 +7061,14 @@ async fn a_changed_send_is_refused_and_leaves_the_original_repeatable() {
         }
     }
     for (channel, head) in [(ids[0], 1), (side, 0)] {
-        assert_eq!(observer.history(channel, None).await.unwrap().head, head);
+        assert_eq!(
+            observer
+                .list(&List::newest(channel, 100))
+                .await
+                .unwrap()
+                .head,
+            head
+        );
     }
     drop(observer);
     stop.send(()).unwrap();
@@ -7498,12 +7083,10 @@ async fn a_recoverable_send_is_asked_for_exactly_and_older_callers_keep_theirs()
     protect(dir, 0o700);
     let (e, stop, task, group, ids) = one_group(dir, 1).await;
     let mut p = Pipe::start(dir);
-    p.call("hello", &json!({"version":1}));
+    p.hello();
     let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
     let read = json!({"groupId":handle,"channelId":hex::encode(ids[0])});
     let send = recoverable(&read, 1);
-    assert_eq!(p.call("groups.send", &send)["error"], "invalid_request");
-    let mut p = reopen(p, dir);
     let with = |field: &str, value: Value| {
         let mut send = send.clone();
         send[field] = value;
@@ -7566,7 +7149,14 @@ async fn a_recoverable_send_is_asked_for_exactly_and_older_callers_keep_theirs()
     close(p);
     let owner = key(3);
     let mut observer = e.open(&owner, group).await.unwrap();
-    assert_eq!(observer.history(ids[0], None).await.unwrap().head, 3);
+    assert_eq!(
+        observer
+            .list(&List::newest(ids[0], 100))
+            .await
+            .unwrap()
+            .head,
+        3
+    );
     drop(observer);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -7621,12 +7211,26 @@ async fn a_recoverable_send_waits_for_access() {
     for send in [&arrived, &waiting] {
         assert_eq!(p.call("groups.send", send)["error"], "access_denied");
     }
-    assert_eq!(observer.history(shared, None).await.unwrap().head, 1);
+    assert_eq!(
+        observer
+            .list(&List::newest(shared, 100))
+            .await
+            .unwrap()
+            .head,
+        1
+    );
     let back = Action::UpdateChannel(shared, team(both));
     observer.command([6; 16], back).await.unwrap();
     assert_eq!(p.call("groups.send", &arrived)["result"], first);
     assert_eq!(p.call("groups.send", &waiting)["result"]["sequence"], "2");
-    assert_eq!(observer.history(shared, None).await.unwrap().head, 2);
+    assert_eq!(
+        observer
+            .list(&List::newest(shared, 100))
+            .await
+            .unwrap()
+            .head,
+        2
+    );
     close(p);
     drop(observer);
     stop.send(()).unwrap();
@@ -7746,10 +7350,11 @@ async fn roles_and_a_bots_answer_right_decide_whom_it_answers() {
     let rows = p.call("groups.bots.mentions", &feed)["result"]["mentions"].clone();
     assert_eq!(rows[0]["allowed"], true);
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
-        "text":"On it","replyTo":hex::encode(ask.id())});
-    assert!(p.call("groups.bots.reply", &reply)["result"]["messageId"].is_string());
+        "text":"On it","replyTo":hex::encode(ask.id()),"version":"0"});
+    let first = p.call("groups.bots.reply", &reply)["result"]["messageId"].clone();
+    assert!(first.is_string());
 
-    // Nobody may ask now: the next reply to the same mention is refused and not kept.
+    // Nobody may ask now: the next message of the same answer is refused and not kept.
     let version = read["version"].as_u64().unwrap();
     let nobody =
         p.call("groups.rights.save", &grant("right-2", version, json!([])))["result"].clone();
@@ -7758,7 +7363,7 @@ async fn roles_and_a_bots_answer_right_decide_whom_it_answers() {
         (json!(true), json!([]))
     );
     let mut again = reply.clone();
-    again["opId"] = json!("reply-2");
+    (again["opId"], again["first"]) = (json!("reply-2"), first);
     assert_eq!(
         p.call("groups.bots.reply", &again)["error"],
         "access_denied"
@@ -7895,32 +7500,21 @@ async fn a_demoted_admin_gets_no_holder_list_after_the_change() {
     task.await.unwrap().unwrap();
 }
 
-/// Personal bot admission is desktop (version 2) only. The owner's first
-/// list sends the creating device's Local genesis, so the Group is verified
-/// and the roster is shown. (A Group with no verified genesis fails closed:
-/// `an_ordinary_member_cannot_add_a_personal_bot_yet`.)
+/// The owner's first list sends the creating device's Local genesis, so the
+/// Group is verified and the roster is shown. (A Group with no verified genesis
+/// fails closed: `an_ordinary_member_cannot_add_a_personal_bot_yet`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn personal_admission_is_version_2_only_and_verified_after_the_first_list() {
+async fn personal_admission_is_verified_after_the_first_list() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
     let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
 
-    let mut v1 = Pipe::start(dir);
-    v1.call("hello", &json!({"version":1}));
-    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let group = json!({"groupId":handle});
-    assert_eq!(
-        v1.call("groups.personal.list", &group)["error"],
-        "unsupported"
-    );
-    v1.0.stdin.take();
-    v1.finish();
-
     let mut p = Pipe::start(dir);
     p.hello();
-    p.call("groups.list", &json!({}));
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
     let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
     let listed = p.call("groups.personal.list", &group);
     assert_eq!(listed["result"]["owner"], me, "{listed}");
@@ -8268,9 +7862,11 @@ async fn relay_to(
         .acknowledge()
         .await
         .unwrap();
-    let reply = relay.prepare_reply(channel, "Notes?", vec![notes]).unwrap();
+    let reply = relay
+        .prepare_reply(channel, "Notes?", vec![notes], None)
+        .unwrap();
     relay
-        .transmit_reply(&reply, Some(asked.id()))
+        .transmit(&reply, &answering(asked.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -8373,7 +7969,7 @@ async fn a_personal_bot_asked_by_another_bot_needs_both_people_in_its_grant() {
             m,
             "groups.bots.reply",
             &json!({"groupId":mh,"botId":notes,"opId":op,"channelId":general,
-                "text":"Answer","replyTo":to}),
+                "text":"Answer","replyTo":to,"version":"0"}),
         )
     };
     let lee_key = key(5);
@@ -8396,6 +7992,9 @@ async fn a_personal_bot_asked_by_another_bot_needs_both_people_in_its_grant() {
     assert_eq!(seen["askerId"], json!(hex::encode(lee)), "{seen}");
     assert_eq!(seen["memberId"], json!(hex::encode(kim)), "{seen}");
     assert_eq!(seen["allowed"], true, "{seen}");
+    let on = json!({"groupId":mh,"botId":notes,"channelId":general,"replyTo":to,"version":"0"});
+    let checked = ask(&mut m, "groups.bots.check", &on);
+    assert_eq!(checked["result"], json!({"current":true}), "{checked}");
     // Guarded, the owner's authorization and the revision go together: at
     // any other revision nothing commits, at the Group's it is answered.
     let now = ask(&mut m, "groups.info", &at)["result"]["revision"].clone();
@@ -8405,7 +8004,7 @@ async fn a_personal_bot_asked_by_another_bot_needs_both_people_in_its_grant() {
             m,
             "groups.bots.reply",
             &json!({"groupId":mh,"botId":notes,"opId":"answer-1","channelId":general,
-                "text":"Answer","replyTo":to,"expectedRevision":rev}),
+                "text":"Answer","replyTo":to,"version":"0","expectedRevision":rev}),
         )
     };
     let stale = guarded(&mut m, &json!(earlier));
@@ -9089,7 +8688,7 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
     };
     let reply = |op: &str, to: &Value| {
         json!({"groupId":mh,"botId":hex::encode(bot),"opId":op,"channelId":general,
-            "text":"Here it is","replyTo":to})
+            "text":"Here it is","replyTo":to,"version":"0"})
     };
     let reply_status = |op: &str| json!({"groupId":mh,"botId":hex::encode(bot),"opId":op});
     // Kim's grant is of Mina's term: until Mina agrees to Kim's, it holds
@@ -9800,10 +9399,9 @@ async fn observing_a_personal_bots_calendar_compares_with_its_sealed_pin_only() 
     task.await.unwrap().unwrap();
 }
 
-/// One Group of key 3 on a server that echoes `unbounded-v1` or not.
+/// One Group of key 3.
 async fn mentions_group(
     dir: &Path,
-    unbounded: bool,
 ) -> (
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<std::io::Result<()>>,
@@ -9812,11 +9410,7 @@ async fn mentions_group(
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
-    let (e, stop, task) = if unbounded {
-        serve(store).await
-    } else {
-        serve_legacy(store).await
-    };
+    let (e, stop, task) = serve(store).await;
     provision(dir, &e, 9, &[(g.group, 3)]);
     (stop, task, hex::encode(g.general))
 }
@@ -9859,7 +9453,7 @@ async fn forty_mentions_send_once_and_every_reader_gets_one_merged_list() {
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (stop, task, general) = mentions_group(dir, true).await;
+    let (stop, task, general) = mentions_group(dir).await;
     tokio::task::block_in_place(|| {
         let mut p = Pipe::start(dir);
         p.hello();
@@ -9871,7 +9465,7 @@ async fn forty_mentions_send_once_and_every_reader_gets_one_merged_list() {
             let first = p.call("groups.bots.mentions", &feed)["result"].clone();
             assert_eq!(first["mentions"], json!([]), "{first}");
         }
-        let watch = json!({"groupId":handle,"channelIds":[general],"mentions":true,"limits":true});
+        let watch = json!({"groupId":handle,"channelIds":[general],"limits":true});
         let ack = p.call("groups.watch", &watch);
         assert_eq!(
             ack["result"]["limits"],
@@ -9891,11 +9485,8 @@ async fn forty_mentions_send_once_and_every_reader_gets_one_merged_list() {
 
         // Live: one merged list.
         let live = loop {
-            if let Some(event) = events
-                .iter()
-                .find(|e| e["reason"] == "message" && e["mentions"].is_array())
-            {
-                break event.clone();
+            if let Some(event) = events.iter().find(|e| e["reason"] == "messages") {
+                break event["messages"][0].clone();
             }
             events.push(p.next_frame());
         };
@@ -9903,7 +9494,7 @@ async fn forty_mentions_send_once_and_every_reader_gets_one_merged_list() {
         assert_eq!(live["messageId"], first["result"]["messageId"]);
 
         // History: the same list.
-        let open = json!({"groupId":handle,"channelId":general,"includeMeta":true});
+        let open = json!({"groupId":handle,"channelId":general});
         let (page, _) = call_watching(&mut p, "groups.open", &open);
         let messages = page["result"]["messages"].as_array().unwrap().clone();
         assert_eq!(messages.len(), 1, "{page}");
@@ -9917,42 +9508,6 @@ async fn forty_mentions_send_once_and_every_reader_gets_one_merged_list() {
             assert_eq!(rows.len(), 1, "bot {bot}: {rows:?}");
             assert_eq!(rows[0]["messageId"], first["result"]["messageId"]);
         }
-        p.0.stdin.take();
-        let _ = p.0.wait();
-    });
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-}
-
-/// Against a server without the echo the watch says so, and a send over
-/// the old 32 is refused before anything is sent; 32 still go.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_old_server_gets_no_send_over_32_mentions() {
-    let profile = tempfile::tempdir().unwrap();
-    let dir = profile.path();
-    #[cfg(unix)]
-    protect(dir, 0o700);
-    let (stop, task, general) = mentions_group(dir, false).await;
-    tokio::task::block_in_place(|| {
-        let mut p = Pipe::start(dir);
-        p.hello();
-        let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-        let bots = register_bots(&mut p, &handle, 33);
-        let watch = json!({"groupId":handle,"channelIds":[general],"limits":true});
-        let ack = p.call("groups.watch", &watch);
-        assert_eq!(
-            ack["result"]["limits"],
-            json!({"unbounded":false,"longBody":true}),
-            "{ack}"
-        );
-        let send = json!({"groupId":handle,"channelId":general,"clientMessageId":"too-many",
-            "text":"Too many","mentions":bots});
-        let (refused, _) = call_watching(&mut p, "groups.send", &send);
-        assert_eq!(refused["error"], "update_required", "{refused}");
-        let send = json!({"groupId":handle,"channelId":general,"clientMessageId":"fine",
-            "text":"Fine","mentions":bots[..32]});
-        let (sent, _) = call_watching(&mut p, "groups.send", &send);
-        assert_eq!(sent["result"]["sequence"], "1", "{sent}");
         p.0.stdin.take();
         let _ = p.0.wait();
     });
@@ -9977,10 +9532,10 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     let g = atlas_with_jo(data.path());
     let server = Loopback::new();
     let store = || Service::open(data.path()).unwrap();
-    // First a server from before `unbounded-v1`.
-    let (e, stop, task) = server
-        .serve_legacy("127.0.0.1:0".parse().unwrap(), store(), key(2).public_key())
-        .await;
+    // First a server from before `parts-v1`.
+    let any = "127.0.0.1:0".parse().unwrap();
+    let older = mousse_spaces::Server::without_parts_echo;
+    let (e, stop, task) = server.serve_older(any, store(), older).await;
     let addr = e.address.loopback().unwrap();
     provision(plain_dir.path(), &e, 9, &[(g.group, 3)]);
     provision(asking_dir.path(), &e, 10, &[(g.group, 4)]);
@@ -10010,18 +9565,18 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     let (events, reply) = answer(&mut plain, "groups.watch", &plain_watch);
     assert_eq!(
         keys(&reply),
-        ["channels", "groupId", "private", "watchId"],
+        ["channels", "groupId", "private", "revision", "watchId"],
         "{reply}"
     );
     assert!(!capabilities(&events));
     let (events, reply) = answer(&mut asking, "groups.watch", &asking_watch);
     assert_eq!(
         reply["result"]["limits"],
-        json!({"unbounded":false,"longBody":true})
+        json!({"unbounded":true,"longBody":false})
     );
     assert!(!capabilities(&events), "nothing changed yet");
 
-    // The same server comes back echoing `unbounded-v1`.
+    // The same server comes back echoing `parts-v1`.
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     let (_, stop, task) = server.serve(addr, store(), key(2).public_key()).await;
@@ -10029,7 +9584,7 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     assert!(reply["result"].is_object(), "{reply}");
     assert_eq!(
         keys(&reply),
-        ["channels", "groupId", "private", "watchId"],
+        ["channels", "groupId", "private", "revision", "watchId"],
         "{reply}"
     );
     assert!(!capabilities(&events), "{events:?}");
@@ -10055,11 +9610,6 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
 
     // A flag that is not a boolean is refused, as the other opt-ins are.
     let bad = json!({"groupId":asking_handle,"channelIds":[general],"limits":"yes"});
-    assert_eq!(
-        answer(&mut asking, "groups.watch", &bad).1["error"],
-        "invalid_request"
-    );
-    let bad = json!({"groupId":asking_handle,"channelIds":[general],"mentions":"yes"});
     assert_eq!(
         answer(&mut asking, "groups.watch", &bad).1["error"],
         "invalid_request"
@@ -10369,8 +9919,7 @@ async fn a_personal_record_past_one_frame_is_refused_as_limit_and_nothing_change
 
 /// A desktop declares in `hello` what its readers take past old caps; the
 /// reply names the abilities this build announces (known ones only). A
-/// hello without them answers exactly as before, and version 1 cannot
-/// declare.
+/// hello without them answers without the field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hello_declares_the_known_abilities_only() {
     let data = Box::leak(Box::new(tempfile::tempdir().unwrap()));
@@ -10393,14 +9942,6 @@ async fn hello_declares_the_known_abilities_only() {
     );
     p.0.stdin.take();
     p.finish();
-    let mut v1 = Pipe::start(root.path());
-    let refused = v1.call(
-        "hello",
-        &json!({"version":1,"abilities":["approvals-uncapped"]}),
-    );
-    assert_eq!(refused["error"], "unsupported", "{refused}");
-    v1.0.stdin.take();
-    v1.finish();
     let mut plain = Pipe::start(root.path());
     plain.hello();
     plain.0.stdin.take();
@@ -10500,25 +10041,17 @@ async fn bot_text_passes_the_old_limits_once_every_device_announced_it() {
     task.await.unwrap().unwrap();
 }
 
-/// Long texts over stdio (`parts-v1`, Stage L, #208). A server without long
-/// bodies gets `limit` before anything is sent and the connection stays up;
-/// once the same server echoes `parts-v1`, an opted-in watch reports
-/// `longBody` and the change, a long text commits once even when sent again,
-/// `groups.open` shows it whole, and an older reader sees the lead-in.
+/// A long text (`parts-v1`, Stage L, #208) commits once, also when it is sent
+/// again: it is rebuilt from the outbox. `groups.open` shows it whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_long_text_round_trips_once_and_old_peers_see_the_lead_in() {
+async fn a_long_text_round_trips_once() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
     let data = tempfile::tempdir().unwrap();
     let g = atlas_with_jo(data.path());
-    let server = Loopback::new();
-    let store = || Service::open(data.path()).unwrap();
-    let (e, stop, task) = server
-        .serve_without_parts("127.0.0.1:0".parse().unwrap(), store(), key(2).public_key())
-        .await;
-    let addr = e.address.loopback().unwrap();
+    let (e, stop, task) = serve(Service::open(data.path()).unwrap()).await;
     provision(dir, &e, 9, &[(g.group, 3)]);
     let general = hex::encode(g.general);
     let mut body = String::new();
@@ -10529,58 +10062,19 @@ async fn a_long_text_round_trips_once_and_old_peers_see_the_lead_in() {
     p.hello();
     let handle =
         answer(&mut p, "groups.list", &json!({})).1["result"]["groups"][0]["groupId"].clone();
-    let watch = json!({"groupId":handle,"channelIds":[general],"limits":true});
-    let send = |id: &str, text: &str| {
-        json!({"groupId":handle,"channelId":general,"clientMessageId":id,"text":text,
-            "mentions":[]})
-    };
-
-    // No long bodies yet: refused locally; the connection still sends.
-    let (_, reply) = answer(&mut p, "groups.watch", &watch);
-    assert_eq!(reply["result"]["limits"]["longBody"], false, "{reply}");
-    assert_eq!(
-        answer(&mut p, "groups.send", &send("long-0", &body)).1["error"],
-        "limit"
-    );
-    let (_, sent) = answer(&mut p, "groups.send", &send("short-1", "Hi"));
-    assert_eq!(sent["result"]["sequence"], "1", "{sent}");
-
-    // The same server comes back with long bodies.
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-    let (_, stop, task) = server.serve(addr, store(), key(2).public_key()).await;
-    let (_, reply) = answer(&mut p, "groups.watch", &watch);
-    assert_eq!(reply["result"]["limits"]["longBody"], true, "{reply}");
-    let changed = events_until(&mut p, |e| e["reason"] == "capabilities");
-    assert_eq!(
-        changed.last().unwrap()["limits"],
-        json!({"unbounded":true,"longBody":true})
-    );
-
-    let (_, first) = answer(&mut p, "groups.send", &send("long-1", &body));
-    assert_eq!(first["result"]["sequence"], "2", "{first}");
+    let send = json!({"groupId":handle,"channelId":general,"clientMessageId":"long-1",
+        "text":body,"mentions":[]});
+    let (_, first) = answer(&mut p, "groups.send", &send);
+    assert_eq!(first["result"]["sequence"], "1", "{first}");
     // Sent again (a lost reply): rebuilt from the outbox, the same message.
-    let (_, again) = answer(&mut p, "groups.send", &send("long-1", &body));
+    let (_, again) = answer(&mut p, "groups.send", &send);
     assert_eq!(again["result"], first["result"]);
 
-    let open = json!({"groupId":handle,"channelId":general,"includeMeta":true});
+    let open = json!({"groupId":handle,"channelId":general});
     let (_, page) = answer(&mut p, "groups.open", &open);
     let messages = page["result"]["messages"].as_array().unwrap().clone();
-    assert_eq!(messages.len(), 2, "{page}");
-    assert_eq!(messages[1]["text"], json!(body));
-
-    // An older reader: the bounded lead-in.
-    let mut old = e.clone();
-    old.declare_features = false;
-    let mina = key(3);
-    let mut reader = old.open(&mina, g.group).await.unwrap();
-    let rows = reader.history(g.general, None).await.unwrap().rows;
-    let lead = rows.iter().find(|r| r.seq == 2).unwrap();
-    assert!(lead.body.is_none());
-    let text = &lead.message.text;
-    assert!(text.len() <= spaces_core::wire::MESSAGE);
-    assert!(text.ends_with(spaces_core::wire::body::CONTINUATION));
-    assert!(body.starts_with(&text[..text.len() - spaces_core::wire::body::CONTINUATION.len()]));
+    assert_eq!(messages.len(), 1, "{page}");
+    assert_eq!(messages[0]["text"], json!(body));
 
     close(p);
     stop.send(()).unwrap();
@@ -10775,7 +10269,7 @@ async fn a_watch_answers_first_and_then_does_what_it_owes() {
     let draft = jo.prepare(g.general, "Hello").unwrap();
     let sent = jo.transmit(&draft).await.unwrap();
     sent.acknowledge().await.unwrap();
-    let events = events_until(&mut p, |e| e["reason"] == "message");
+    let events = events_until(&mut p, |e| e["reason"] == "messages");
     let told: Vec<_> = events.iter().filter(|e| !e["uncapped"].is_null()).collect();
     assert_eq!(told.len(), 1, "{events:?}");
     assert_eq!(told[0]["uncapped"], none);
@@ -10819,6 +10313,65 @@ async fn a_watch_answers_first_and_then_does_what_it_owes() {
     let told = events_until(&mut p, |e| e["reason"] == "uncapped").pop();
     assert_eq!(told.unwrap()["uncapped"], both);
 
+    // Two watches one right after the other are each told.
+    for watched in [(); 2].map(|()| reply_past_events(&mut p, "groups.watch", &watch)) {
+        let told = events_until(&mut p, |e| e["reason"] == "uncapped").pop();
+        assert_eq!(told.unwrap()["watchId"], watched["result"]["watchId"]);
+    }
+
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Only a server restored from a copy has a removed message back. One that
+/// wasn't says so in the answer to a watch, also to an app that has no place:
+/// whatever a device removed, its watches ask for nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_looks_at_no_removal_while_the_server_lost_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let g = atlas_with_jo(root.path());
+    let store = Service::open(root.path()).unwrap();
+    let (e, stop, task, relay) = serve_relayed(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let general = hex::encode(g.general);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let slips: Vec<Value> = (0..5)
+        .map(|n| {
+            let send = json!({"groupId":handle,"channelId":general,"text":"By mistake",
+                "clientMessageId":format!("m-{n}"),"mentions":[]});
+            p.call("groups.send", &send)["result"]["messageId"].clone()
+        })
+        .collect();
+    // The answers before that of a new watch, and what comes after it.
+    let watch = json!({"groupId":handle,"channelIds":[general]});
+    let asked = async |p: &mut Pipe| {
+        relay.quiet().await;
+        let before = relay.answers();
+        let watched = reply_past_events(p, "groups.watch", &watch);
+        assert!(watched["result"].is_object(), "{watched}");
+        let answered = relay.answers();
+        relay.quiet().await;
+        (answered - before, relay.answers() - answered)
+    };
+    // Whatever a first watch does once is done before counting.
+    asked(&mut p).await;
+    let (first, after) = asked(&mut p).await;
+    for (n, id) in slips.iter().enumerate() {
+        let remove = json!({"groupId":handle,"channelId":general,"messageId":id,
+            "opId":hex::encode([n as u8 + 1; 16]),"createdAt":1000});
+        let removed = reply_past_events(&mut p, "groups.messages.remove", &remove);
+        assert_eq!(removed["result"]["state"], "saved", "{removed}");
+    }
+    for _ in 0..2 {
+        assert_eq!(asked(&mut p).await, (first, after));
+    }
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -10883,6 +10436,114 @@ async fn each_group_keeps_one_connection_until_it_is_left_or_the_client_ends() {
     task.await.unwrap().unwrap();
 }
 
+/// A square WebP file of `len` bytes, filled with `n`.
+fn webp(n: u8, len: u32) -> Vec<u8> {
+    let head = [&(len - 8).to_le_bytes()[..], b"WEBPVP8L"].concat();
+    let image = [&(len - 20).to_le_bytes()[..], &[0x2f, 0x3f, 0xc0, 0x0f, 0]].concat();
+    let mut raw = [&b"RIFF"[..], &head, &image].concat();
+    raw.resize(len as usize, n);
+    raw
+}
+
+/// Somebody's picture reaches the others who are connected, at the largest
+/// size too, and the client writes none of it down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_reaches_everybody_connected_and_stays_out_of_the_clients_file() {
+    use sha2::{Digest, Sha256};
+    let data = tempfile::tempdir().unwrap();
+    let g = atlas_with_jo(data.path());
+    let (e, stop, task) = serve(Service::open(data.path()).unwrap()).await;
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let start = |n: usize| {
+        let dir = dirs[n].path();
+        #[cfg(unix)]
+        protect(dir, 0o700);
+        provision(dir, &e, 9 + n as u8, &[(g.group, 3 + n as u8)]);
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+        (p, json!({ "groupId": handle }))
+    };
+    let ((mut mina, hers), (mut jo, his)) = (start(0), start(1));
+    let info = |p: &mut Pipe, group: &Value| answer(p, "groups.info", group).1["result"].clone();
+    let me = info(&mut jo, &his)["myMemberId"].clone();
+    let set = |p: &mut Pipe, op: &str, picture: Value| {
+        let revision = info(p, &his)["revision"].clone();
+        let input = json!({"groupId":his["groupId"],"opId":op,"expectedRevision":revision,
+            "picture":picture});
+        answer(p, "groups.picture.set", &input).1
+    };
+    // Jo's row, as this person's app gets it.
+    let row = |p: &mut Pipe, group: &Value| {
+        let members = info(p, group)["members"].as_array().unwrap().clone();
+        members.into_iter().find(|m| m["memberId"] == me).unwrap()
+    };
+    let read = |p: &mut Pipe, picture: &Value| {
+        let input = json!({"groupId":hers["groupId"],"memberId":me,"picture":picture});
+        answer(p, "groups.picture.read", &input).1
+    };
+    let mut watch = hers.clone();
+    watch["channelIds"] = json!([hex::encode(g.general)]);
+    assert!(answer(&mut mina, "groups.watch", &watch).1["result"].is_object());
+
+    let main = webp(9, 100 * 1024);
+    let fingerprint = json!(hex::encode(Sha256::digest(&main)));
+    let mark = "5a".repeat(32);
+    let done = set(&mut jo, "p-1", json!({"data":b64(&main),"follows":mark}));
+    assert_eq!(done["result"]["picture"], fingerprint, "{done}");
+    events_until(&mut mina, |ev| ev["reason"] == "revision");
+    assert_eq!(row(&mut jo, &his)["follows"], json!(mark));
+    let seen = row(&mut mina, &hers);
+    assert_eq!(
+        (&seen["picture"], seen.get("follows")),
+        (&fingerprint, None)
+    );
+    let got = read(&mut mina, &fingerprint)["result"].clone();
+    assert!(got["data"] == json!(b64(&main)));
+
+    // Refused before anything is sent.
+    let png = b64(b"\x89PNG\r\n\x1a\n");
+    for (op, picture, code) in [
+        (
+            "p-2",
+            json!({"data":b64(&webp(9, 100 * 1024 + 2))}),
+            "limit",
+        ),
+        ("p-3", json!({ "data": png }), "invalid_request"),
+        (
+            "p-4",
+            json!({"data":b64(&main),"follows":"5a"}),
+            "invalid_request",
+        ),
+    ] {
+        assert_eq!(set(&mut jo, op, picture)["error"], code);
+    }
+    assert_eq!(row(&mut jo, &his)["picture"], fingerprint);
+
+    // Another one takes its place, and then none. An answer that was lost is
+    // there to ask for.
+    let done = set(&mut jo, "p-5", json!({"data":b64(&webp(7, 500))}));
+    let status = json!({"groupId":his["groupId"],"opId":"p-5"});
+    let again = answer(&mut jo, "groups.commands.status", &status).1;
+    assert_eq!(again["result"]["result"], done["result"], "{again}");
+    assert_eq!(read(&mut mina, &fingerprint)["error"], "gone");
+    let done = set(&mut jo, "p-6", Value::Null);
+    assert_eq!(done["result"]["picture"], Value::Null, "{done}");
+    let last = row(&mut mina, &hers);
+    assert!(last.get("picture").is_none(), "{last}");
+
+    close(mina);
+    close(jo);
+    for dir in &dirs {
+        for file in fs::read_dir(dir.path()).unwrap() {
+            let raw = fs::read(file.unwrap().path()).unwrap_or_default();
+            assert!(!raw.windows(64).any(|w| w == [9; 64] || w == [7; 64]));
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// A reply checked at one revision (`expectedRevision`) is refused once the
 /// Group has moved on, and nothing is kept: the same opId goes once its
 /// readers are checked again, and a repeat then answers from its receipt.
@@ -10907,7 +10568,7 @@ async fn a_guarded_reply_commits_only_at_the_revision_it_names() {
     assert_ne!(now, checked);
 
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
-        "text":"On it","replyTo":asked,"expectedRevision":checked});
+        "text":"On it","replyTo":asked,"version":"0","expectedRevision":checked});
     assert_eq!(
         p.call("groups.bots.reply", &reply)["error"],
         "stale_revision"
@@ -10925,11 +10586,12 @@ async fn a_guarded_reply_commits_only_at_the_revision_it_names() {
     // A long answer goes as several replies to one mention, each guarded.
     let mut next = again.clone();
     next["opId"] = json!("reply-4");
+    next["first"] = sent["messageId"].clone();
     next["text"] = json!("And the rest");
     let piece = p.call("groups.bots.reply", &next);
     assert!(piece["result"]["sequence"].is_string(), "{piece}");
 
-    // Only a plain decimal, and only with the mention it answers.
+    // Only a plain decimal.
     for bad in [json!("01"), json!("-1"), json!(""), json!(7)] {
         let mut odd = reply.clone();
         odd["opId"] = json!("reply-2");
@@ -10939,13 +10601,6 @@ async fn a_guarded_reply_commits_only_at_the_revision_it_names() {
             "invalid_request"
         );
     }
-    let mut unanswered = again.clone();
-    unanswered["opId"] = json!("reply-3");
-    unanswered.as_object_mut().unwrap().remove("replyTo");
-    assert_eq!(
-        p.call("groups.bots.reply", &unanswered)["error"],
-        "invalid_request"
-    );
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -10958,7 +10613,8 @@ async fn a_guarded_reply_commits_only_at_the_revision_it_names() {
 /// revision the retry names, and never posted twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
-    use sha2::Digest;
+    use sha2::{Digest, Sha256};
+    use spaces_core::wire::{bytes, pack, text, Value::Array};
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
     #[cfg(unix)]
@@ -10966,11 +10622,12 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
     let (e, stop, task, group, ids, mut p, handle, bot, _) = bot_group(dir).await;
     answer_everyone(&mut p, &handle, &bot);
     let general = hex::encode(ids[0]);
-    let asked = mention(&mut p, &handle, &general, &bot, "ask-1");
-    let asked_id: [u8; 16] = hex::decode(asked.as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
+    // One question each: it takes one answer.
+    let asked = ["ask-1", "ask-2"].map(|op| mention(&mut p, &handle, &general, &bot, op));
+    let asked_id = |n: usize| -> [u8; 16] {
+        let id = hex::decode(asked[n].as_str().unwrap()).unwrap();
+        id.try_into().unwrap()
+    };
     let checked = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
     close(p);
     let scope = handle.as_str().unwrap();
@@ -10987,11 +10644,17 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
         mousse_net_core::identity::SoftwareKey::from_secret_bytes(&secret.try_into().unwrap())
             .unwrap();
     let mut runner = e.open_bot(&bot_key, group).await.unwrap();
-    let in_flight = runner.prepare_reply(ids[0], REPLY, vec![]).unwrap();
-    let landed = runner.prepare_reply(ids[0], REPLY, vec![]).unwrap();
+    let in_flight = runner.prepare_reply(ids[0], REPLY, vec![], None).unwrap();
+    let landed = runner.prepare_reply(ids[0], REPLY, vec![], None).unwrap();
     // Both were kept before they were sent, as `groups.bots.reply` keeps them.
     let db = database(dir);
-    for (op, draft) in [("reply-1", &in_flight), ("reply-2", &landed)] {
+    for (n, op, draft) in [(0, "reply-1", &in_flight), (1, "reply-2", &landed)] {
+        let says = [
+            (1, text(REPLY)),
+            (2, Array(vec![])),
+            (3, bytes(&asked_id(n))),
+        ];
+        let digest: [u8; 32] = Sha256::digest(pack(says.into())).into();
         db.execute(
             "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
              VALUES(?,?,?,?,?,?,?)",
@@ -11000,12 +10663,7 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
                 bot_id,
                 op,
                 ids[0],
-                sha2::Sha256::new()
-                    .chain_update(b"mousse reply to v1")
-                    .chain_update(asked_id)
-                    .chain_update(REPLY)
-                    .finalize()
-                    .to_vec(),
+                digest,
                 draft.id(),
                 draft.outline().encode()
             ],
@@ -11015,7 +10673,7 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
     drop(db);
     // The earlier try of reply-2 commits after its acknowledgement was lost.
     runner
-        .transmit_reply(&landed, Some(asked_id))
+        .transmit(&landed, &answering(asked_id(1)))
         .await
         .unwrap()
         .acknowledge()
@@ -11030,11 +10688,11 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
         "name":"Other"});
     assert!(p.call("groups.bots.register", &register)["result"].is_object());
     let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
-    let reply = |op: &str, rev: &Value| {
+    let reply = |n: usize, op: &str, rev: &Value| {
         json!({"groupId":handle,"botId":bot,"opId":op,"channelId":general,
-            "text":REPLY,"replyTo":asked,"expectedRevision":rev})
+            "text":REPLY,"replyTo":asked[n],"version":"0","expectedRevision":rev})
     };
-    let refused = p.call("groups.bots.reply", &reply("reply-1", &checked));
+    let refused = p.call("groups.bots.reply", &reply(0, "reply-1", &checked));
     assert_eq!(refused["error"], "stale_revision", "{refused}");
     // The client holds its database exclusively: read it once it is closed.
     close(p);
@@ -11042,13 +10700,13 @@ async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
     assert_eq!(count(dir, kept), 1);
     let mut p = Pipe::start(dir);
     p.hello();
-    let sent = p.call("groups.bots.reply", &reply("reply-1", &now))["result"].clone();
+    let sent = p.call("groups.bots.reply", &reply(0, "reply-1", &now))["result"].clone();
     assert_eq!(
         sent["messageId"],
         json!(hex::encode(in_flight.id())),
         "{sent}"
     );
-    let answered = p.call("groups.bots.reply", &reply("reply-2", &checked))["result"].clone();
+    let answered = p.call("groups.bots.reply", &reply(1, "reply-2", &checked))["result"].clone();
     assert_eq!(
         answered["messageId"],
         json!(hex::encode(landed.id())),
@@ -11085,7 +10743,11 @@ async fn an_old_server_gets_no_guarded_reply() {
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
     let server = Loopback::new();
     let (e, stop, task) = server
-        .serve_without_guarded("127.0.0.1:0".parse().unwrap(), store, key(2).public_key())
+        .serve_older(
+            "127.0.0.1:0".parse().unwrap(),
+            store,
+            mousse_spaces::Server::without_guarded_echo,
+        )
         .await;
     provision(dir, &e, 9, &[(g.group, 3)]);
     let mut p = Pipe::start(dir);
@@ -11103,7 +10765,7 @@ async fn an_old_server_gets_no_guarded_reply() {
     let asked = mention(&mut p, &handle, &general, &bot, "ask-1");
     let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
     let guarded = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
-        "text":"On it","replyTo":asked,"expectedRevision":now});
+        "text":"On it","replyTo":asked,"version":"0","expectedRevision":now});
     assert_eq!(
         p.call("groups.bots.reply", &guarded)["error"],
         "unsupported"
@@ -11125,9 +10787,11 @@ async fn an_old_server_gets_no_guarded_reply() {
     let store = Service::open(root.path()).unwrap();
     let (_, stop, task) = server.serve(addr, store, key(2).public_key()).await;
     assert!(offers_guarded(&mut p, &handle));
+    let asked = mention(&mut p, &handle, &general, &bot, "ask-2");
     let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
     let mut again = guarded.clone();
     again["opId"] = json!("reply-2");
+    again["replyTo"] = asked;
     again["expectedRevision"] = now;
     let sent = p.call("groups.bots.reply", &again);
     assert!(sent["result"]["sequence"].is_string(), "{sent}");

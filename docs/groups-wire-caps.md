@@ -197,25 +197,10 @@ Existing, reused:
 - **`challenge` field 2**: the server's echo (`dispatch.rs:856-881`). The client matches only names it knows and
   ignores echoes when it did not declare (`transport.rs:615-637`).
 - **Per-connection degrade precedents**:
-  - live annotations are left out unless declared (`mousse-spaces/src/dispatch/live.rs:371`, `:436-447`);
-  - `mentions` row field 7 is sent only when `roles_ok` (`mousse-spaces/src/bot.rs:91`);
-  - a bot's `mentions` request gets mentions in other bots' replies only with request field 3 = 1, which a
-    client sends only after the `bot-asks-v1` echo; each such row carries its root as row field 9 (a map:
-    1 = the root's signed message, 2 = its signed annotation). Those rows live only in the store's
-    `bot_asks` table, never in `mentions`, and share its cursor sequence. Without field 3 they are not
-    read, so an old bot never sees one and pages past them (this is not an item an old reader could
-    decode, so rule 5 below does not apply). An older server build reads only `mentions`, so after a
-    rollback it neither delivers such a row nor accepts a reply to one. **Row field 9 is claimed by `bot-asks-v1`**;
-  - the bot `mentions` row as served now: 1-6 as before, 7 `allowed` (`roles-v1`), 8 the mentions extension
-    (`unbounded-v1`), 9 the root (`bot-asks-v1`, only on a bot's mention when asked), 10 the files record
-    (`files-v1`; never for a bot's mention, whose message has no files the bot may read). History rows: 5 the
-    extension, 6 reserved for the long body (`long-body-v1`, not served yet), 7 the files record. A page is cut
-    so its rows fit one reply frame, always keeping its first row; the size counts the message, annotation,
-    extension, root message, root annotation and files record of each row (`wire::row_fits`). A bot's reply
-    that would start a bot is refused with `limit` at commit when its row, with the root, could not fit a
-    page alone, so no row ever blocks a bot's feed;
+  - the bot `mentions` rows had fields of their own for each feature (7 to 11). Since `message-changes-v1` a row
+    holds the question as a whole message, and a bot that does not declare that name cannot sign in (README, "A
+    bot answers the question as it stands");
   - `max_read` is stripped without `read-sync` (`dispatch.rs:1192`);
-  - a retention floor without `retention-floor` gets `update_required` (`dispatch.rs:1583`);
   - large rosters page, or get `update_required` (`dispatch.rs:1221`).
 - **Parts precedent**: `large-commands` + `command.part` {digest, offset, ≤12 KiB}, then `command` {digest}. The
   server checks offset continuity and SHA-256, and uses an upload once (`dispatch.rs:509-566`; client
@@ -265,8 +250,10 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
   - 10 declared today (`spaces-client/src/transport.rs:573-588`).
   - 4 from this plan: `unbounded-v1`, `parts-v1` (was `long-body-v1`), `sealed-unbounded-v1`, `sealed-long-v1`.
   - `device-request-pages` (store PR #165).
-  - 1 watch-changes feature (being designed).
+  - 1 watch-changes feature.
   - `files-v1` and `reactions-v1` (#166).
+  - `message-changes-v1` replaced five of them: `retention-floor`, `live-annotations`, `watch-resume`, the
+    watch-changes feature and `reactions-v1`. Clients declare 13 names since.
   - `account-devices` (#156, `docs/groups-account-devices.md`).
 - **Rule: one `hello` with every name; 16 only to a server that refused them.**
   - **Relaxed bound ships first.** The first server release that adds any new name also replaces the 16-name
@@ -275,13 +262,12 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
   - **First `hello` of a connection:** every name, today's 10 and then new names in this fixed priority order:
     1. `unbounded-v1`
     2. `device-request-pages`
-    3. the watch-changes feature
-    4. `parts-v1` (the place reserved for `long-body-v1`)
-    5. `files-v1`
-    6. `reactions-v1`
-    7. `account-devices`
-    8. `sealed-unbounded-v1`
-    9. `sealed-long-v1`
+    3. `files-v1`
+    4. `account-devices`
+    5. `parts-v1` (the place reserved for `long-body-v1`)
+    6. `message-changes-v1`
+    7. `sealed-unbounded-v1`
+    8. `sealed-long-v1`
   - **Refused:** a server older than `hello-names-v1` refuses that `hello`. The client then sends the first 16 names,
     and to one that refuses these too, none. Which of the two a server took is remembered for a while by its address
     and signing key, only once its signed challenge and the login both verified, and not when it echoed
@@ -428,9 +414,9 @@ Server (`mousse-spaces`, `spaces-store`):
       deletes the annotation (`forget_message_meta` trigger, `spaces-store/src/bots.rs:463-466`). So an exact
       retry *without* an annotation matches, and a retry *with* one is `id_conflict` today, even when it is
       byte-identical to the original.
-    - **Decision: keep today's behaviour** (recommended, smallest; owner decision 10). W changes no legacy retry
-      rule. A client whose annotated draft gets `id_conflict` after retention reconciles from history as it does
-      today. Changing it would mean keeping annotations of purged messages, which retention exists to remove.
+    - **Changed since (format 5):** every message with an annotation has an identity now, written when an older
+      file is raised, so its exact retry is answered after retention too. Only what had expired by then keeps the
+      rule above.
   - A retry that **adds** an extension or body to a legacy record is `id_conflict`. Extended content can never be
     attached to a message that was first committed without it.
   - **Extended record**: matches only on the full identity, live or purged, including a bot's reply receipt.
@@ -448,7 +434,6 @@ What the server sends a connection without `unbounded-v1`:
 | Item | To an old reader |
 |---|---|
 | Message with more than 32 mentions | the row as today, with its v1 annotation (bot ID and 32 mentions); the extension record is not sent |
-| Bot `mentions` page with a row whose v1 annotation does not name that bot (named only in the extension) | `update_required` (field 6 is required and the row is `finish`ed, `spaces-client/src/bot.rs:217-223`; skipping would lose the request silently). The same for a bot's mention, but only on a request that asked for bots' mentions (field 3); one that did not never reads those rows and pages past them |
 | History page whose rows would exceed `FRAME` | cannot occur: rows to old readers stay ≤ 16.5 KiB + 1 KiB, and 12 fit |
 | Owner stream with more than 4,096 entries | `update_required` on the first page (the old total check would fail anyway) |
 | Requests chain over the old step or receiver counts | `update_required` |
@@ -582,11 +567,11 @@ and length at commit and when read. Kept as the design record.
   any other) takes the next value at ship time, in the order formats ship; no value is reserved ahead. Floors are
   ordinal: a build that understands floor N understands every format at or below N. It is stored as
   `user_version = base + 16 × floor`; `base` is today's value, keeping the rights mark.
-- It is raised in the same transaction as the first write that an older build would read differently, and never
-  lowered. For W that is the first extended message or over-cap item, not the first W write (section 5, Stage W).
-  Legacy columns are never repurposed, so ordinary writes below the floor stay readable by older builds.
+- Up to floor 4 it was raised with the first write that an older build would read differently. **From floor 5
+  (replies and changes) the first open by a newer build raises the file**, in one transaction with the tables of
+  that format (`spaces-store/src/upgrade.rs`). So a build finds one format in every file it has open.
 - Every code path that writes `user_version` (file creation, `rights::ensure`, limits initialisation, admission
-  setup) goes through one helper that keeps `max(floor)` and the rights mark.
+  setup) goes through one helper that keeps the floor and the rights mark.
 - A build refuses a file whose floor is above what it reads. Builds from before this plan refuse any value with a
   floor, because `files.rs` already refuses unknown versions.
 
@@ -697,11 +682,11 @@ values. So the gate is per owner, in the owner stream, ahead of the server-store
   stream `devices.abilities`, sealed like every owner entry. `seal` must be the key that signed the entry's
   key record, so no device speaks for another. `abilities` is sorted, known names only:
   `approvals-uncapped` (approval cards) and `bot-text-uncapped` (personal bot name, about and skills).
-- **Who announces.** The desktop declares the abilities in `hello` (`abilities`, version 2) once its readers
+- **Who announces.** The desktop declares the abilities in `hello` (`abilities`) once its readers
   take larger values; the helper announces the known ones and names them in its reply. A desktop that
   declares nothing writes nothing. A device writes after a Group's first verified watch in each process, and
   only when its latest record says something else or was sealed to other devices than the ones enrolled now.
-- **Host API.** A stdio host declares with `groups.abilities {"abilities":[...]}` (version 2), which returns
+- **Host API.** A stdio host declares with `groups.abilities {"abilities":[...]}`, which returns
   `{"abilities":[...]}`, the known names it took. `hello`'s `abilities` field does the same and keeps working. Older
   clients refuse unknown fields, so a host sends a plain `hello` first and uses the op only when `groups.abilities`
   is in the reply's capabilities. `groups.uncapped` there means the watch's `uncapped` opt-in is understood. A library
@@ -1059,19 +1044,14 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
   while live, returns its original receipt; the same for a bot's reply receipt, live and purged. A retry that adds
   an extension to such a message is `id_conflict`. A W extended message purged and then retried exactly returns
   its receipt, and with a changed extension it is `id_conflict`.
-- **Purged annotated person messages (today's behaviour, kept)**, as a separate test: after retention purges an
-  annotated message, an exact retry without the annotation returns the original receipt; a byte-identical retry
-  with the annotation is `id_conflict`, on both the pre-W and the W build.
+- **Purged annotated person messages**: after retention purges an annotated message, its exact retry returns the
+  original receipt and one without the annotation is `id_conflict`.
 - **Publication receipts**: a 4,097- and a 40,960-reader publication. `approval.publish` and `approval.lookup`
   both return a reference that reads back in parts to a receipt verifying against the keeper's key. A
   non-owner's read of the reference is refused. An undeclared connection gets the inline form or
   `update_required`.
 - **Send after rekey**: a reader is added (epoch moves), a new record is stored, and the next send passes
   `private_check_sealed` through `private.keys` and commits. The same happens with 1,000 earlier epochs.
-- **Rollback after ordinary W writes**: a file with only ordinary W messages (no extended ones) has no raised floor.
-  It opens on the pre-W build, which serves those messages and resolves their exact retries; its retention still
-  runs (positional copy into `purged_messages`). After the first extended message the floor is W and the pre-W
-  build refuses the file.
 - **Publications**: 4,097 and 40,960 readers go up by parts and decode from the upload.
 - **Retry identity (from W)**: a resend after reconnect with the same records commits once. A resend that adds,
   drops or changes the extension (or, in L, the body) is `id_conflict`, including after retention purged the

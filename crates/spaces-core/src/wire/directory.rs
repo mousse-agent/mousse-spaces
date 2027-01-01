@@ -1,7 +1,7 @@
 //! Member-facing reads. Requests are closed maps, responses allow extensions.
 use super::{
-    bytes, count, ensure, flag, optional_id, pack, read_ids, shown, text, Fields, Invalid, Result,
-    Value, Value::*,
+    bytes, count, ensure, flag, optional_count, optional_id, pack, pictures::Picture, read_ids,
+    shown, text, Fields, Invalid, Result, Value, Value::*,
 };
 use crate::{ids, Id};
 
@@ -163,6 +163,8 @@ pub struct ChannelSummary {
     /// Highest sequence read by this member across devices; omitted when unset
     /// or when read sync was not negotiated.
     pub max_read: Option<u64>,
+    /// Unread for this member among the replies they follow; omitted when zero.
+    pub unread_replies: u64,
 }
 
 impl Item for ChannelSummary {
@@ -183,6 +185,9 @@ impl Item for ChannelSummary {
         if let Some(read) = self.max_read {
             fields.push((6, Uint(read)));
         }
+        if self.unread_replies > 0 {
+            fields.push((7, Uint(self.unread_replies)));
+        }
         Map(fields)
     }
     fn decode(mut f: Fields) -> Result<Self> {
@@ -194,16 +199,9 @@ impl Item for ChannelSummary {
             name,
             is_general,
             head: count(&mut f, 4)?,
-            floor: match f.optional(5) {
-                None => 0,
-                Some(Uint(n)) if n <= crate::wire::MAX => n,
-                _ => return Err(Invalid),
-            },
-            max_read: match f.optional(6) {
-                None => None,
-                Some(Uint(n)) if n <= crate::wire::MAX => Some(n),
-                _ => return Err(Invalid),
-            },
+            floor: optional_count(&mut f, 5)?.unwrap_or(0),
+            max_read: optional_count(&mut f, 6)?,
+            unread_replies: optional_count(&mut f, 7)?.unwrap_or(0),
         })
     }
 }
@@ -213,6 +211,9 @@ pub struct Member {
     pub id: Id,
     pub name: String,
     pub role: String,
+    /// Their picture in this Group. Only their own devices hear what it
+    /// follows.
+    pub picture: Option<Picture>,
 }
 impl Item for Member {
     const LIST: List = List::Members;
@@ -220,11 +221,13 @@ impl Item for Member {
         self.id
     }
     fn encode(self) -> Value {
-        Map(vec![
+        let mut fields = vec![
             (1, bytes(&self.id)),
             (2, Text(self.name)),
             (3, Text(self.role)),
-        ])
+        ];
+        fields.extend(Picture::fields(self.picture, 4));
+        Map(fields)
     }
     fn decode(mut f: Fields) -> Result<Self> {
         let role = f.text(3)?;
@@ -233,6 +236,7 @@ impl Item for Member {
             id: f.fixed(1)?,
             name: shown(&mut f, 2)?,
             role,
+            picture: Picture::read(&mut f, 4)?,
         })
     }
 }

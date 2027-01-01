@@ -2,20 +2,29 @@
 //! retention floor. No page count stops a read early: a long history is
 //! read to its end, one page in memory at a time.
 use crate::{profile::Binding, Failure, Result};
-use spaces_client::{Client, History, Row};
-use spaces_core::Id;
+use spaces_client::{messages::Page, Client};
+use spaces_core::{
+    wire::messages::{At, List},
+    Id,
+};
 
 const CANNOT_CHECK: Failure = Failure("cannot_check");
 
-/// One page of a channel's history before `before` (a live client, or a
+/// One page of a channel's main list before `before` (a live client, or a
 /// test's fake).
 pub(crate) trait Pages {
-    async fn page(&mut self, channel: Id, before: Option<u64>) -> Result<History>;
+    async fn page(&mut self, channel: Id, before: Option<u64>) -> Result<Page>;
 }
 
 impl Pages for Client<'_, Binding> {
-    async fn page(&mut self, channel: Id, before: Option<u64>) -> Result<History> {
-        Ok(self.history(channel, before).await?)
+    async fn page(&mut self, channel: Id, before: Option<u64>) -> Result<Page> {
+        let ask = List {
+            channel,
+            parent: None,
+            at: before.map_or(At::Newest, At::Before),
+            limit: 100,
+        };
+        Ok(self.list(&ask).await?)
     }
 }
 
@@ -47,39 +56,27 @@ impl Back {
     }
 
     /// The next older page, or `None` once the floor was read.
-    pub(crate) async fn next<P: Pages>(&mut self, p: &mut P) -> Result<Option<History>> {
+    pub(crate) async fn next<P: Pages>(&mut self, p: &mut P) -> Result<Option<Page>> {
         if self.done {
             return Ok(None);
         }
         let page = p.page(self.channel, self.before).await?;
-        match page.older() {
-            Some(seq) if self.before.is_none_or(|b| seq < b) => self.before = Some(seq),
-            Some(_) => return Err(CANNOT_CHECK),
-            None => self.done = true,
+        if !page.older {
+            self.done = true;
+        } else if self.before.is_none_or(|b| page.from < b) {
+            self.before = Some(page.from);
+        } else {
+            return Err(CANNOT_CHECK);
         }
         Ok(Some(page))
     }
 }
 
-/// The newest row of `channel` that `want` picks, read back to the floor.
-pub(crate) async fn find_back<P: Pages, T>(
-    p: &mut P,
-    channel: Id,
-    mut want: impl FnMut(&Row) -> Option<T>,
-) -> Result<Option<T>> {
-    let mut back = Back::new(channel);
-    while let Some(page) = back.next(p).await? {
-        if let Some(found) = page.rows.iter().find_map(&mut want) {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use spaces_core::wire::Message;
+    use spaces_client::messages::{Post, Said, Text};
+    use spaces_core::wire::change::Target;
 
     /// The id of the message at `seq`.
     pub(crate) fn id(seq: u64) -> Id {
@@ -98,6 +95,8 @@ pub(crate) mod tests {
         pub pages: usize,
         /// Text of chosen messages; the rest say `message <seq>`.
         pub texts: std::collections::HashMap<u64, String>,
+        /// Its words were changed since it was sent.
+        pub edited: Option<u64>,
     }
 
     impl Channel {
@@ -109,12 +108,13 @@ pub(crate) mod tests {
                 stale: false,
                 pages: 0,
                 texts: std::collections::HashMap::new(),
+                edited: None,
             }
         }
     }
 
     impl Pages for Channel {
-        async fn page(&mut self, channel: Id, before: Option<u64>) -> Result<History> {
+        async fn page(&mut self, channel: Id, before: Option<u64>) -> Result<Page> {
             self.pages += 1;
             if self.fail_at == Some(self.pages) {
                 self.fail_at = None;
@@ -125,34 +125,52 @@ pub(crate) mod tests {
             let top = self.head.min(before.unwrap_or(u64::MAX).saturating_sub(1));
             let low = top.saturating_sub(12).max(self.floor);
             let key = mousse_net_core::identity::SoftwareKey::from_secret_bytes(&[5; 32]).unwrap();
-            let rows = (low + 1..=top)
-                .rev()
-                .map(|seq| Row {
-                    message: Message {
-                        group: [1; 16],
-                        channel,
-                        id: id(seq),
-                        member: [2; 16],
-                        author: key.public_key(),
-                        created: seq,
-                        text: self
-                            .texts
-                            .get(&seq)
-                            .cloned()
-                            .unwrap_or_else(|| format!("message {seq}")),
-                    },
-                    meta: None,
-                    extension: None,
+            let text = |seq| {
+                let said = self.texts.get(&seq).cloned();
+                Text::Whole(said.unwrap_or_else(|| format!("message {seq}")))
+            };
+            let posts = (low + 1..=top).map(|seq| Post {
+                channel,
+                wrote: Target {
+                    message: id(seq),
+                    digest: [0; 32],
+                    member: [2; 16],
+                    author: key.public_key(),
+                    bot: None,
+                    created: seq,
+                },
+                seq,
+                committed: seq,
+                clock: seq,
+                parent: None,
+                also: false,
+                said: Ok(Said {
+                    text: text(seq),
+                    edited: (self.edited == Some(seq)).then_some(([9; 16], seq)),
+                    bots: vec![],
+                    people: vec![],
+                    everyone: None,
                     files: None,
-                    body: None,
-                    seq,
-                    committed: seq,
-                })
-                .collect();
-            Ok(History {
-                rows,
+                }),
+                reactions: vec![],
+                replies: None,
+                answer: None,
+                question: None,
+                partial: Default::default(),
+            });
+            Ok(Page {
+                parent: None,
+                place: Default::default(),
                 head: self.head,
                 floor: self.floor,
+                from: low + 1,
+                to: top,
+                older: low > self.floor,
+                newer: top < self.head,
+                read: None,
+                posts: posts.collect(),
+                parents: vec![],
+                unread: vec![],
             })
         }
     }
@@ -161,9 +179,16 @@ pub(crate) mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(find_back(c, [3; 16], |r| {
-                (r.message.id == id(seq)).then_some(r.seq)
-            }))
+            .block_on(async {
+                let mut back = Back::new([3; 16]);
+                while let Some(page) = back.next(c).await? {
+                    let mut posts = page.posts.iter();
+                    if let Some(found) = posts.find(|p| p.id() == id(seq)) {
+                        return Ok(Some(found.seq));
+                    }
+                }
+                Ok(None)
+            })
     }
 
     #[test]

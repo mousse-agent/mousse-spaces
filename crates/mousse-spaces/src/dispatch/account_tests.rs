@@ -71,7 +71,11 @@ impl Harness {
     /// A hello declaring `features`; returns the challenge and the echo.
     pub fn hello(&self, state: &mut State, features: &[&str]) -> (Challenge, Vec<String>) {
         let client = [9u8; 32];
-        let names = features.iter().map(|n| Value::Text((*n).into())).collect();
+        let names = features
+            .iter()
+            .chain(&[spaces_core::wire::FEATURE_CHANGES])
+            .map(|n| Value::Text((*n).into()))
+            .collect();
         let reply = self.engine.respond(
             state,
             Frame {

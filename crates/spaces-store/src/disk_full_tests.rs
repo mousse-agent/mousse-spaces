@@ -6,7 +6,7 @@
 //! space coming back would; a failed write closes it by itself.
 use crate::{Error, Id, Service, SoftwareKey};
 use spaces_core::{
-    wire::{owner::Append, Challenge, Frame, Login, Message, Proof},
+    wire::{messages::List, owner::Append, Challenge, Frame, Login, Message, Proof, FRAME},
     Command::*,
     Error::Denied,
     Selection,
@@ -143,7 +143,9 @@ fn a_full_disk_refuses_the_whole_write_and_a_retry_commits_it_once() {
         assert_eq!(rows(&store, g.group), before);
         // Reads go on meanwhile.
         fill(&store, g.group);
-        let page = owner.history(g.general, None, 12).unwrap();
+        let page = owner
+            .listing(&List::newest(g.general, 12), FRAME, 3)
+            .unwrap();
         assert_eq!(page.head, 1);
         assert_eq!(owner.view().unwrap().revision, 1);
         assert_eq!(owner.send(&first, 3).unwrap().seq, 1, "a replay");

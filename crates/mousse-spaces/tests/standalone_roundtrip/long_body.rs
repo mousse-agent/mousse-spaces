@@ -1,10 +1,8 @@
 //! Long message bodies end to end (`parts-v1`, Stage L, #208): a body over
 //! 16 KiB goes up as an upload beside its lead-in and body record, a retry
-//! after a dropped reply commits once, new readers get the whole body, and an
-//! older reader gets the bounded lead-in.
+//! after a dropped reply commits once, and readers get the whole body.
 use super::*;
-use spaces_client::{is_long, Event};
-use spaces_core::wire::{body::CONTINUATION, MESSAGE};
+use spaces_client::{is_long, LiveEvent};
 
 /// `n` bytes of text with one-, two- and four-byte characters.
 fn text(n: usize) -> String {
@@ -39,20 +37,13 @@ fn seed(root: &Path) -> (Id, Id) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_long_body_round_trips_once_and_old_readers_get_the_lead_in() {
+async fn a_long_body_round_trips_once() {
     let root = tempfile::tempdir().unwrap();
     let (group, general) = seed(root.path());
     let server = Keys::generate().start(root.path()).await;
     let e = &server.endpoint;
     let mina = key(3);
-    let (sub, _) = e
-        .open(&mina, group)
-        .await
-        .unwrap()
-        .subscribe(&[(general, 0)])
-        .await
-        .unwrap();
-    let mut sub = sub;
+    let mut sub = live::watch(e, &mina, group, general).await;
 
     let jo = key(4);
     let mut person = e.open(&jo, group).await.unwrap();
@@ -77,58 +68,22 @@ async fn a_long_body_round_trips_once_and_old_readers_get_the_lead_in() {
         .unwrap();
     assert_eq!(ack.seq, 1);
 
-    // History: one message, its lead-in, and the whole body on request.
-    let page = person.history(general, None).await.unwrap();
-    assert_eq!((page.head, page.rows.len()), (1, 1));
-    let row = &page.rows[0];
-    assert!(row.message.text.len() <= MESSAGE && row.message.text.ends_with(CONTINUATION));
-    assert!(row.body.is_some());
-    assert_eq!(person.long_text(row).await.unwrap(), body);
-
-    // Live: the event carries the body record.
-    loop {
-        match timeout(Duration::from_secs(10), sub.next())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Event::Message { seq, body: b, .. } => {
-                assert_eq!(seq, 1);
-                assert!(b.is_some());
-                break;
-            }
-            Event::Changed { .. } | Event::Read { .. } => {}
-        }
-    }
-
-    // An older reader: the bounded lead-in, no record, no way to the body.
-    let mut old_endpoint = e.clone();
-    old_endpoint.declare_features = false;
-    let mut old = old_endpoint.open(&mina, group).await.unwrap();
-    assert!(!old.supports_parts());
-    let page = old.history(general, None).await.unwrap();
-    let row = &page.rows[0];
-    assert!(row.body.is_none());
-    assert!(row.message.text.len() <= MESSAGE && row.message.text.ends_with(CONTINUATION));
-    let prefix = &row.message.text[..row.message.text.len() - CONTINUATION.len()];
-    assert!(body.starts_with(prefix));
-
-    // An older connection never sends a long body: refused before sending.
-    let again = old
-        .prepare_long([8; 16], now().unwrap(), general, &body, vec![])
-        .unwrap();
-    assert!(matches!(
-        old.transmit_long(&again).await.err(),
-        Some(Error::UpdateRequired)
-    ));
-    assert_eq!(old.history(general, None).await.unwrap().head, 1);
+    // Read and live: one message, and the whole body on request.
+    let page = person.list(&newest(general)).await.unwrap();
+    assert_eq!((page.head, page.posts.len()), (1, 1));
+    let post = &page.posts[0];
+    assert_eq!(messages::words(post), "(long)");
+    assert_eq!(person.long_words(post).await.unwrap(), body);
+    let LiveEvent::Messages { posts, .. } = live::next(&mut sub).await.unwrap() else {
+        panic!("expected the message");
+    };
+    assert_eq!(posts, page.posts);
     server.shutdown().await;
 }
 
-/// A bot mentioned in a long message gets the body record on its mention row
-/// (field 11) and reads the whole body itself; an older bot sees the lead-in.
+/// A bot asked in a long message reads all of its words, not only the lead-in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_bot_mentioned_in_a_long_message_gets_the_body_record() {
+async fn a_bot_asked_in_a_long_message_reads_it_whole() {
     let root = tempfile::tempdir().unwrap();
     let (mina, jo) = (key(3), key(4));
     let mut store = Service::open(root.path()).unwrap();
@@ -177,21 +132,9 @@ async fn a_bot_mentioned_in_a_long_message_gets_the_body_record() {
         .unwrap();
 
     let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
-    let rows = runner.mentions(None).await.unwrap().rows;
+    let rows = runner.mentions(0, None, false).await.unwrap().rows;
     assert_eq!(rows.len(), 1);
-    let row = &rows[0].row;
-    assert!(
-        row.body.is_some(),
-        "the mention row carries the body record"
-    );
-    assert!(row.message.text.ends_with(CONTINUATION));
-    assert_eq!(runner.long_text(row).await.unwrap(), body);
-
-    let mut old_endpoint = e.clone();
-    old_endpoint.declare_features = false;
-    let mut old = old_endpoint.open_bot(&bot_key, g.group).await.unwrap();
-    let rows = old.mentions(None).await.unwrap().rows;
-    assert!(rows[0].row.body.is_none());
-    assert!(rows[0].row.message.text.len() <= MESSAGE);
+    assert_eq!(messages::words(&rows[0].post), "(long)");
+    assert_eq!(runner.long_words(&rows[0].post).await.unwrap(), body);
     server.shutdown().await;
 }

@@ -1320,7 +1320,17 @@ impl StoreSide {
         self.store()
             .session(self.group, &key(BUILD))
             .unwrap()
-            .send_reply_answered(&reply, Some(&reply_meta), Some([n; 16]), answers, 1)
+            .send_reply(
+                &reply,
+                &reply_meta,
+                spaces_store::Extra::default(),
+                &spaces_core::wire::bots::Reply {
+                    question: [n; 16],
+                    ..Default::default()
+                },
+                answers,
+                1,
+            )
     }
 
     fn snapshot(&mut self, into: &Path) {

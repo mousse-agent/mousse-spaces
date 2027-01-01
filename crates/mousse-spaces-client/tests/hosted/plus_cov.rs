@@ -837,7 +837,7 @@ fn sam_asks(
         return asked;
     };
     let reply = json!({"groupId":group,"botId":bot,"opId":format!("rep-{op}"),
-        "channelId":channel,"text":"Here it is","replyTo":mention});
+        "channelId":channel,"text":"Here it is","replyTo":mention,"version":"0"});
     let (events, out) = owner.call("groups.bots.reply", &reply);
     if out["error"] != "pass_required" {
         return out;
@@ -906,7 +906,7 @@ async fn hosted_personal_bot_replies_on_the_owners_authorization_until_rights_na
     assert!(mention.is_string(), "{asked}");
     let reply = |op: &str, to: &Value| {
         json!({"groupId":group,"botId":bot,"opId":op,"channelId":channel,
-            "text":"Here it is","replyTo":to})
+            "text":"Here it is","replyTo":to,"version":"0"})
     };
 
     // No bot pass yet: asked for, even with an open pass cached.
@@ -1991,7 +1991,7 @@ fn rows(dir: &Path, table: &str) -> i64 {
 
 /// Stops `h`'s client (it holds `client.sqlite` exclusively while it runs),
 /// runs `f` on the closed profile folder, then starts a fresh, cold client
-/// (version 2 hello, no pass in memory) in its place.
+/// (a new hello, no pass in memory) in its place.
 fn offline<T>(h: &mut Hosted, f: impl FnOnce(&Path) -> T) -> T {
     let _ = h.p.0.kill();
     let _ = h.p.0.wait();

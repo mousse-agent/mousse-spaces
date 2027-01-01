@@ -1,6 +1,22 @@
-use super::*;
-use spaces_client::ReplyStatus;
-use spaces_core::{rights::AnswerRight, Selection};
+use super::{
+    messages::{change, say, words},
+    *,
+};
+use spaces_client::{messages::Post, BotClient, Client, ReplyStatus};
+use spaces_core::{
+    rights::AnswerRight,
+    wire::{bots::Reply, change::State, messages::List},
+    Selection,
+};
+use spaces_store::Extra;
+
+/// An answer to the first words of `question`.
+pub(super) fn to(question: Id) -> Reply {
+    Reply {
+        question,
+        ..Default::default()
+    }
+}
 
 /// Let everyone ask `bot`: the signed `bot.right` setting an editor saves.
 fn everyone(bot: Id) -> Action {
@@ -90,10 +106,8 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
     assert_eq!(channels.items.len(), 2);
     let mut other = e.open_bot(&notes_key, g.group).await.unwrap();
     assert_eq!(other.channel_list(None, 24).await.unwrap().items.len(), 1);
-    assert!(matches!(
-        other.history(design, None).await,
-        Err(Error::Denied)
-    ));
+    let elsewhere = other.history(&newest(design)).await;
+    assert!(matches!(elsewhere, Err(Error::Denied)));
 
     // A fresh runner reads the head first; only later mentions are live.
     let start = bot.mention_head().await.unwrap();
@@ -107,47 +121,52 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .acknowledge()
         .await
         .unwrap();
-    let seen = bot.mentions(Some(start)).await.unwrap().rows;
+    let seen = bot.mentions(start.clone(), None, false).await.unwrap();
+    let (done, seen) = (seen.place(&seen.rows[0]), seen.rows);
     assert_eq!(seen.len(), 1);
-    assert!(seen[0].cursor > start);
-    assert_eq!(seen[0].row.message.id, ask.id());
+    assert!(seen[0].cursor > start.cursor);
+    assert_eq!(seen[0].post.id(), ask.id());
 
     // A reply where nobody asked is denied, even with the right saved.
-    let unasked = bot.prepare_reply(design, "Unasked", vec![]).unwrap();
-    assert!(matches!(
-        bot.transmit(&unasked).await.unwrap().acknowledge().await,
-        Err(Error::Denied)
-    ));
+    let unasked = bot.prepare_reply(design, "Unasked", vec![], None).unwrap();
+    let sent = bot.transmit(&unasked, &to(ask.id())).await.unwrap();
+    assert_eq!(sent.acknowledge().await.err(), Some(Error::Denied));
     // A refused send ends that socket; the runner logs in again.
     let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
     // The bot's reply mentions Notes, which invokes it under Jo's message;
     // a reader that does not ask for bots' mentions never sees it.
-    assert!(bot.bot_asks());
-    let reply = bot.prepare_reply(g.general, "Done", vec![notes]).unwrap();
-    bot.transmit_reply(&reply, Some(ask.id()))
+    let reply = bot
+        .prepare_reply(g.general, "Done", vec![notes], None)
+        .unwrap();
+    bot.transmit(&reply, &to(ask.id()))
         .await
         .unwrap()
         .acknowledge()
         .await
         .unwrap();
     let mut other = e.open_bot(&notes_key, g.group).await.unwrap();
-    assert!(other.mentions(None).await.unwrap().rows.is_empty());
-    let asked = other.mentions_with(None, true).await.unwrap().rows;
+    assert!(other
+        .mentions(0, None, false)
+        .await
+        .unwrap()
+        .rows
+        .is_empty());
+    let asked = other.mentions(0, None, true).await.unwrap().rows;
     assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].row.message.id, reply.id());
-    let origin = asked[0].ask.as_ref().unwrap();
-    assert_eq!((origin.caller, origin.root.id), (build, ask.id()));
-    assert_eq!(origin.root.member, jo_id);
+    assert_eq!(asked[0].post.id(), reply.id());
+    assert_eq!(asked[0].post.wrote.bot, Some(build));
+    let root = asked[0].root.as_ref().unwrap();
+    assert_eq!((root.id(), root.wrote.member), (ask.id(), jo_id));
     // Read again from the start: the same row and cursor.
-    let again = other.mentions_with(None, true).await.unwrap().rows;
+    let again = other.mentions(0, None, true).await.unwrap().rows;
     assert_eq!(again[0].cursor, asked[0].cursor);
 
-    let history = person.history(g.general, None).await.unwrap();
-    assert_eq!(history.rows[0].meta.as_ref().unwrap().bot, Some(build));
-    let after = bot.mentions(Some(seen[0].cursor)).await.unwrap();
+    let page = person.list(&newest(g.general)).await.unwrap();
+    assert_eq!(page.posts.last().unwrap().wrote.bot, Some(build));
+    let after = bot.mentions(done, None, false).await.unwrap();
     assert!(after.rows.is_empty());
     // The head counts Notes's invocation too.
-    assert_eq!(after.head, again[0].cursor);
+    assert_eq!(after.head.cursor, again[0].cursor);
 
     // A reply that names Notes, rebuilt from its outline after a lost
     // acknowledgement, keeps its mentions and invokes Notes once.
@@ -161,9 +180,11 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .acknowledge()
         .await
         .unwrap();
-    let relay = bot.prepare_reply(g.general, "Notes?", vec![notes]).unwrap();
+    let relay = bot
+        .prepare_reply(g.general, "Notes?", vec![notes], None)
+        .unwrap();
     let outline = relay.outline().encode();
-    let _ = bot.transmit_reply(&relay, Some(ask2.id())).await.unwrap();
+    let _ = bot.transmit(&relay, &to(ask2.id())).await.unwrap();
     drop(bot);
     let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
     let outline = spaces_client::Outline::decode(&outline).unwrap();
@@ -182,22 +203,28 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         panic!("the relayed reply committed");
     };
     let resent = bot
-        .transmit_reply(&rebuilt, Some(ask2.id()))
+        .transmit(&rebuilt, &to(ask2.id()))
         .await
         .unwrap()
         .acknowledge()
         .await
         .unwrap();
     assert_eq!(resent, first);
-    let asked = other.mentions_with(None, true).await.unwrap().rows;
+    let asked = other.mentions(0, None, true).await.unwrap().rows;
     assert_eq!(asked.len(), 2);
-    assert_eq!(asked[1].ask.as_ref().unwrap().root.id, ask2.id());
+    assert_eq!(asked[1].root.as_ref().unwrap().id(), ask2.id());
 
     // A lost acknowledgement is resolved by ID before any retry.
-    let lost = bot.prepare_reply(g.general, "Again", vec![]).unwrap();
+    let lost = bot.prepare_reply(g.general, "Again", vec![], None).unwrap();
+    let more = Reply {
+        first: Some(reply.id()),
+        ..to(ask.id())
+    };
     // Send without reading the acknowledgement, as if it were lost.
-    let _ = bot.transmit_reply(&lost, Some(ask.id())).await.unwrap();
-    let unsent = bot.prepare_reply(g.general, "Never sent", vec![]).unwrap();
+    let _ = bot.transmit(&lost, &more).await.unwrap();
+    let unsent = bot
+        .prepare_reply(g.general, "Never sent", vec![], None)
+        .unwrap();
     drop(bot);
     let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
     // The first socket's send may still be in flight; it commits at most once.
@@ -223,7 +250,10 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .command([6; 16], Action::RemoveBot(build))
         .await
         .unwrap();
-    assert!(matches!(bot.mentions(None).await, Err(Error::Denied)));
+    assert!(matches!(
+        bot.mentions(0, None, false).await,
+        Err(Error::Denied)
+    ));
     assert!(e.open_bot(&build_key, g.group).await.is_err());
     server.shutdown().await;
 }
@@ -302,8 +332,10 @@ async fn deleting_a_group_clears_its_bots_and_their_accounting() {
         .await
         .unwrap();
     let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
-    let reply = bot.prepare_reply(g.general, "Done", vec![calc]).unwrap();
-    bot.transmit_reply(&reply, Some(ask.id()))
+    let reply = bot
+        .prepare_reply(g.general, "Done", vec![calc], None)
+        .unwrap();
+    bot.transmit(&reply, &to(ask.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -330,7 +362,7 @@ async fn deleting_a_group_clears_its_bots_and_their_accounting() {
         "pending_bots",
         "channel_bots",
         "bot_receipts",
-        "bot_asks",
+        "message_questions",
         "mentions",
         "message_meta",
         "messages",
@@ -414,7 +446,7 @@ async fn bot_history_and_mentions_start_after_the_retention_floor() {
     let e = &server.endpoint;
     let mut b = e.open_bot(&bot_key, group).await.unwrap();
     // The expired mention never reaches the bot, even before a purge.
-    assert!(b.mentions(None).await.unwrap().rows.is_empty());
+    assert!(b.mentions(0, None, false).await.unwrap().rows.is_empty());
     let mut person = e.open(&mina, group).await.unwrap();
     let fresh = person.prepare(general, "Fresh").unwrap();
     person
@@ -425,9 +457,9 @@ async fn bot_history_and_mentions_start_after_the_retention_floor() {
         .await
         .unwrap();
     // Seq 1 is purged and seq 2 kept: the bot reads a page after the floor.
-    let page = b.history(general, None).await.unwrap();
+    let page = b.history(&newest(general)).await.unwrap();
     assert_eq!(page.floor, 1);
-    assert_eq!(page.rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [2]);
+    assert_eq!(page.posts.iter().map(|r| r.seq).collect::<Vec<_>>(), [2]);
     server.shutdown().await;
 }
 
@@ -464,23 +496,24 @@ async fn a_purged_bot_reply_retried_exactly_returns_its_receipt() {
         old,
         (vec![], Some(bot)),
     );
-    let first = as_bot
-        .send_reply(&signed, meta.as_deref(), Some([10; 16]), old)
-        .unwrap();
+    let reply = |now| {
+        let meta = meta.as_deref().unwrap();
+        as_bot.send_reply(&signed, meta, Extra::default(), &to([10; 16]), None, now)
+    };
+    let first = reply(old).unwrap();
     // A later message purges the bot's reply, its annotation and the ask.
     let (fresh, _) = signed_at(&mina, (group, general, owner), 12, now, (vec![], None));
     local.send_with(&fresh, None, now).unwrap();
-    assert_eq!(local.history(general, None, 12).unwrap().floor, 2);
+    let page = local.listing(&newest(general), ROOM, now).unwrap();
+    assert_eq!(page.floor, 2);
     // The exact retry is answered from the preserved receipt.
-    let again = as_bot
-        .send_reply(&signed, meta.as_deref(), Some([10; 16]), now)
-        .unwrap();
+    let again = reply(now).unwrap();
     assert_eq!((again.seq, again.committed), (first.seq, first.committed));
 }
 
 /// A saved outbox record whose annotation is replaced by one signed by `k`
 /// with these mentions, without the writer's bound of 32.
-fn with_mentions(record: &[u8], k: &SoftwareKey, mentions: &[Id], bot: Option<Id>) -> Vec<u8> {
+fn with_mentions(record: &[u8], k: &SoftwareKey, mentions: &[Id]) -> Vec<u8> {
     use mousse_net_core::relay_hosted::records::SignedEnvelope;
     use spaces_core::wire::{bytes, key as public, pack, text, Fields, Message, Value::*};
     let mut f = Fields::decode(record).unwrap();
@@ -488,7 +521,7 @@ fn with_mentions(record: &[u8], k: &SoftwareKey, mentions: &[Id], bot: Option<Id
     let signed = f.bytes(2).unwrap();
     let (m, digest) = Message::verify(&signed).unwrap();
     let ids = mentions.iter().map(|id| Bytes(id.to_vec())).collect();
-    let mut fields = vec![
+    let record = pack(vec![
         (1, text("mousse-spaces-message-meta-v1")),
         (2, Uint(1)),
         (3, bytes(&m.group)),
@@ -497,11 +530,7 @@ fn with_mentions(record: &[u8], k: &SoftwareKey, mentions: &[Id], bot: Option<Id
         (6, bytes(&digest)),
         (7, public(m.author)),
         (8, Array(ids)),
-    ];
-    if let Some(bot) = bot {
-        fields.push((9, bytes(&bot)));
-    }
-    let record = pack(fields);
+    ]);
     let signature = k.sign_raw(&record);
     let meta = SignedEnvelope { record, signature }.encode();
     pack(vec![
@@ -512,7 +541,7 @@ fn with_mentions(record: &[u8], k: &SoftwareKey, mentions: &[Id], bot: Option<Id
 }
 
 #[tokio::test]
-async fn a_saved_draft_or_reply_over_32_mentions_is_refused_before_sending() {
+async fn a_saved_draft_over_32_mentions_is_refused_before_sending() {
     let root = tempfile::tempdir().unwrap();
     let (mina, jo) = (key(3), key(4));
     let mut store = Service::open(root.path()).unwrap();
@@ -535,7 +564,7 @@ async fn a_saved_draft_or_reply_over_32_mentions_is_refused_before_sending() {
     let server = Keys::generate().start(root.path()).await;
     let e = &server.endpoint;
     let mut person = e.open(&jo, g.group).await.unwrap();
-    // Jo's own 32 bots, active at once; everyone may ask the first.
+    // Jo's own 32 bots, active at once.
     let mut bots = Vec::new();
     for n in 0..32u8 {
         let action = Action::RegisterBot {
@@ -545,11 +574,8 @@ async fn a_saved_draft_or_reply_over_32_mentions_is_refused_before_sending() {
         };
         bots.push(person.command([40 + n; 16], action).await.unwrap().unwrap());
     }
-    let mut owner = e.open(&mina, g.group).await.unwrap();
-    owner.command([90; 16], everyone(bots[0])).await.unwrap();
-    let mut sorted = bots.clone();
-    sorted.sort_unstable();
-    let mut over = sorted.clone();
+    let mut over = bots.clone();
+    over.sort_unstable();
     over.push([0xff; 16]);
 
     // A person's saved draft: 32 mentions restore and send.
@@ -559,7 +585,6 @@ async fn a_saved_draft_or_reply_over_32_mentions_is_refused_before_sending() {
     let restored = person
         .restore_draft(&draft.record(), g.general, "ask")
         .unwrap();
-    let ask = restored.id();
     person
         .transmit(&restored)
         .await
@@ -570,7 +595,7 @@ async fn a_saved_draft_or_reply_over_32_mentions_is_refused_before_sending() {
     // 33 are refused locally, as before readers were relaxed, from memory
     // and from a saved file, and nothing reaches the server.
     let draft = person.prepare(g.general, "too many").unwrap();
-    let record = with_mentions(&draft.record(), &jo, &over, None);
+    let record = with_mentions(&draft.record(), &jo, &over);
     assert!(matches!(
         person.restore_draft(&record, g.general, "too many"),
         Err(Error::Invalid)
@@ -578,33 +603,237 @@ async fn a_saved_draft_or_reply_over_32_mentions_is_refused_before_sending() {
     let file = root.path().join("outbox-draft");
     std::fs::write(&file, &record).unwrap();
     assert!(matches!(Draft::load(&file), Err(Error::Invalid)));
-    assert_eq!(person.history(g.general, None).await.unwrap().head, 1);
+    assert_eq!(person.list(&newest(g.general)).await.unwrap().head, 1);
+    server.shutdown().await;
+}
 
-    // A bot's saved reply: 32 mentions restore and send; 33 are refused.
-    let bot_key = key(100);
-    let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
-    let reply = runner
-        .prepare_reply(g.general, "done", bots.clone())
+/// Jo's Group with two bots of hers that everybody may ask: Build and Notes.
+struct Asked {
+    server: Running,
+    group: Id,
+    general: Id,
+    bots: [Id; 2],
+}
+
+impl Asked {
+    const KEYS: [u8; 2] = [20, 21];
+
+    async fn start(root: &Path) -> Self {
+        let jo = key(4);
+        let mut store = Service::open(root).unwrap();
+        let g = store.create(&jo, [1; 16], "Atlas", "Jo").unwrap();
+        drop(store);
+        let server = Keys::generate().start(root).await;
+        let mut client = server.endpoint.open(&jo, g.group).await.unwrap();
+        let mut bots = [[0; 16]; 2];
+        for (n, bot) in bots.iter_mut().enumerate() {
+            let register = Action::RegisterBot {
+                name: format!("Bot {n}"),
+                key: key(Self::KEYS[n]).public_key(),
+                owner: g.owner,
+            };
+            let id = client.command([10 + n as u8; 16], register).await;
+            *bot = id.unwrap().unwrap();
+            let right = client.command([20 + n as u8; 16], everyone(*bot)).await;
+            right.unwrap();
+        }
+        Self {
+            server,
+            group: g.group,
+            general: g.general,
+            bots,
+        }
+    }
+
+    async fn bot(&self, n: usize) -> BotClient<'static> {
+        let endpoint = &self.server.endpoint;
+        let bot = endpoint.open_bot_owned(key(Self::KEYS[n]), self.group);
+        bot.await.unwrap()
+    }
+
+    /// Jo asks a bot, in the replies to `parent` if there is one.
+    async fn ask(&self, jo: &mut Client<'_>, n: usize, text: &str, parent: Option<Id>) -> Post {
+        let draft = jo.prepare_mentioning(self.general, text, vec![self.bots[n]]);
+        let draft = jo.in_context(draft.unwrap(), parent, false, vec![], None);
+        let draft = draft.unwrap();
+        let sent = jo.transmit(&draft).await.unwrap();
+        sent.acknowledge().await.unwrap();
+        let (_, mut found) = jo.posts(self.general, &[draft.id()]).await.unwrap();
+        found.remove(0)
+    }
+
+    /// Jo gives a question other words that still ask the bot.
+    async fn reword(&self, jo: &mut Client<'_>, n: usize, post: &Post, text: &str) -> Post {
+        let words = spaces_core::wire::change::Words {
+            seen: post.version(),
+            bots: vec![self.bots[n]],
+            ..Default::default()
+        };
+        change(jo, post, State::Words(words), text).await
+    }
+
+    /// A reply of a bot over a connection of its own: a refusal ends one.
+    async fn reply(&self, n: usize, text: &str, asks: Vec<Id>, to: &Reply) -> Result<Id, Error> {
+        self.reply_in(n, text, asks, to, None).await
+    }
+
+    async fn reply_in(
+        &self,
+        n: usize,
+        text: &str,
+        asks: Vec<Id>,
+        to: &Reply,
+        parent: Option<Id>,
+    ) -> Result<Id, Error> {
+        let mut bot = self.bot(n).await;
+        let draft = bot.prepare_reply(self.general, text, asks, parent)?;
+        bot.transmit(&draft, to).await?.acknowledge().await?;
+        Ok(draft.id())
+    }
+
+    async fn check(&self, n: usize, on: &Reply) -> Result<(), Error> {
+        self.bot(n).await.check(self.general, on).await
+    }
+}
+
+fn version(question: Id, version: Option<Id>) -> Reply {
+    Reply {
+        version,
+        ..to(question)
+    }
+}
+
+#[tokio::test]
+async fn a_bot_answers_a_question_only_as_it_stands() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Asked::start(root.path()).await;
+    let jo = key(4);
+    let mut jo = g.server.endpoint.open(&jo, g.group).await.unwrap();
+    let first = g.ask(&mut jo, 0, "Print the poster", None).await;
+    let seen = g.bot(0).await.mentions(0, None, false).await.unwrap().rows;
+    assert_eq!(
+        (words(&seen[0].post), seen[0].version()),
+        ("Print the poster", None)
+    );
+
+    // Other words while it works: neither its act nor its answer is taken.
+    let second = g.reword(&mut jo, 0, &first, "Print two posters").await;
+    let old = to(first.id());
+    assert_eq!(g.check(0, &old).await, Err(Error::QuestionChanged));
+    let refused = g.reply(0, "Printed one", vec![], &old).await;
+    assert_eq!(refused, Err(Error::QuestionChanged));
+
+    // The same row has the new words. What passed the check before is taken,
+    // also when the words change once more.
+    let again = g.bot(0).await.mentions(0, None, false).await.unwrap().rows;
+    assert_eq!(again.len(), 1);
+    assert_eq!(
+        (again[0].cursor, words(&again[0].post)),
+        (seen[0].cursor, "Print two posters")
+    );
+    assert_eq!(
+        (again[0].version(), again[0].answered),
+        (second.version(), false)
+    );
+    let new = version(first.id(), again[0].version());
+    g.check(0, &new).await.unwrap();
+    g.reword(&mut jo, 0, &second, "Print three posters").await;
+    let answer = g.reply(0, "Printed two", vec![], &new).await.unwrap();
+
+    // Everybody hears that the question changed since, and a second answer
+    // is none.
+    let page = g.bot(0).await.history(&newest(g.general)).await.unwrap();
+    let answer = page.posts.iter().find(|p| p.id() == answer).unwrap();
+    let question = answer.question.unwrap();
+    assert_eq!((question.message, question.changed), (first.id(), true));
+    let now = g.bot(0).await.mentions(0, None, false).await.unwrap().rows;
+    assert!(now[0].answered);
+    let on = version(first.id(), now[0].version());
+    let twice = g.reply(0, "Printed", vec![], &on).await;
+    assert_eq!(twice, Err(Error::QuestionAnswered));
+    g.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_bot_asked_in_replies_answers_there_and_not_once_it_is_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Asked::start(root.path()).await;
+    let jo = key(4);
+    let mut jo = g.server.endpoint.open(&jo, g.group).await.unwrap();
+    let topic = say(&mut jo, g.general, "The poster", None).await;
+    let question = g.ask(&mut jo, 0, "Is it printed?", Some(topic.id())).await;
+    let asked = g.bot(0).await.mentions(0, None, false).await.unwrap();
+    let (done, asked) = (asked.place(&asked.rows[0]), asked.rows);
+    assert_eq!(asked[0].post.parent, Some(topic.id()));
+    // An answer in the main list to a question that stands elsewhere.
+    let on = to(question.id());
+    assert_eq!(g.reply(0, "Yes", vec![], &on).await, Err(Error::Request));
+    let answer = g
+        .reply_in(0, "Yes", vec![], &on, Some(topic.id()))
+        .await
         .unwrap();
-    let restored = runner
-        .restore_reply(&reply.record(), g.general, "done")
+    let replies = List {
+        parent: Some(topic.id()),
+        ..newest(g.general)
+    };
+    let page = g.bot(0).await.history(&replies).await.unwrap();
+    let ids: Vec<Id> = page.posts.iter().map(Post::id).collect();
+    assert_eq!(ids, [question.id(), answer]);
+
+    let gone = g
+        .ask(&mut jo, 0, "And the other one?", Some(topic.id()))
+        .await;
+    change(&mut jo, &gone, State::Removed, "").await;
+    let on = to(gone.id());
+    assert_eq!(g.check(0, &on).await, Err(Error::QuestionRemoved));
+    let late = g.reply_in(0, "No", vec![], &on, Some(topic.id())).await;
+    assert_eq!(late, Err(Error::QuestionRemoved));
+    let left = g.bot(0).await.mentions(done, None, false).await.unwrap();
+    assert!(left.rows.is_empty() && left.head.cursor > asked[0].cursor);
+    g.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_bot_asked_by_a_bot_is_bound_to_the_words_of_the_person() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Asked::start(root.path()).await;
+    let jo = key(4);
+    let mut jo = g.server.endpoint.open(&jo, g.group).await.unwrap();
+    let root = g.ask(&mut jo, 0, "Order paper", None).await;
+    let root = g.reword(&mut jo, 0, &root, "Order red paper").await;
+    let on = version(root.id(), root.version());
+    let asking = g
+        .reply(0, "Which red?", vec![g.bots[1]], &on)
+        .await
         .unwrap();
-    runner
-        .transmit_reply(&restored, Some(ask))
+    let asked = g.bot(1).await.mentions(0, None, true).await.unwrap().rows;
+    assert_eq!((asked.len(), asked[0].post.id()), (1, asking));
+    let first = asked[0].root.as_ref().unwrap();
+    assert_eq!(
+        (words(first), asked[0].version()),
+        ("Order red paper", root.version())
+    );
+
+    // What the person asked changes: the bot that was asked last stops too,
+    // and reads the new words with the same row.
+    let on = version(asking, asked[0].version());
+    g.check(1, &on).await.unwrap();
+    let blue = g.reword(&mut jo, 0, &root, "Order blue paper").await;
+    assert_eq!(g.check(1, &on).await, Err(Error::QuestionChanged));
+    let again = g.bot(1).await.mentions(0, None, true).await.unwrap().rows;
+    assert_eq!((again.len(), again[0].version()), (1, blue.version()));
+    // The reply that asked it goes, and it with it.
+    let (_, mut found) = jo.posts(g.general, &[asking]).await.unwrap();
+    change(&mut jo, &found.remove(0), State::Removed, "").await;
+    let on = version(asking, blue.version());
+    assert_eq!(g.check(1, &on).await, Err(Error::QuestionRemoved));
+    assert!(g
+        .bot(1)
+        .await
+        .mentions(0, None, true)
         .await
         .unwrap()
-        .acknowledge()
-        .await
-        .unwrap();
-    let reply = runner.prepare_reply(g.general, "again", vec![]).unwrap();
-    let record = with_mentions(&reply.record(), &bot_key, &over, Some(bots[0]));
-    assert!(matches!(
-        runner.restore_reply(&record, g.general, "again"),
-        Err(Error::Invalid)
-    ));
-    // The same record with 32 mentions is the bot's own and restores.
-    let record = with_mentions(&reply.record(), &bot_key, &sorted, Some(bots[0]));
-    assert!(runner.restore_reply(&record, g.general, "again").is_ok());
-    assert_eq!(person.history(g.general, None).await.unwrap().head, 2);
-    server.shutdown().await;
+        .rows
+        .is_empty());
+    g.server.shutdown().await;
 }

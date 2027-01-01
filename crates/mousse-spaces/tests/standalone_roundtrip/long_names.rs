@@ -84,15 +84,6 @@ async fn a_long_name_round_trips_between_peers_that_read_long_names() {
         jo.group_info().await.unwrap().name,
         shortened(&group_name, MAX_LABEL_CHARS)
     );
-
-    // An older client, declaring nothing, reads them shortened as well.
-    let mut older = e.clone();
-    older.declare_features = false;
-    let mut old = older.open(&jo_key, group).await.unwrap();
-    assert_eq!(
-        old.group_info().await.unwrap().name,
-        shortened(&group_name, MAX_LABEL_CHARS)
-    );
 }
 
 /// Role names have no character limit for peers with `long-names-v1`, like

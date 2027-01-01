@@ -6,6 +6,8 @@ use common::{key, Loopback};
 use mousse_spaces_client::{Endpoint, Enrollment, Id, Operation, PrivateServer, Profile, Trust};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use spaces_client::messages::Text;
+use spaces_core::wire::messages::List;
 use spaces_store::Service;
 use std::path::Path;
 
@@ -52,10 +54,12 @@ async fn listed(p: &mut Profile) -> Vec<Value> {
 async fn posted(endpoint: &Endpoint, group: Id, channel: Id) -> Vec<String> {
     let owner = key(3);
     let mut direct = endpoint.open(&owner, group).await.unwrap();
-    let page = direct.history(channel, None).await.unwrap();
-    let mut texts: Vec<String> = page.rows.into_iter().map(|r| r.message.text).collect();
-    texts.reverse();
-    texts
+    let page = direct.list(&List::newest(channel, 100)).await.unwrap();
+    let texts = page.posts.into_iter().map(|p| match p.said.unwrap().text {
+        Text::Whole(text) => text,
+        Text::Long { .. } => panic!("expected short words"),
+    });
+    texts.collect()
 }
 
 fn copy(from: &Path, to: &Path) {

@@ -1,7 +1,7 @@
 //! One connection kept between requests ([`spaces_client::Kept`]), against a
 //! real server behind a wire that counts connections and can be cut.
-use super::*;
-use spaces_client::{Ahead, Client, Event, Kept, SignIn, SigningIn};
+use super::{live::heard, *};
+use spaces_client::{Ahead, Client, Kept, SignIn, SigningIn};
 use std::{
     net::Ipv6Addr,
     sync::{
@@ -229,7 +229,7 @@ async fn requests_one_after_another_use_one_connection() {
         let mut client = mina.client().await;
         assert_eq!(say(&mut client, g.general, "Hello").await, Ok(n));
         drop(client);
-        let page = mina.client().await.history(g.general, None).await.unwrap();
+        let page = mina.client().await.list(&newest(g.general)).await.unwrap();
         assert_eq!(page.head, n);
     }
     assert_eq!(wire.opened(), 1);
@@ -292,7 +292,7 @@ async fn a_removed_device_or_member_is_refused_on_the_next_request() {
     let device = laptop.client().await.device_id();
     let revoke = Action::Revoke { member, device };
     jo.client().await.command([8; 16], revoke).await.unwrap();
-    let refused = laptop.client().await.history(g.general, None).await;
+    let refused = laptop.client().await.list(&newest(g.general)).await;
     assert!(matches!(refused, Err(Error::Denied)));
     // The refusal was the answer: nothing was asked again.
     assert_eq!(wire.opened(), opened);
@@ -309,7 +309,7 @@ async fn a_removed_device_or_member_is_refused_on_the_next_request() {
     drop(client);
     assert_eq!(wire.opened(), opened);
     assert!(matches!(jo.sign_in().await, Err(Error::Denied)));
-    assert_eq!(mina.history(g.general, None).await.unwrap().head, 0);
+    assert_eq!(mina.list(&newest(g.general)).await.unwrap().head, 0);
     drop(mina);
     server.shutdown().await;
 }
@@ -354,7 +354,8 @@ async fn a_connection_with_a_missing_answer_or_an_error_is_not_put_back() {
     assert_eq!(wire.opened(), 2);
     client.group_info().await.unwrap();
     wire.silence();
-    let read = client.history(g.general, None);
+    let ask = newest(g.general);
+    let read = client.list(&ask);
     let gone = timeout(Duration::from_millis(100), read).await;
     assert!(gone.is_err());
     drop(client);
@@ -362,10 +363,10 @@ async fn a_connection_with_a_missing_answer_or_an_error_is_not_put_back() {
     assert_eq!(wire.opened(), 3);
 
     // This one was refused.
-    let unknown = client.history([9; 16], None).await;
+    let unknown = client.list(&newest([9; 16])).await;
     assert!(matches!(unknown, Err(Error::Denied)));
     drop(client);
-    let page = mina.client().await.history(g.general, None).await.unwrap();
+    let page = mina.client().await.list(&newest(g.general)).await.unwrap();
     assert_eq!((wire.opened(), page.head), (4, 1));
     wire.cut();
     server.shutdown().await;
@@ -483,7 +484,7 @@ async fn a_send_or_a_change_is_never_sent_twice() {
     drop(client);
     assert_eq!(wire.opened(), 2);
     let mut client = mina.client().await;
-    assert_eq!(client.history(g.general, None).await.unwrap().head, 2);
+    assert_eq!(client.list(&newest(g.general)).await.unwrap().head, 2);
     // The saved one goes again and gets its first receipt.
     let again = client.transmit(&draft).await.unwrap();
     assert_eq!(again.acknowledge().await.unwrap().seq, 2);
@@ -502,6 +503,35 @@ async fn a_send_or_a_change_is_never_sent_twice() {
     let mut client = mina.client().await;
     assert_eq!(client.revision().await, Ok(version + 1));
     assert!(client.command_status(&saved).await.unwrap().is_some());
+    server.shutdown().await;
+}
+
+/// Whoever writes looked at the kept connection, whose server had everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_goes_to_a_server_that_went_back_to_an_older_version() {
+    let root = tempfile::tempdir().unwrap();
+    let g = atlas(root.path());
+    let keys = Keys::generate();
+    let server = keys.start(root.path()).await;
+    let e = server.endpoint.clone();
+    let spaces_client::Address::Socket(address) = e.address else {
+        panic!("a socket address");
+    };
+    let mina = Device::new(&e, key(3), g.group);
+    mina.client().await.group_info().await.unwrap();
+    let mut client = mina.client().await;
+    server.shutdown().await;
+    // Until it no longer counts as heard just now.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let live = Default::default();
+    let server = keys.serve_with(address, root.path(), live, true).await;
+    let sent = say(&mut client, g.general, "Hello").await;
+    assert_eq!(sent, Err(Error::ServerUpdateRequired));
+    drop(client);
+    server.shutdown().await;
+    let server = keys.start_at(address, root.path()).await;
+    let page = mina.client().await.list(&newest(g.general)).await.unwrap();
+    assert_eq!(page.head, 0);
     server.shutdown().await;
 }
 
@@ -535,18 +565,14 @@ async fn a_refused_request_leaves_the_watch_alone() {
     let mina = Device::new(&e, key(3), g.group);
     drop(mina.client().await);
     // A connection becomes a watch and never goes back to the place.
-    let watched = mina.client().await.subscribe(&[(g.general, 0)]).await;
-    let (mut watch, _) = watched.unwrap();
-    let refused = mina.client().await.history([9; 16], None).await;
+    let from = [(g.general, None)];
+    let (mut watch, _) = mina.client().await.watch(&from, None).await.unwrap();
+    let refused = mina.client().await.list(&newest([9; 16])).await;
     assert!(matches!(refused, Err(Error::Denied)));
     assert_eq!(wire.opened(), 2);
     let mut client = mina.client().await;
     assert_eq!(say(&mut client, g.general, "Hello").await, Ok(1));
-    let event = timeout(Duration::from_secs(5), watch.next()).await;
-    assert!(matches!(
-        event.unwrap().unwrap(),
-        Event::Message { seq: 1, .. }
-    ));
+    assert_eq!(heard(&mut watch, 1).await.unwrap(), [(1, "Hello".into())]);
     drop((client, watch));
     server.shutdown().await;
 }

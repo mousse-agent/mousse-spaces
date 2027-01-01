@@ -26,7 +26,7 @@ async fn one_socket_answers_every_request_and_stays_open() {
         .unwrap()
         .seq;
     for n in 0..REQUESTS {
-        let page = client.history(g.general, None).await.unwrap();
+        let page = client.list(&newest(g.general)).await.unwrap();
         assert_eq!(page.head, head, "request {n} is answered");
     }
     // Still the same socket: one more request is answered.

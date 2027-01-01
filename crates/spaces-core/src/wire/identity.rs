@@ -8,6 +8,8 @@
 //! `SHA-256(DOMAIN || lead-in digest || slot(annotation) || slot(extension) ||
 //! slot(body) || slot(files))`, where `slot(x)` is `0x00` when the record is
 //! absent and `0x01 || SHA-256(content of x)` when present ([`identity_slot`]).
+//! A context record ([`super::context`]) adds one more slot at the end, only
+//! when there is one, so every identity from before it stays the same.
 //!
 //! As for the lead-in digest, the content is the record's signed fields, the
 //! record inside its envelope, without the signature: the signature is not
@@ -15,9 +17,7 @@
 //! message's outline signs its records again on a retry, and a platform signer
 //! need not sign the same bytes twice the same way ([`record_digest`]).
 //!
-//! A `send` carries at most one record of each kind. Records from before W keep
-//! today's retry rules; this identity applies only to messages that carry at
-//! least one of the newer records ([`Records::extended`]).
+//! A `send` carries at most one record of each kind.
 use super::{Hash, Invalid, Result};
 use mousse_net_core::relay_hosted::records::SignedEnvelope;
 use sha2::{Digest, Sha256};
@@ -33,8 +33,7 @@ pub fn record_digest(signed: &[u8]) -> Result<Hash> {
 }
 
 /// One slot of the identity: `0x00` with no record, `0x01 || content digest`
-/// with one. Every record kind's slot has this shape; the files record's own
-/// `wire::files::identity_slot` gives the same bytes for it.
+/// with one. Every record kind's slot has this shape.
 pub fn identity_slot(record: Option<&[u8]>) -> Result<Vec<u8>> {
     Ok(slot(record.map(record_digest).transpose()?))
 }
@@ -56,11 +55,10 @@ pub struct Records {
     pub extension: Option<Hash>,
     /// The long body record of Stage L (`mousse-spaces-message-body-v1`).
     pub body: Option<Hash>,
-    /// Reserved for `mousse-spaces-message-files-v1` (files and reactions,
-    /// `docs/groups-files-reactions.md`). Until `files-v1` exists it is always
-    /// absent, and a server refuses a `send` that carries it. Reserving the
-    /// slot now means files need no second identity version.
+    /// The file record (`mousse-spaces-message-files-v1`).
     pub files: Option<Hash>,
+    /// The parent and the people named (`mousse-spaces-message-context-v1`).
+    pub context: Option<Hash>,
 }
 
 impl Records {
@@ -70,6 +68,7 @@ impl Records {
         extension: Option<&[u8]>,
         body: Option<&[u8]>,
         files: Option<&[u8]>,
+        context: Option<&[u8]>,
     ) -> Result<Self> {
         let digest = |raw: Option<&[u8]>| raw.map(record_digest).transpose();
         Ok(Self {
@@ -77,13 +76,8 @@ impl Records {
             extension: digest(extension)?,
             body: digest(body)?,
             files: digest(files)?,
+            context: digest(context)?,
         })
-    }
-
-    /// Whether any record newer than the v1 annotation is present. Only such a
-    /// message stores and compares the identity; others keep the legacy rules.
-    pub fn extended(&self) -> bool {
-        self.extension.is_some() || self.body.is_some() || self.files.is_some()
     }
 }
 
@@ -100,6 +94,9 @@ pub fn identity(lead_in: &Hash, records: &Records) -> Hash {
         records.files,
     ] {
         h.update(slot(digest));
+    }
+    if records.context.is_some() {
+        h.update(slot(records.context));
     }
     h.finalize().into()
 }
@@ -135,6 +132,7 @@ mod tests {
             extension: Some(d(b"e")),
             body: Some(d(b"b")),
             files: Some(d(b"f")),
+            context: None,
         };
         assert_eq!(
             identity(&lead, &r),
@@ -195,30 +193,19 @@ mod tests {
         );
     }
 
+    /// A message without a context keeps the identity it had before contexts;
+    /// one with a context has another, also when that is all it has.
     #[test]
-    fn only_newer_records_make_a_message_extended() {
-        assert!(!Records::default().extended());
-        assert!(!Records {
-            annotation: Some(d(b"a")),
+    fn a_context_adds_a_slot_only_when_there_is_one() {
+        let lead = [3; 32];
+        let with = |context| Records {
+            context,
             ..Records::default()
-        }
-        .extended());
-        for r in [
-            Records {
-                extension: Some(d(b"e")),
-                ..Records::default()
-            },
-            Records {
-                body: Some(d(b"b")),
-                ..Records::default()
-            },
-            Records {
-                files: Some(d(b"f")),
-                ..Records::default()
-            },
-        ] {
-            assert!(r.extended());
-        }
+        };
+        assert_eq!(identity(&lead, &with(None)), manual(&lead, [None; 4]));
+        let mut bytes = [DOMAIN, &lead[..], &[0; 4], &[1]].concat();
+        bytes.extend_from_slice(&d(b"context"));
+        assert_eq!(identity(&lead, &with(Some(d(b"context")))), d(&bytes));
     }
 
     // Computed independently (Python hashlib).
@@ -242,7 +229,7 @@ mod tests {
             .signed_with(&key)
             .unwrap();
         let record = SignedEnvelope::decode(&meta).unwrap().record;
-        let r = Records::of(Some(&meta), None, None, None).unwrap();
+        let r = Records::of(Some(&meta), None, None, None, None).unwrap();
         assert_eq!(r.annotation, Some(d(&record)));
         assert_ne!(r.annotation, Some(d(&meta)));
         // The lead-in digest is computed the same way.
@@ -250,7 +237,7 @@ mod tests {
             record_digest(&raw).unwrap(),
             Message::verify(&raw).unwrap().1
         );
-        assert!(Records::of(Some(b"not signed"), None, None, None).is_err());
+        assert!(Records::of(Some(b"not signed"), None, None, None, None).is_err());
     }
 
     #[test]
@@ -285,7 +272,10 @@ mod tests {
         assert_ne!(env.signature, before);
         let re_signed = env.encode();
         assert_ne!(re_signed, original);
-        let id = |m: &[u8]| identity(&lead, &Records::of(Some(m), Some(m), None, None).unwrap());
+        let id = |m: &[u8]| {
+            let records = Records::of(Some(m), Some(m), None, None, None);
+            identity(&lead, &records.unwrap())
+        };
         assert_eq!(id(&re_signed), id(&original));
         assert_eq!(
             identity_slot(Some(&re_signed)).unwrap(),

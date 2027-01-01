@@ -84,6 +84,7 @@ mod tests {
             id: [n; 16],
             name: format!("m{n}"),
             role: role.into(),
+            picture: None,
         }
     }
 
@@ -127,6 +128,7 @@ mod tests {
                 head: 0,
                 floor: 0,
                 max_read: None,
+                unread_replies: 0,
             },
             member_ids: members.iter().map(|n| [*n; 16]).collect(),
             bot_ids: bots.iter().map(|n| [*n; 16]).collect(),

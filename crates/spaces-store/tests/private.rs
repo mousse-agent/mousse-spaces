@@ -1302,20 +1302,7 @@ fn a_declaration_rises_is_withdrawn_and_comes_back_only_newer() {
             .remove(0)
             .abilities
     };
-    let version = || -> i64 {
-        let path = a
-            ._root
-            .path()
-            .join("spaces")
-            .join(hex::encode(a.group))
-            .join("space.sqlite");
-        rusqlite::Connection::open(path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap()
-    };
     let stale = |r: spaces_store::Result<()>| matches!(r, Err(StoreError::Policy(Stale)));
-    let before = version();
     // Not enrolled yet, or for another seal key: refused.
     assert!(denied(declare(1, &unbounded)));
     jo.private_enroll(&[2; 65], &[2; 8]).unwrap();
@@ -1324,10 +1311,7 @@ fn a_declaration_rises_is_withdrawn_and_comes_back_only_newer() {
     // A declaration naming another member, for this device's seal key.
     let other_member = jo.private_declare(&[2; 65], a.kim, &[1; 8], 1, &unbounded);
     assert!(denied(other_member));
-    assert_eq!(version(), before);
     declare(1, &both).unwrap();
-    // The first declaration raises the floor to 4.
-    assert_eq!(version() / 16, 4);
     assert_eq!(
         listed(),
         Some(DeviceAbilities {

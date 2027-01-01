@@ -1,19 +1,107 @@
-//! `channel.unread`: the messages after a position in each channel that the
-//! caller did not write as a person, from any of its devices. A bot's message
-//! is never its owner's own. Counted over the `UNIQUE(channel,seq)` range.
-use crate::{bots::has_table, retention, Id, Principal, RemoteSession, Result, Session};
-use rusqlite::{params, TransactionBehavior::Deferred};
+//! What is unread: messages that others wrote and that are not removed. A
+//! bot's message is never its owner's own.
+//!
+//! A reply that stands in the main list too is one message with one number.
+//! It counts there, until it is read in either list. The others count for
+//! those who follow them (`read_state.rs`).
+use crate::{
+    current::{counter, integer},
+    retention, Connection, Id, Principal, RemoteSession, Result, Session,
+};
+use rusqlite::{params, OptionalExtension, TransactionBehavior::Deferred};
 use spaces_core::{
     wire::directory::ID_PAGE,
     Error::{Denied, Limit},
 };
 use std::collections::HashSet;
 
+/// Whether a message named `m` can be unread for the member `?1`.
+const OTHERS: &str = "NOT m.removed AND (m.member!=?1 OR EXISTS(
+    SELECT 1 FROM message_meta a WHERE a.message=m.id AND a.bot IS NOT NULL))";
+
+/// Unread for `member` in the main list of `channel` after the number `after`.
+pub(crate) fn main(db: &Connection, member: Id, channel: Id, after: u64) -> Result<u64> {
+    let n = db
+        .prepare_cached(&format!(
+            "SELECT count(*) FROM messages m WHERE m.channel=?2 AND m.seq>?3 AND {OTHERS}
+             AND (m.parent IS NULL OR (m.also AND m.seq>coalesce((SELECT r.seq FROM read_places r
+                WHERE r.channel=m.channel AND r.parent=m.parent AND r.member=?1),0)))"
+        ))?
+        .query_row(params![member, channel, integer(after)?], |r| r.get(0))?;
+    counter(n)
+}
+
+/// `what` of the replies (`m`) that are unread under a followed message
+/// (`r`), above the number `?3`.
+fn under(what: &str) -> String {
+    format!(
+        "(SELECT {what} FROM messages m WHERE m.parent=r.parent
+            AND m.seq>max(r.seq,r.follows,?3) AND NOT m.also AND {OTHERS})"
+    )
+}
+
+/// Unread for `member` among the replies to `parent`. `None` if they don't
+/// follow them.
+pub(crate) fn replies(
+    db: &Connection,
+    member: Id,
+    channel: Id,
+    parent: Id,
+    floor: u64,
+) -> Result<Option<u64>> {
+    db.prepare_cached(&format!(
+        "SELECT {} FROM read_places r
+         WHERE r.member=?1 AND r.channel=?2 AND r.parent=?4 AND r.follows IS NOT NULL",
+        under("count(*)")
+    ))?
+    .query_row(params![member, channel, integer(floor)?, parent], |r| {
+        r.get(0)
+    })
+    .optional()?
+    .map(counter)
+    .transpose()
+}
+
+/// Unread for `member` among all replies in `channel` that they follow.
+pub(crate) fn all_replies(db: &Connection, member: Id, channel: Id, floor: u64) -> Result<u64> {
+    let n = db
+        .prepare_cached(&format!(
+            "SELECT coalesce(sum({}),0) FROM read_places r
+             WHERE r.member=?1 AND r.channel=?2 AND r.follows IS NOT NULL",
+            under("count(*)")
+        ))?
+        .query_row(params![member, channel, integer(floor)?], |r| r.get(0))?;
+    counter(n)
+}
+
+/// The messages in `channel` under which replies are unread for `member`: the
+/// one with the newest of them first, at most `limit`.
+pub(crate) fn with_unread_replies(
+    db: &Connection,
+    member: Id,
+    channel: Id,
+    floor: u64,
+    limit: usize,
+) -> Result<Vec<Id>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let ids = db
+        .prepare_cached(&format!(
+            "SELECT parent FROM (SELECT r.parent,{} newest FROM read_places r
+                WHERE r.member=?1 AND r.channel=?2 AND r.follows IS NOT NULL)
+             WHERE newest IS NOT NULL ORDER BY newest DESC LIMIT ?4",
+            under("max(m.seq)")
+        ))?
+        .query_map(params![member, channel, integer(floor)?, limit], |r| {
+            r.get(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
 impl Session<'_> {
-    /// For each `(channel, after)`, the messages with a sequence above both
-    /// `after` and the retention floor that the caller member did not write
-    /// as a person. A channel the caller cannot see counts 0, so it reveals
-    /// nothing and never fails the rest. Bots are refused.
+    /// For each `(channel, after)`: what is unread for the caller in the main
+    /// list above that number. A channel the caller cannot see counts 0, so it
+    /// reveals nothing and never fails the rest. Bots are refused.
     pub fn unread_counts(&self, asked: &[(Id, u64)]) -> Result<Vec<u64>> {
         if asked.is_empty() || asked.len() > ID_PAGE as usize {
             return Err(Limit.into());
@@ -24,27 +112,15 @@ impl Session<'_> {
                 Principal::Bot(_) => return Err(Denied.into()),
             };
             let visible: HashSet<Id> = actor.channels(db)?.into_iter().map(|c| c.id).collect();
-            // Without annotations there are no bots' messages.
-            let mut count = db.prepare(if has_table(db, "message_meta")? {
-                "SELECT count(*) FROM messages m WHERE m.channel=?1 AND m.seq>?2
-                 AND (m.member!=?3 OR EXISTS(
-                    SELECT 1 FROM message_meta a WHERE a.message=m.id AND a.bot IS NOT NULL))"
-            } else {
-                "SELECT count(*) FROM messages m WHERE m.channel=?1 AND m.seq>?2 AND m.member!=?3"
-            })?;
             let now = retention::now();
             asked
                 .iter()
                 .map(|&(channel, after)| {
-                    if !visible.contains(&channel) {
+                    if !visible.contains(&channel) || i64::try_from(after).is_err() {
                         return Ok(0);
                     }
-                    let from = after.max(retention::floor(db, channel, now)?);
-                    let Ok(from) = i64::try_from(from) else {
-                        return Ok(0);
-                    };
-                    let n: i64 = count.query_row(params![channel, from, member], |r| r.get(0))?;
-                    Ok(u64::try_from(n).unwrap_or(0))
+                    let floor = retention::floor(db, channel, now)?;
+                    main(db, member, channel, after.max(floor))
                 })
                 .collect()
         })
@@ -144,13 +220,6 @@ mod tests {
         fn annotate(&self, id: u8, bot: Option<spaces_core::Id>) {
             self.store
                 .with(self.group, |db| {
-                    db.execute_batch(
-                        "CREATE TABLE IF NOT EXISTS message_meta (
-                            message BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-                            bot BLOB REFERENCES bots(id),
-                            signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 1024)
-                         ) STRICT;",
-                    )?;
                     db.execute(
                         "INSERT INTO message_meta VALUES(?,?,x'00')",
                         rusqlite::params![[id; 16], bot],
@@ -160,10 +229,8 @@ mod tests {
                 .unwrap();
         }
         fn unread(&self, n: u8, asked: &[(spaces_core::Id, u64)]) -> crate::Result<Vec<u64>> {
-            self.store
-                .session(self.group, &key(n))
-                .unwrap()
-                .unread_counts(asked)
+            let session = self.store.session(self.group, &key(n)).unwrap();
+            session.unread_counts(asked)
         }
     }
 

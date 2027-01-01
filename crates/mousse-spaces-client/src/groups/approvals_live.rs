@@ -326,7 +326,7 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
         .unwrap();
     assert!(waiting["cards"].as_array().unwrap().is_empty(), "{waiting}");
     // A restart: the same profile opened again, no watch running. What the
-    // runner does after the first version 2 hello announces the same job.
+    // runner does after the first hello announces the same job.
     let announced = json!({"ev": "groups.approvals.draft.needed", "groupId": handle, "jobId": job});
     let drafts = |events: Vec<Value>| -> Vec<Value> {
         events

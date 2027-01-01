@@ -80,40 +80,16 @@ impl Loopback {
         (endpoint, stop, task)
     }
 
-    /// [`Self::serve`] as a server from before Stage W: no `unbounded-v1` echo.
+    /// [`Self::serve`], as the server that `older` makes of this one.
     #[allow(dead_code)]
-    pub async fn serve_legacy(
+    pub async fn serve_older(
         &self,
         addr: SocketAddr,
         store: Service,
-        creator: PublicKey,
+        older: fn(Server) -> Server,
     ) -> Running {
-        let server = self.bind(addr, store, Some(creator)).await;
-        self.run(server.without_unbounded_echo())
-    }
-
-    /// [`Self::serve`] as a server from before Stage L: no `parts-v1` echo.
-    #[allow(dead_code)]
-    pub async fn serve_without_parts(
-        &self,
-        addr: SocketAddr,
-        store: Service,
-        creator: PublicKey,
-    ) -> Running {
-        let server = self.bind(addr, store, Some(creator)).await;
-        self.run(server.without_parts_echo())
-    }
-
-    /// [`Self::serve`] as a server from before `guarded-send-v1`.
-    #[allow(dead_code)]
-    pub async fn serve_without_guarded(
-        &self,
-        addr: SocketAddr,
-        store: Service,
-        creator: PublicKey,
-    ) -> Running {
-        let server = self.bind(addr, store, Some(creator)).await;
-        self.run(server.without_guarded_echo())
+        let creator = key(2).public_key();
+        self.run(older(self.bind(addr, store, Some(creator)).await))
     }
 
     /// Serve at `addr` with a known creator.
@@ -160,17 +136,6 @@ pub async fn serve(store: Service) -> Running {
     Loopback::new()
         .serve(ANY_PORT, store, key(2).public_key())
         .await
-}
-
-/// [`serve`] as a server from before Stage W: no `unbounded-v1` echo.
-#[allow(dead_code)]
-pub async fn serve_legacy(store: Service) -> Running {
-    let loopback = Loopback::new();
-    let server = loopback
-        .bind(ANY_PORT, store, Some(key(2).public_key()))
-        .await
-        .without_unbounded_echo();
-    loopback.run(server)
 }
 
 /// The address of the interface used for outbound traffic. No packet is sent.

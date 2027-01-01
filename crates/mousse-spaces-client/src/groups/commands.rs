@@ -1,6 +1,6 @@
 //! Signed Group edits with a durable journal. A command is committed locally
 //! before it is sent. Only an explicit retry with the same opId resends it.
-use super::{connect, connect_anew, counter, fixed, object, Profile};
+use super::{connect, connect_anew, connect_to_any, counter, fixed, object, up_to_date, Profile};
 use crate::{
     profile::{Binding, Home},
     Failure, Result, DENIED, INVALID, STORAGE,
@@ -209,7 +209,14 @@ pub(super) struct BotKey<'a> {
     pub secret: &'a [u8; 32],
 }
 
-/// [`execute`], with a bot key written together with a new journal entry.
+/// What goes with a new command besides its signed record.
+pub(super) enum Beside<'a> {
+    Key(BotKey<'a>),
+    /// The bytes of the picture it sets: sent, never written here.
+    Picture(Vec<u8>),
+}
+
+/// [`execute`], with what goes with a new command.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_with(
     db: &mut rusqlite::Connection,
@@ -219,20 +226,33 @@ pub(super) async fn execute_with(
     request: &str,
     expected: Option<u64>,
     action: Option<Action>,
-    beside: Option<BotKey<'_>>,
+    beside: Option<Beside<'_>>,
 ) -> Result<Receipt> {
     if let Some((record, expected)) = journaled(db, scope, op, request)? {
         let receipt = replay(groups, scope, request, &record, expected).await?;
         keep_receipt(db, scope, op, receipt.id)?;
         return Ok(receipt);
     }
-    let mut client = connect(groups, scope).await?;
+    let mut client = connect_to_any(groups, scope).await?;
     let action = action.ok_or(STORAGE)?;
+    let leaves = match &action {
+        Action::RemoveMember(who) => *who == client.member(),
+        Action::DeleteGroup => true,
+        _ => false,
+    };
+    if !leaves {
+        up_to_date(&client)?;
+    }
     // Without a reviewed revision, sign at this session's own.
     // Asked in any case: a device without access saves nothing.
     let current = client.revision().await?;
     let expected = expected.unwrap_or(current);
     let prepared = client.prepare_command_at(spaces_client::random()?, expected, action)?;
+    let (key, prepared) = match beside {
+        Some(Beside::Key(key)) => (Some(key), prepared),
+        Some(Beside::Picture(bytes)) => (None, prepared.with_picture(bytes)),
+        None => (None, prepared),
+    };
     let settled = spaces_client::now()? + SETTLED_MS;
     // The transaction ends before anything is sent.
     {
@@ -257,7 +277,7 @@ pub(super) async fn execute_with(
                 settled as i64
             ],
         )?;
-        if let Some(key) = beside {
+        if let Some(key) = key {
             tx.execute(
                 "INSERT INTO bot_keys(scope,op_id,name,secret)
                  VALUES(?,?,?,?)",
@@ -406,6 +426,7 @@ pub(super) fn output(
         // A mute is personal: it changes no revision and answers with the new state.
         Some("channels.mute") => json!({"groupId":scope,"channelId":request["channelId"],
             "muted":request["muted"].as_bool().ok_or(STORAGE)?}),
+        Some("picture.set") => json!({"revision":revision,"picture":request["picture"]}),
         Some("transfer.offer") => json!({"revision":revision,
             "successorMemberId":request["successorMemberId"]}),
         // Roles and rights answer with the Group revision as a number.
@@ -767,6 +788,8 @@ fn retire(
         "transfer_accepts",
         "baselines",
         "names",
+        "removals",
+        "heard",
     ] {
         tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
     }
@@ -1021,7 +1044,7 @@ pub(super) async fn depart(profile: &mut Profile, input: &str, delete: bool) -> 
     } else if delete {
         Some(Action::DeleteGroup)
     } else {
-        let client = connect(&profile.groups, &req.group_id).await?;
+        let client = connect_to_any(&profile.groups, &req.group_id).await?;
         let me = client.member();
         drop(client);
         Some(Action::RemoveMember(me))

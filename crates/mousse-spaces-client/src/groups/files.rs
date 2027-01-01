@@ -15,11 +15,15 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use spaces_client::messages::{Page, Post};
 use spaces_core::{
     wire::files::{fallback_text, valid_name, valid_type, File, MessageFiles, CHUNK},
     Id,
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 pub(super) const METHODS: [&str; 3] = [
     "groups.files.begin",
@@ -222,13 +226,18 @@ pub(super) async fn part(profile: &mut Profile, input: &str) -> Result<Value> {
 }
 
 /// Download checks kept in memory: the running hash of each file being read
-/// in order, and the signed hashes of the file records this bridge served
-/// on `groups.open`, `groups.history` and `groups.bots.mentions`.
+/// in order, and the signed hashes of the files.
 #[derive(Default)]
 pub(crate) struct FileChecks {
     reads: HashMap<ReadKey, (u64, Sha256)>,
-    signed: HashMap<(String, Id), Vec<[u8; 32]>>,
+    pub(super) signed: SignedFiles,
 }
+
+/// The signed hashes of the files of every message given out here, also by a
+/// watch.
+#[derive(Clone, Default)]
+pub(crate) struct SignedFiles(Arc<Mutex<Hashes>>);
+type Hashes = HashMap<(String, Id), Vec<[u8; 32]>>;
 
 /// Group handle, message, file index and the bot read for, if any.
 type ReadKey = (String, Id, u64, Option<Id>);
@@ -237,16 +246,42 @@ const READS: usize = 64;
 /// Messages whose signed hashes are kept at once.
 const SIGNED: usize = 4096;
 
-impl FileChecks {
-    /// A verified record this bridge just served.
-    pub(crate) fn remember(&mut self, scope: &str, message: Id, record: &MessageFiles) {
-        if self.signed.len() >= SIGNED {
-            self.signed.clear();
+impl SignedFiles {
+    fn lock(&self) -> MutexGuard<'_, Hashes> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keep those of a verified message, and of the answer chosen under it.
+    pub(super) fn remember(&self, scope: &str, post: &Post) {
+        if let Some(record) = post.said.as_ref().ok().and_then(|said| said.files.as_ref()) {
+            let mut signed = self.lock();
+            if signed.len() >= SIGNED {
+                signed.clear();
+            }
+            signed.insert(
+                (scope.to_owned(), post.id()),
+                record.files.iter().map(|f| f.sha256).collect(),
+            );
         }
-        self.signed.insert(
-            (scope.to_owned(), message),
-            record.files.iter().map(|f| f.sha256).collect(),
-        );
+        if let Some(reply) = post.answer.as_ref().and_then(|a| a.reply.as_deref()) {
+            self.remember(scope, reply);
+        }
+    }
+
+    pub(super) fn remember_page(&self, scope: &str, page: &Page) {
+        let parents = page
+            .parents
+            .iter()
+            .filter_map(|(_, parent)| parent.as_ref());
+        for post in page.posts.iter().chain(parents) {
+            self.remember(scope, post);
+        }
+    }
+
+    pub(super) fn hash(&self, scope: &str, message: Id, index: u64) -> Option<[u8; 32]> {
+        let signed = self.lock();
+        let files = signed.get(&(scope.to_owned(), message))?;
+        files.get(usize::try_from(index).ok()?).copied()
     }
 }
 
@@ -291,12 +326,7 @@ pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
     let bot = req.bot_id.as_deref().map(fixed::<16>).transpose()?;
     let scope = req.group_id.clone();
     let out = piece(profile, &scope, channel, message, req.index, offset, bot).await?;
-    let signed = profile
-        .file_checks
-        .signed
-        .get(&(scope.clone(), message))
-        .and_then(|hashes| hashes.get(usize::try_from(req.index).ok()?))
-        .copied();
+    let signed = profile.file_checks.signed.hash(&scope, message, req.index);
     if signed.is_some_and(|signed| signed != out.sha256) {
         return Err(INVALID);
     }
@@ -349,7 +379,7 @@ pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
 }
 
 /// `files` and, when the text is the fallback line, `fallback` on a message
-/// of `groups.open`, `groups.history` or `groups.bots.mentions`. The record
+/// or a question of `groups.bots.mentions`. The record
 /// was verified against its message, names included (no path, no control
 /// character), when the row was read.
 pub(super) fn annotate(message: &mut Value, files: Option<&MessageFiles>) {

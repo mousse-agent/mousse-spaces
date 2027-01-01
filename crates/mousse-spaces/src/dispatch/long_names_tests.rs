@@ -144,7 +144,10 @@ impl Fixture {
     /// Mina, or her bot when `bot`, signed in.
     fn connect_as(&self, long: bool, bot: bool) -> State {
         let mut state = State::New;
-        let mut names = vec![Text(wire::FEATURE_ROLES.into())];
+        let mut names = vec![
+            Text(wire::FEATURE_CHANGES.into()),
+            Text(wire::FEATURE_ROLES.into()),
+        ];
         if long {
             names.push(Text(wire::FEATURE_LONG_NAMES.into()));
         }
@@ -371,7 +374,10 @@ fn only_a_long_names_writer_saves_a_longer_name() {
 fn the_server_echoes_long_names_only_to_a_client_that_declared_it() {
     let f = fixture();
     for long in [true, false] {
-        let mut names = vec![Text(wire::FEATURE_ROLES.into())];
+        let mut names = vec![
+            Text(wire::FEATURE_CHANGES.into()),
+            Text(wire::FEATURE_ROLES.into()),
+        ];
         if long {
             names.push(Text(wire::FEATURE_LONG_NAMES.into()));
         }

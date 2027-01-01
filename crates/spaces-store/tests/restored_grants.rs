@@ -220,7 +220,17 @@ impl Atlas {
             self.store()
                 .session(self.group, &key(BUILD))
                 .unwrap()
-                .send_reply_answered(&raw, Some(&meta), Some([n; 16]), gate, 1),
+                .send_reply(
+                    &raw,
+                    &meta,
+                    spaces_store::Extra::default(),
+                    &spaces_core::wire::bots::Reply {
+                        question: [n; 16],
+                        ..Default::default()
+                    },
+                    gate,
+                    1,
+                ),
         )
     }
 

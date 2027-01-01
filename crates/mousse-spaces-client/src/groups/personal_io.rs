@@ -27,15 +27,10 @@ pub(super) struct Live<'p> {
 
 /// Whether personal bots of Group `scope` are offered on this profile.
 fn visible(profile: &Profile, scope: &str) -> Result<()> {
-    let entry = profile
-        .groups
-        .iter()
-        .find(|g| g.handle == scope)
-        .ok_or(personal::NOT_AVAILABLE)?;
-    // Plus-hosted Groups too, through the member's own hosted session,
-    // and only where a version 2 parent sees them. Admission needs no
-    // bot pass; running the bot afterwards does (`bots.rs` BotConn).
-    if entry.hosted().is_some() && !profile.hosted_visible {
+    // Plus-hosted Groups too, through the member's own hosted session.
+    // Admission needs no bot pass; running the bot afterwards does
+    // (`bots.rs` BotConn).
+    if !profile.groups.iter().any(|g| g.handle == scope) {
         return Err(personal::NOT_AVAILABLE);
     }
     Ok(())
@@ -82,7 +77,7 @@ impl<'p> Live<'p> {
                 &request,
                 None,
                 Some(action()),
-                key.map(|(name, secret)| commands::BotKey { name, secret }),
+                key.map(|(name, secret)| commands::Beside::Key(commands::BotKey { name, secret })),
             )
             .await;
             match sent {
@@ -681,7 +676,7 @@ pub(super) fn offered(
     }
 }
 
-/// The personal bot methods, as `groups.features` and a version 2 `hello`
+/// The personal bot methods, as `groups.features` and `hello`
 /// list them. PENDING review.
 pub const PERSONAL_METHODS: [&str; 10] = [
     "groups.personal.list",
@@ -847,8 +842,7 @@ impl OwnerRead {
 
 /// What an answer authorization is decided on.
 pub(super) trait Standing {
-    /// The member of `mention` in `channel`, looked for back to its floor,
-    /// and whether a bot wrote it.
+    /// The member of `mention` in `channel`, and whether a bot wrote it.
     async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<(Id, bool)>>;
     /// The root's author of a bot's `mention` of `bot`, as this profile's
     /// verified feed showed it.
@@ -861,13 +855,8 @@ pub(super) trait Standing {
 impl Standing for Live<'_> {
     async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<(Id, bool)>> {
         let mut client = connect(&self.profile.groups, &self.scope).await?;
-        super::history::find_back(&mut client, channel, |r| {
-            (r.message.id == mention).then_some((
-                r.message.member,
-                r.meta.as_ref().is_some_and(|m| m.bot.is_some()),
-            ))
-        })
-        .await
+        let (_, mut found) = client.posts(channel, &[mention]).await?;
+        Ok(found.pop().map(|p| (p.wrote.member, p.wrote.bot.is_some())))
     }
     async fn ask_root(&mut self, bot: Id, mention: Id) -> Result<Option<Id>> {
         super::bots::ask_root(&self.profile.db, &self.scope, &bot, &mention)
@@ -883,10 +872,9 @@ impl Standing for Live<'_> {
 /// The asker of `mention`, everyone who must be allowed, and the rights its
 /// answer is authorized on. For a mention in another bot's reply the asker
 /// is the root's author, and the calling bot's owner (the mention's member)
-/// must be allowed too. The bot is checked first, so nothing is searched for
-/// a bot that is not this owner's; the rights and membership that decide are
-/// read again after the search, so a revocation or a departure during a long
-/// search is what counts.
+/// must be allowed too. The bot is checked first, so nothing is read for a bot
+/// that is not this owner's; the rights and membership that decide are read
+/// again after it, so a revocation or a departure meanwhile is what counts.
 async fn asker_standing<S: Standing>(
     s: &mut S,
     bot: Id,
@@ -1081,7 +1069,7 @@ pub(super) async fn allowance(
     Some((body, now))
 }
 
-/// `groups.rights.read` with `includeRunner` (owner only, desktop version 2
+/// `groups.rights.read` with `includeRunner` (owner and desktop
 /// only; the caller refuses anyone else): the owner projection plus the
 /// runner's own view of the verified sealed record, after reconciling the
 /// admission from the journal. A server rights version other than the
@@ -1222,38 +1210,37 @@ pub(crate) async fn agree_join(
 #[cfg(test)]
 mod standing_tests {
     use super::*;
-    use crate::groups::history::tests::{id, Channel};
     use personal::Member;
 
     const BOT: Id = [7; 16];
-    /// Message `seq` of the fake channel is written by member [2; 16].
     const ASKER: Id = [2; 16];
 
+    /// What happens while the question is read.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        Revoked,
+        Left,
+    }
+
     struct Fake {
-        channel: Channel,
-        /// After this many history pages the grant is revoked.
-        revoke_at: Option<usize>,
-        /// After this many history pages the asker has left the Group.
-        leave_at: Option<usize>,
+        meanwhile: Meanwhile,
+        now: Meanwhile,
         reads: usize,
     }
 
     impl Standing for Fake {
-        async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<(Id, bool)>> {
-            super::super::history::find_back(&mut self.channel, channel, |r| {
-                (r.message.id == mention).then_some((r.message.member, false))
-            })
-            .await
+        async fn author(&mut self, _: Id, _: Id) -> Result<Option<(Id, bool)>> {
+            self.now = self.meanwhile;
+            Ok(Some((ASKER, false)))
         }
         async fn ask_root(&mut self, _: Id, _: Id) -> Result<Option<Id>> {
             Ok(None)
         }
         async fn standing(&mut self, _: Id) -> Result<(u64, personal::Admission, Snapshot)> {
             self.reads += 1;
-            let pages = self.channel.pages;
-            let revoked = self.revoke_at.is_some_and(|n| pages >= n);
-            let left = self.leave_at.is_some_and(|n| pages >= n);
-            let to = if revoked {
+            let left = self.now == Meanwhile::Left;
+            let to = if self.now == Meanwhile::Revoked {
                 json!([])
             } else {
                 json!([{"person": hex::encode(ASKER), "stay": hex::encode(ASKER)}])
@@ -1284,27 +1271,24 @@ mod standing_tests {
         }
     }
 
-    fn decide(revoke_at: Option<usize>, leave_at: Option<usize>) -> Result<(Id, u64)> {
+    fn decide(meanwhile: Meanwhile) -> Result<(Id, u64)> {
         let mut f = Fake {
-            channel: Channel::new(1_000),
-            revoke_at,
-            leave_at,
+            meanwhile,
+            now: Meanwhile::Nothing,
             reads: 0,
         };
-        // The mention is 500 messages back: about 42 pages of search.
         let found = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(asker_standing(&mut f, BOT, [3; 16], id(500)));
+            .block_on(asker_standing(&mut f, BOT, [3; 16], [4; 16]));
         found.map(|(asker, _, version, _)| (asker, version))
     }
 
     #[test]
-    fn a_mention_far_back_is_decided_on_rights_read_after_the_search() {
-        // Unchanged: authorized, at the version read after the search.
-        assert_eq!(decide(None, None), Ok((ASKER, 2)));
-        // Revoked, or the asker left, while the search was on page 10.
-        assert_eq!(decide(Some(10), None), Err(personal::ACCESS_DENIED));
-        assert_eq!(decide(None, Some(10)), Err(personal::ACCESS_DENIED));
+    fn an_answer_is_decided_on_rights_read_after_the_question() {
+        // Unchanged: authorized, at the version read last.
+        assert_eq!(decide(Meanwhile::Nothing), Ok((ASKER, 2)));
+        assert_eq!(decide(Meanwhile::Revoked), Err(personal::ACCESS_DENIED));
+        assert_eq!(decide(Meanwhile::Left), Err(personal::ACCESS_DENIED));
     }
 }

@@ -10,6 +10,7 @@ pub use account::{
 };
 mod apply;
 mod approvals;
+mod before;
 pub use approvals::{Release, Releaser};
 mod requests;
 pub use requests::{AbilityRight, Refusal};
@@ -19,13 +20,16 @@ pub use devices::{Device, Devices};
 mod bot_keys;
 pub use bot_keys::BoundBot;
 mod bots;
-pub use bots::{Ask, BotIdentity, BotSession, Mention, Sent};
+pub use bots::{BotIdentity, BotSession, Sent};
 pub use private::{
     Authority, EpochKey, PrivateEntry, PrivateKey, PrivateMark, PrivateOpen, PrivatePlace,
     PrivateRow, Refused, Replier, SealDevice,
 };
+mod current;
 mod departure;
 pub use departure::Departed;
+mod changes;
+pub use changes::NewWords;
 mod channel_prefs;
 mod clock;
 mod exchange;
@@ -36,7 +40,7 @@ mod limits;
 mod managed;
 mod message_body;
 mod message_files;
-pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
+pub use exchange::{Ack, Extra, Lookup, RemoteSession};
 pub use genesis::{Authority as GroupAuthority, StoredGenesis, Transfer as OwnerTransfer};
 pub use limits::{GroupLimits, GroupUsage};
 pub use managed::{
@@ -44,18 +48,17 @@ pub use managed::{
     Settlement, StageReceipt, StageRequest,
 };
 pub use message_body::BodyBytes;
-pub use message_files::{files_floor_available, FileBytes, Upload, UPLOAD_TTL};
+pub use message_files::{FileBytes, Upload, UPLOAD_TTL};
 pub use visibility::Changes as VisibilityChanges;
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
+mod pictures;
 mod private;
 mod private_abilities;
 pub use private_abilities::{DeviceAbilities, EpochMark};
 mod reactions;
-pub use reactions::{
-    group_rows as group_reaction_rows, Change as ReactionChange, Reactions, RowPage as ReactionRows,
-};
 mod read_state;
+pub use read_state::ReadPlace;
 mod recovery;
 mod retention;
 mod rights;
@@ -68,9 +71,11 @@ mod long_names_tests;
 mod prune_tests;
 #[cfg(test)]
 mod side_by_side;
+mod stream;
+pub use stream::News;
 mod unread;
+mod upgrade;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
-mod usage;
 mod version;
 mod view;
 mod visibility;
@@ -120,6 +125,16 @@ pub enum Error {
     /// The upload expired, or the message (and so its files) is gone.
     #[error("gone")]
     Gone,
+    /// What a bot answers or acts on has other words by now. It starts again
+    /// with them. Nothing was stored.
+    #[error("question_changed")]
+    QuestionChanged,
+    /// What a bot answers or acts on was removed or is no longer kept.
+    #[error("question_removed")]
+    QuestionRemoved,
+    /// The bot answered this question already.
+    #[error("question_answered")]
+    QuestionAnswered,
     /// This device was sealed to an epoch whose content needs abilities it
     /// no longer has (`docs/groups-wire-caps.md` 8.2): update to read it.
     #[error("update_required")]
@@ -139,6 +154,34 @@ pub fn starting_children() -> std::sync::RwLockWriteGuard<'static, ()> {
 }
 
 impl Error {
+    /// Whether the server answered with this, and the Group's file is sound.
+    /// The others are a fault of the file, the disk or the system.
+    pub(crate) fn is_answer(&self) -> bool {
+        match self {
+            Self::Policy(_)
+            | Self::ReadersChanged
+            | Self::Unconfirmed
+            | Self::Account(_)
+            | Self::Request
+            | Self::Gone
+            | Self::QuestionChanged
+            | Self::QuestionRemoved
+            | Self::QuestionAnswered
+            | Self::UpdateRequired => true,
+            Self::Storage(_) | Self::Io(_) | Self::Busy | Self::Invalid | Self::Random => false,
+        }
+    }
+
+    /// What is wrong, for whoever runs the server.
+    fn reason(&self) -> String {
+        match self {
+            Self::Storage(e) => e.to_string(),
+            Self::Io(e) => e.to_string(),
+            Self::Invalid => "its file is missing, damaged or from a newer version".into(),
+            other => other.to_string(),
+        }
+    }
+
     /// A full disk or a failing one: SQLite's `SQLITE_FULL` or `SQLITE_IOERR`,
     /// or a file operation that failed with a disk-full, quota, or I/O error.
     /// A failure inside a transaction rolls back; one during a post-commit
@@ -321,7 +364,8 @@ fn seed(
 fn install_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
     tx.execute_batch(include_str!("permissions.sql"))?;
-    exchange::ensure_retirement(tx)
+    exchange::ensure_retirement(tx)?;
+    upgrade::install(tx)
 }
 
 impl Service {
@@ -355,7 +399,6 @@ impl Service {
         }
         let db = files::database(&self.spaces, group, false, |_| Ok(()))?;
         files::enable_wal(&db)?;
-        usage::audit(&db)?;
         Ok(db)
     }
 
@@ -364,6 +407,26 @@ impl Service {
         self.opened.hold(group, |held| {
             held.with(&self.spaces, || self.database(group), f)
         })
+    }
+
+    /// Remove the files from before an update that are a week old. Call this on
+    /// start and once a day.
+    pub fn remove_old_copies(&self) -> Result<()> {
+        let groups = self
+            .catalog()
+            .prepare("SELECT id FROM groups WHERE ready")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<Id>, _>>()?;
+        for group in groups {
+            let file = files::space(&self.spaces, group);
+            if let Err(fault) = self.opened.hold(group, |_| before::remove_old(&file)) {
+                let (group, why) = (hex::encode(group), fault.reason());
+                eprintln!(
+                    "The file of Group {group} from before the update could not be removed: {why}."
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Close `group`'s file. The next request opens and checks it again.

@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod account_tests;
 mod live;
+mod stream;
 use crate::turns::{Turn, Turns, Work};
 pub(crate) use live::Subscription;
 use spaces_core::creator_pairing::Failed;
@@ -40,8 +41,8 @@ pub(crate) struct Engine {
     /// Echo `parts-v1` (Stage L) beside `files-v1`. On for every server;
     /// only tests turn it off, to act as a server from before it.
     pub parts: bool,
-    /// Echo `unbounded-v1` (Stage W). On for every server; only tests turn it
-    /// off, to act as a server from before it.
+    /// Echo `unbounded-v1` (Stage W) and `message-changes-v1`. On for every
+    /// server; only tests turn it off, to act as a server from before them.
     pub unbounded: bool,
     /// Echo `guarded-send-v1`. On for every server; only tests turn it off.
     pub guarded: bool,
@@ -302,8 +303,10 @@ impl Managed {
 pub(crate) enum EffectiveDeadline {
     None,
     Until(Instant),
+    /// The pass or the lease ran out, or the Space has other terms or is not
+    /// this node's now. None of it says that access ended: a new sign-in
+    /// tells how it stands.
     Expired,
-    Denied,
 }
 /// A managed session's grant and the policy it was admitted under.
 #[derive(Clone, Copy)]
@@ -385,45 +388,30 @@ impl Live {
 /// Optional features declared by a client in `hello` field 3.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Features {
-    /// The client accepts history pages and live streams after a retention floor.
-    pub(crate) floor: bool,
-    /// The client accepts optional signed message annotations on live `message` events.
-    pub(crate) live_annotations: bool,
     /// The client accepts optional `addedAt` timestamps on `device.list` items.
     pub(crate) device_added_at: bool,
     /// The client pages `device.list` requests (cursor field 3, next field 4).
     pub(crate) device_request_pages: bool,
-    /// The client reads paged visibility changes (`changed` field 9).
-    pub(crate) watch_changes: bool,
     /// Mutual read-sync negotiation (`read.advance`, `maxRead`, `"read"` event).
     pub(crate) read_sync: bool,
     /// The client accepts inactive bot entries (`inactive` field 6) in `group.roster`.
     pub(crate) inactive_bots: bool,
     /// The client may send `reauth` frames on a subscribed socket.
     pub(crate) live_reauth: bool,
-    /// Resumable watch negotiation (optional cursors, revision/read baselines,
-    /// `reset_required`, and channel visibility diffs).
-    pub(crate) watch_resume: bool,
-    /// The client reads `allowed` (field 7) on bot mention rows.
-    pub(crate) roles: bool,
     /// PENDING architecture review (D7): the client reads a bot's signed
     /// kind (roster bot key 7, `right.read` key 8).
     pub(crate) personal: bool,
     /// The client reads the `private` live event (`private-v0`).
     pub(crate) private: bool,
-    /// The client reads the `reaction` live event (`reactions-v1`).
-    pub(crate) reactions: bool,
     /// The client uses the account-device actions and logins.
     pub(crate) account_devices: bool,
     /// The client declared `unbounded-v1` and this server echoed it: it may
     /// send and is served the mentions extension (Stage W).
     pub(crate) unbounded: bool,
-    /// Files (`files-v1`): `file.*` frames, `send` fields 3 and 4, and the
-    /// file record on history and mention rows.
+    /// Files (`files-v1`): `file.*` frames and `send` fields 3 and 4.
     pub(crate) files: bool,
-    /// Long bodies (`parts-v1`, Stage L): `send` fields 6 and 7, `body.read`,
-    /// and the body record on history (6), live (8) and mention (11) rows.
-    /// Only with files, whose uploads carry the bytes.
+    /// Long bodies (`parts-v1`, Stage L): `send` fields 6 and 7 and
+    /// `body.read`. Only with files, whose uploads carry the bytes.
     pub(crate) parts: bool,
     /// The client declared `long-names-v1`: it reads names past the old
     /// limits. Any other gets them [`spaces_core::shortened`].
@@ -435,6 +423,8 @@ pub(crate) struct Features {
     pub(crate) sealed_unbounded: bool,
     /// The client declared the device ability `sealed-long-v1` (S2).
     pub(crate) sealed_long: bool,
+    /// The client reads whole messages with their changes. No other signs in.
+    pub(crate) changes: bool,
 }
 
 /// Keep the leading `rows` that fit `budget` bytes encoded, with room for
@@ -518,6 +508,8 @@ pub(crate) enum State {
         read_member: Option<Id>,
         /// The parts so far of a command too large for one frame.
         upload: Option<Upload>,
+        /// The channels so far of a watch of more than fit one frame.
+        watching: Vec<stream::Watching>,
     },
     /// A verified account-device login whose list follows in `list.part`
     /// frames, until the hello challenge's expiry.
@@ -580,18 +572,15 @@ impl State {
             let map = assignments.lock();
             map.get(&g.grant.receipt.space_id).copied()
         };
-        let Some(assigned) = assigned else {
-            return EffectiveDeadline::Denied;
-        };
-        if assigned.epoch != g.grant.receipt.epoch
-            || assigned.limits != g.grant.limits
-            || assigned.history_days != g.history_days
-        {
-            return EffectiveDeadline::Denied;
-        }
-        if now_ms >= assigned.lease_until || now >= g.pass_deadline {
+        let Some(assigned) = assigned.filter(|a| {
+            a.epoch == g.grant.receipt.epoch
+                && a.limits == g.grant.limits
+                && a.history_days == g.history_days
+                && now_ms < a.lease_until
+                && now < g.pass_deadline
+        }) else {
             return EffectiveDeadline::Expired;
-        }
+        };
         let effective = g.effective_grant(&assigned, now_ms, now).deadline;
         if now >= effective {
             EffectiveDeadline::Expired
@@ -659,11 +648,12 @@ impl Upload {
     }
 
     /// The signed command of a `command` or `status`: in the frame itself, or
-    /// the finished upload it names. An upload is used once.
-    fn signed(slot: &mut Option<Self>, body: &[u8]) -> Result<Vec<u8>> {
+    /// the finished upload it names. An upload is used once. Beside it, the
+    /// bytes of the picture it sets.
+    fn signed(slot: &mut Option<Self>, body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         let mut f = Fields::decode(body)?;
         let signed = match f.optional(1) {
-            Some(Bytes(signed)) => signed,
+            Some(Bytes(signed)) if signed.len() <= wire::CONTROL => signed,
             Some(_) => return Err(wire::Invalid.into()),
             None => {
                 let digest: [u8; 32] = f.fixed(2)?;
@@ -675,8 +665,9 @@ impl Upload {
                 held.signed
             }
         };
+        let picture = wire::optional_bytes(&mut f, 3)?;
         f.finish()?;
-        Ok(signed)
+        Ok((signed, picture))
     }
 }
 /// The client's cursor, revision, or read mark is ahead of the server (e.g.
@@ -700,94 +691,6 @@ impl std::fmt::Display for UpdateRequired {
 }
 impl std::error::Error for UpdateRequired {}
 
-/// The message is gone: expired, deleted or never in that channel.
-#[derive(Debug)]
-pub(crate) struct Gone;
-impl std::fmt::Display for Gone {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("gone")
-    }
-}
-impl std::error::Error for Gone {}
-
-/// Encoded bytes of one `reactions` or `react` reply body, leaving room for
-/// the frame around it.
-const REACTION_PAGE: usize = wire::FRAME - 2048;
-
-/// As many whole messages as fit `budget` bytes, in the order asked, then
-/// the start of the next one by its rows, with where to go on. Each message
-/// is read in one transaction; the client checks its version across pages.
-pub(crate) fn reaction_page(
-    session: &spaces_store::RemoteSession<'_>,
-    read: &wire::reactions::Read,
-    budget: usize,
-    now: u64,
-) -> Result<wire::reactions::Page> {
-    use wire::reactions::{Entry, Page, EMOJI_BYTES, ENTRY_BYTES, PAGE_BYTES, ROW_BYTES};
-    let mut used = PAGE_BYTES;
-    let mut entries = Vec::new();
-    for (i, &message) in read.messages.iter().enumerate() {
-        let skip = if i == 0 { read.skip } else { 0 };
-        let room = budget.saturating_sub(used + ENTRY_BYTES);
-        if room < EMOJI_BYTES + ROW_BYTES {
-            return Ok(Page {
-                entries,
-                next: Some((message, skip)),
-            });
-        }
-        let take = u64::try_from(room / ROW_BYTES).unwrap_or(u64::MAX);
-        let Some(page) = session.reaction_rows(read.channel, message, skip, take, now)? else {
-            continue;
-        };
-        used += ENTRY_BYTES;
-        let mut taken = 0;
-        let mut last: Option<&str> = None;
-        for (emoji, _) in &page.rows {
-            let cost = ROW_BYTES + if last == Some(emoji) { 0 } else { EMOJI_BYTES };
-            if used + cost > budget {
-                break;
-            }
-            used += cost;
-            last = Some(emoji);
-            taken += 1;
-        }
-        let whole = taken == page.rows.len() && !page.more;
-        // A later message with no row that fits starts the next page.
-        if !whole && taken == 0 && skip == 0 {
-            return Ok(Page {
-                entries,
-                next: Some((message, 0)),
-            });
-        }
-        let mut rows = page.rows;
-        rows.truncate(taken);
-        entries.push(Entry {
-            message,
-            version: page.version,
-            reactions: spaces_store::group_reaction_rows(rows),
-        });
-        if !whole {
-            let given = skip + u64::try_from(taken).unwrap_or(u64::MAX);
-            return Ok(Page {
-                entries,
-                next: Some((message, given)),
-            });
-        }
-    }
-    Ok(Page {
-        entries,
-        next: None,
-    })
-}
-
-fn reaction_entry(r: spaces_store::Reactions) -> wire::reactions::Entry {
-    wire::reactions::Entry {
-        message: r.message,
-        version: r.version,
-        reactions: r.reactions,
-    }
-}
-
 /// The frames served only to a session that declared `private-v0`.
 fn private_kind(kind: &str) -> bool {
     kind.starts_with("private.") || matches!(kind, "bot.bind" | "bot.keys")
@@ -800,12 +703,14 @@ fn single(body: &[u8]) -> Result<Vec<u8>> {
     Ok(value)
 }
 
-// Never serialize the underlying SQLite, filesystem or parser error.
-fn failure(
-    error: Option<&spaces_store::Error>,
-    established: bool,
-    find: bool,
-) -> (&'static str, u64) {
+/// What a request that failed is told. Never the underlying SQLite,
+/// filesystem or parser error.
+///
+/// A fault of the server is told as one, before the sign-in too: told as a
+/// refusal it would make a Group vanish from the lists of its own people. It
+/// shows that the Group exists only to who has its ID, a random one that they
+/// have from a member. For any other ID there is no file that could fail.
+fn failure(error: Option<&spaces_store::Error>) -> (&'static str, u64) {
     use spaces_core::Error as Policy;
     use spaces_store::Error;
     match error {
@@ -829,20 +734,36 @@ fn failure(
         // Files (`files-v1`): a request to fix, or an upload or message gone.
         Some(Error::Request) => ("invalid_request", 0),
         Some(Error::Gone) => ("gone", 0),
+        // What a bot answers has other words by now, or is gone, or it
+        // answered already.
+        Some(Error::QuestionChanged) => ("question_changed", 0),
+        Some(Error::QuestionRemoved) => ("question_removed", 0),
+        Some(Error::QuestionAnswered) => ("question_answered", 0),
         // A device sealed to an epoch it no longer reads (sealed abilities).
         Some(Error::UpdateRequired) => ("update_required", 0),
-        // Preserve policy outcomes such as a valid invite reaching capacity.
-        // Storage conditions (including disk faults) are private until the
-        // session is established so a fault cannot reveal whether a Group
-        // exists. A lookup must never read a storage fault as proof of
-        // absence.
-        _ if !established && !find => ("access_denied", 0),
         Some(Error::Busy) => ("busy", 1),
         Some(Error::Storage(_) | Error::Io(_) | Error::Invalid | Error::Random) => {
             ("storage_unavailable", 1)
         }
+        // Not of the store: a request that isn't one.
         None => ("access_denied", 0),
     }
+}
+
+/// What ends a watch for good. `None` for the rest, a fault of the server
+/// for example: the app signs in again and hears how it stands. Told as a
+/// refusal it would throw away the messages it keeps.
+pub(crate) fn refusal(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Option<&'static str> {
+    if error.is::<UpdateRequired>() {
+        return Some("update_required");
+    }
+    if error.is::<ResetRequired>() {
+        return Some("reset_required");
+    }
+    let (code, _) = failure(Some(error.downcast_ref()?));
+    matches!(code, "access_denied" | "update_required").then_some(code)
 }
 
 impl Backend {
@@ -981,7 +902,6 @@ impl Engine {
         let (kind, body) = match self.dispatch(state, &request) {
             Ok(response) => response,
             Err(err) => {
-                let find = request.kind == "pending.find";
                 // Every creator code failure looks the same to the peer.
                 let (code, retry) = if request.kind.starts_with("pair.") {
                     ("pairing_failed", 0)
@@ -989,19 +909,18 @@ impl Engine {
                     ("update_required", 0)
                 } else if err.is::<ResetRequired>() {
                     ("reset_required", 0)
-                } else if err.is::<Gone>() {
-                    ("gone", 0)
                 } else if err.is::<crate::private::InvalidRecord>() {
                     ("invalid_record", 0)
+                } else if request.kind == "reauth" && !err.is::<spaces_store::Error>() {
+                    // The pass doesn't fit. That is no refusal of the person.
+                    ("pass_invalid", 0)
                 } else {
-                    failure(err.downcast_ref::<spaces_store::Error>(), established, find)
+                    failure(err.downcast_ref::<spaces_store::Error>())
                 };
                 // A stale continuation can restart at page one on this socket.
                 // So can a private send after the readers changed.
                 let recoverable = (request.kind == "channel.list" && code == "stale_revision")
-                    || (request.kind == "private.send" && code == "readers_changed")
-                    // A reaction to a message that just expired.
-                    || (request.kind == "react" && code == "gone");
+                    || (request.kind == "private.send" && code == "readers_changed");
                 if !(established && recoverable) {
                     *state = State::Closed;
                 }
@@ -1060,21 +979,12 @@ impl Engine {
                 let features = match f.optional(3) {
                     None => Features::default(),
                     Some(Array(names)) => Features {
-                        floor: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_RETENTION_FLOOR)),
-                        live_annotations: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LIVE_ANNOTATIONS)),
                         device_added_at: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_ADDED_AT)),
                         device_request_pages: names.iter().any(
                             |n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_REQUEST_PAGES),
                         ),
-                        watch_changes: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_WATCH_CHANGES)),
                         read_sync: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_READ_SYNC)),
@@ -1084,33 +994,22 @@ impl Engine {
                         live_reauth: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LIVE_REAUTH)),
-                        watch_resume: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_WATCH_RESUME)),
-                        roles: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_ROLES)),
                         personal: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PERSONAL)),
                         private: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
-                        files: crate::files::offered()
-                            && names
-                                .iter()
-                                .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
+                        files: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
                         parts: self.parts
-                            && crate::files::offered()
                             && names
                                 .iter()
                                 .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES))
                             && names
                                 .iter()
                                 .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PARTS)),
-                        reactions: names.iter().any(
-                            |n| matches!(n, Text(t) if t == wire::reactions::FEATURE_REACTIONS),
-                        ),
                         account_devices: names.iter().any(
                             |n| matches!(n, Text(t) if t == wire::account::FEATURE_ACCOUNT_DEVICES),
                         ),
@@ -1127,6 +1026,9 @@ impl Engine {
                         sealed_long: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::private::SEALED_LONG)),
+                        changes: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_CHANGES)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -1146,21 +1048,12 @@ impl Engine {
                     Text(wire::FEATURE_PERSONAL.into()),
                     Text(wire::FEATURE_UNREAD.into()),
                     Text(wire::FEATURE_HELLO_NAMES.into()),
-                    // `reactions` and `react` are served to every session;
-                    // the live event only to one that declared the feature.
-                    Text(wire::reactions::FEATURE_REACTIONS.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
                 }
-                if features.watch_resume {
-                    echoed.push(Text(wire::FEATURE_WATCH_RESUME.into()));
-                }
                 if features.device_request_pages {
                     echoed.push(Text(wire::FEATURE_DEVICE_REQUEST_PAGES.into()));
-                }
-                if features.watch_resume && features.watch_changes {
-                    echoed.push(Text(wire::FEATURE_WATCH_CHANGES.into()));
                 }
                 // Offered by every server now: a Group whose owner chose
                 // local authority uses them on this server alone, and a
@@ -1175,15 +1068,12 @@ impl Engine {
                     echoed.push(Text(wire::account::FEATURE_ACCOUNT_DEVICES.into()));
                 }
                 if self.unbounded {
+                    echoed.push(Text(wire::FEATURE_CHANGES.into()));
                     echoed.push(Text(wire::FEATURE_UNBOUNDED.into()));
                 }
-                // Files, only where the store can raise its format floor.
-                if crate::files::offered() {
-                    echoed.push(Text(wire::FEATURE_FILES.into()));
-                    // Long bodies ride files' uploads (Stage L), so only with them.
-                    if self.parts {
-                        echoed.push(Text(wire::FEATURE_PARTS.into()));
-                    }
+                echoed.push(Text(wire::FEATURE_FILES.into()));
+                if self.parts {
+                    echoed.push(Text(wire::FEATURE_PARTS.into()));
                 }
                 // `role.list` reads in pages (no client declares it).
                 echoed.push(Text(wire::FEATURE_ROLE_PAGES.into()));
@@ -1220,6 +1110,10 @@ impl Engine {
                 let State::Challenged(c, features) = std::mem::replace(state, State::Closed) else {
                     unreachable!()
                 };
+                // An older app would show words that were changed or removed.
+                if !features.changes {
+                    return Err(UpdateRequired.into());
+                }
                 let expires = c.expires;
                 let proof = Proof::verify(r, c, now)?;
                 ensure(proof.actor() != self.signing.public_key())?;
@@ -1320,6 +1214,7 @@ impl Engine {
                     features,
                     read_member,
                     upload,
+                    ..
                 },
             ) if proof.group() == r.group => {
                 // Private frames, and the bot keys that rest on them, exist
@@ -1443,6 +1338,11 @@ impl Engine {
                     crate::gate_config::ensure(&session, group);
                     crate::genesis::permit(&session, group, me, proof.actor().fingerprint())
                         .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;
+                }
+                if let Some(body) =
+                    crate::messages::respond(&session, kind, &r.body, features, now)?
+                {
+                    return Ok(("ok", body));
                 }
                 let body = match kind {
                     "channel.list" | "group.roster" => {
@@ -1688,6 +1588,10 @@ impl Engine {
                         self.signing.public_key(),
                         &r.body,
                     )?,
+                    wire::pictures::READ => {
+                        let (member, picture) = wire::pictures::parse(&r.body)?;
+                        pack(vec![(1, Bytes(session.picture(member, picture)?))])
+                    }
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
                         session
@@ -1702,10 +1606,13 @@ impl Engine {
                         let mut f = Fields::decode(&r.body)?;
                         let channel = f.fixed(1)?;
                         let seq = count(&mut f, 2)?;
+                        let parent = optional_id(&mut f, 3)?;
                         f.finish()?;
-                        let (member_id, max_read) = session.advance_read(channel, seq)?;
-                        *read_member = Some(member_id);
-                        pack(vec![(1, Uint(max_read))])
+                        let place = session.advance_read(channel, parent, seq)?;
+                        *read_member = Some(place.member);
+                        let mut reply = vec![(1, Uint(place.seq)), (3, Bytes(place.here.encode()))];
+                        reply.extend(place.unread.map(|n| (2, Uint(n))));
+                        pack(reply)
                     }
                     "group.info" => {
                         Fields::decode(&r.body)?.finish()?;
@@ -1735,13 +1642,13 @@ impl Engine {
                         pack(vec![(1, Uint(held))])
                     }
                     "command" | "status" => {
-                        let signed = Upload::signed(upload, &r.body)?;
+                        let (signed, picture) = Upload::signed(upload, &r.body)?;
                         // A writer sent names shortened keeps longer ones it sends back.
                         let names = features.name_rule();
                         let (receipt, action) = if kind == "status" {
                             session.command_status_as(&signed, names)?
                         } else {
-                            session.apply_signed_as(&signed, now, names)?
+                            session.apply_signed_as(&signed, now, names, picture)?
                         };
                         // The store forgot the member's private state as it
                         // applied the removal; the gate refuses them too
@@ -1971,91 +1878,6 @@ impl Engine {
                         result.push((1, Array(rows)));
                         pack(result)
                     }
-                    "send" => {
-                        let (signed, meta, extension, files, body) =
-                            crate::bot::send_body(&r.body, features.unbounded, features.parts)?;
-                        if files.is_some() && !features.files {
-                            return Err(spaces_store::Error::Request.into());
-                        }
-                        let ack = match (files, body) {
-                            (files, Some((record, upload))) => {
-                                if files
-                                    .as_ref()
-                                    .is_some_and(|(r, _)| r.len() > wire::files::RECORD)
-                                {
-                                    return Err(spaces_store::Error::from(
-                                        spaces_core::Error::Limit,
-                                    )
-                                    .into());
-                                }
-                                session.send_body(
-                                    &signed,
-                                    meta.as_deref(),
-                                    extension.as_deref(),
-                                    files.as_ref().map(|(r, u)| (r.as_slice(), u.as_slice())),
-                                    &record,
-                                    upload,
-                                    now,
-                                )?
-                            }
-                            (files, None) => match files {
-                                None => session.send_extended(
-                                    &signed,
-                                    meta.as_deref(),
-                                    extension.as_deref(),
-                                    now,
-                                )?,
-                                // Only a connection that negotiated files sends them.
-                                Some(_) if !features.files => {
-                                    return Err(spaces_store::Error::Request.into())
-                                }
-                                // The format bound, and the only `limit` for files.
-                                Some((record, _)) if record.len() > wire::files::RECORD => {
-                                    return Err(spaces_store::Error::from(
-                                        spaces_core::Error::Limit,
-                                    )
-                                    .into())
-                                }
-
-                                Some((record, uploads)) => session.send_files_with(
-                                    &signed,
-                                    meta.as_deref(),
-                                    extension.as_deref(),
-                                    &record,
-                                    &uploads,
-                                    now,
-                                )?,
-                            },
-                        };
-                        pack(vec![
-                            (1, bytes(&ack.id)),
-                            (2, Uint(ack.seq)),
-                            (3, Uint(ack.seq)),
-                            (4, Uint(ack.committed)),
-                        ])
-                    }
-                    "reactions" => {
-                        let read = wire::reactions::Read::decode(&r.body)?;
-                        reaction_page(&session, &read, REACTION_PAGE, now)?.encode()
-                    }
-                    "react" => {
-                        let react = wire::reactions::React::decode(&r.body)?;
-                        let found = session.react(
-                            react.channel,
-                            react.message,
-                            react.emoji.as_deref(),
-                            now,
-                        )?;
-                        let entry = reaction_entry(found.ok_or(Gone)?);
-                        let body = entry.encode();
-                        // Too many people for one frame: the client reads
-                        // them by `reactions`, which pages.
-                        if body.len() > REACTION_PAGE {
-                            entry.encode_react(true)
-                        } else {
-                            body
-                        }
-                    }
                     "body.read" if features.parts => {
                         crate::body::read(&r.body, |c, m, o| Ok(session.body_read(c, m, o, now)?))?
                     }
@@ -2065,52 +1887,6 @@ impl Engine {
                     }
                     "file.begin" | "file.part" | "file.read" => {
                         return Err(spaces_store::Error::Request.into())
-                    }
-                    "history" => {
-                        let mut f = Fields::decode(&r.body)?;
-                        let channel = f.fixed(1)?;
-                        let before = match f.optional(2) {
-                            None => None,
-                            Some(Uint(n)) if n <= wire::MAX => Some(n),
-                            _ => return Err(wire::Invalid.into()),
-                        };
-                        let limit = count(&mut f, 3)?;
-                        f.finish()?;
-                        let mut page = session.history(channel, before, limit)?;
-                        page.rows = crate::bot::fit(page.rows, |r| {
-                            crate::bot::entry_size(
-                                r,
-                                features.unbounded,
-                                features.files,
-                                features.parts,
-                            )
-                        });
-                        // A client that cannot read a page with a retention gap
-                        // gets a clear error, never a page it rejects.
-                        if page.floor > 0 && !features.floor {
-                            return Err(UpdateRequired.into());
-                        }
-                        let mut result = vec![(3, Uint(page.head)), (4, Uint(1))];
-                        if page.floor > 0 {
-                            result.push((5, Uint(page.floor)));
-                        }
-                        if let Some(row) = page.rows.last().filter(|r| r.seq > page.floor + 1) {
-                            result.push((2, Uint(row.seq)))
-                        }
-                        let rows = page
-                            .rows
-                            .into_iter()
-                            .map(|r| {
-                                crate::bot::history_row(
-                                    r,
-                                    features.unbounded,
-                                    features.files,
-                                    features.parts,
-                                )
-                            })
-                            .collect();
-                        result.push((1, Array(rows)));
-                        pack(result)
                     }
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -2149,6 +1925,7 @@ impl Engine {
                         features,
                         read_member: None,
                         upload: None,
+                        watching: Vec::new(),
                     },
                     Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
                     Admitted::Departed(live) => State::Departed(proof, Some(live)),
@@ -2309,6 +2086,7 @@ impl Engine {
             features,
             read_member: None,
             upload: None,
+            watching: Vec::new(),
         };
         Ok(("ok", body))
     }
@@ -2676,48 +2454,28 @@ mod failure_tests {
     }
 
     #[test]
-    fn storage_faults_are_private_before_a_session_and_unavailable_after() {
-        let denied = Error::Policy(spaces_core::Error::Denied);
-        let mut disk_faults = vec![
+    fn a_fault_is_told_as_one_and_everything_else_as_a_refusal() {
+        let mut faults = vec![
             sqlite(ffi::SQLITE_FULL),
             sqlite(ffi::SQLITE_IOERR_WRITE),
-            sqlite(ffi::SQLITE_IOERR_FSYNC),
+            sqlite(ffi::SQLITE_CORRUPT),
             Error::Io(std::io::ErrorKind::StorageFull.into()),
+            Error::Invalid,
+            Error::Random,
         ];
         #[cfg(windows)]
-        disk_faults.push(Error::Io(std::io::Error::from_raw_os_error(1117)));
+        faults.push(Error::Io(std::io::Error::from_raw_os_error(1117)));
         #[cfg(unix)]
-        disk_faults.push(Error::Io(std::io::Error::from_raw_os_error(5)));
-        // Pre-session: an unknown Group (Denied) and a known Group with a full
-        // or failing disk return the same answer to an unauthorized peer.
-        for err in &disk_faults {
-            assert!(err.is_disk_fault(), "{err:?}");
-            assert_eq!(
-                failure(Some(err), false, false),
-                failure(Some(&denied), false, false),
-                "{err:?}"
-            );
-            assert_eq!(failure(Some(err), false, false), ("access_denied", 0));
-            assert_eq!(
-                failure(Some(err), true, false),
-                ("storage_unavailable", 1),
-                "{err:?}"
-            );
-            assert_eq!(
-                failure(Some(err), false, true),
-                ("storage_unavailable", 1),
-                "{err:?}"
-            );
+        faults.push(Error::Io(std::io::Error::from_raw_os_error(5)));
+        for err in &faults {
+            assert_eq!(failure(Some(err)), ("storage_unavailable", 1), "{err:?}");
         }
-        // Other storage faults stay private until a session is established.
-        for err in [sqlite(ffi::SQLITE_CORRUPT), Error::Invalid, Error::Busy] {
-            assert_eq!(failure(Some(&err), false, false), ("access_denied", 0));
+        assert_eq!(failure(Some(&Error::Busy)), ("busy", 1));
+        // Nobody of the Group, or no Group; and a request that isn't one.
+        let denied = Error::Policy(spaces_core::Error::Denied);
+        for refused in [Some(&denied), None] {
+            assert_eq!(failure(refused), ("access_denied", 0));
         }
-        assert_eq!(
-            failure(Some(&sqlite(ffi::SQLITE_CORRUPT)), true, false),
-            ("storage_unavailable", 1)
-        );
-        assert_eq!(failure(Some(&Error::Busy), true, false), ("busy", 1));
     }
 }
 
@@ -2771,7 +2529,10 @@ mod upload_tests {
                 Upload::add(&mut slot, &part(digest, (n * cut) as u64, bytes), room).unwrap();
             }
         }
-        assert_eq!(Upload::signed(&mut slot, &named).unwrap(), signed);
+        assert_eq!(
+            Upload::signed(&mut slot, &named).unwrap(),
+            (signed.clone(), None)
+        );
         assert!(Upload::signed(&mut slot, &named).is_err());
 
         // One byte more than the Group's room is refused and freed.
@@ -2779,7 +2540,7 @@ mod upload_tests {
         Upload::add(&mut slot, &first, small).unwrap();
         let over = part(digest, cut as u64, &signed[..2]);
         let err = Upload::add(&mut slot, &over, small).unwrap_err();
-        assert_eq!(failure(err.downcast_ref(), true, false).0, "limit");
+        assert_eq!(failure(err.downcast_ref()).0, "limit");
         assert!(slot.is_none());
     }
 }

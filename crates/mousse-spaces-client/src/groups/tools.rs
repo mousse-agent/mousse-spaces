@@ -1293,15 +1293,6 @@ mod personal_dispatch {
     }
 }
 
-/// Whether `groups.features` lists `ownerTools`: on the desktop runner with
-/// protocol version 2 only, and only when the session negotiated the owner
-/// stream with verified support. Self-hosted and hosted Groups alike (a
-/// hosted Group's session reaches the owner stream the same way); never
-/// the phone.
-pub(crate) fn advertise(desktop_v2: bool, _hosted: bool, owner_stream: bool) -> bool {
-    desktop_v2 && owner_stream
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1752,14 +1743,5 @@ mod tests {
         let before = rights.clone();
         strip(&mut rights);
         assert_eq!(rights, before);
-    }
-
-    #[test]
-    fn owner_tools_only_on_desktop_v2_with_the_owner_stream() {
-        assert!(advertise(true, false, true));
-        assert!(advertise(true, true, true), "hosted too");
-        assert!(!advertise(false, false, true));
-        assert!(!advertise(false, true, true));
-        assert!(!advertise(true, false, false));
     }
 }

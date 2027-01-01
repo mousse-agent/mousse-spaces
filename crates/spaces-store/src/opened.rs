@@ -13,9 +13,9 @@
 //! Each Group has a lock of its own, so one that takes long holds up nobody
 //! else. Whoever holds it may take the catalog's lock for a moment, never the
 //! other way round, and never waits for a second Group.
-use crate::{files, Connection, Error, Id, Result};
+use crate::{files, upgrade, Connection, Error, Id, Result};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, TryLockError, Weak},
     time::{Duration, Instant},
@@ -39,6 +39,8 @@ struct Files {
     kept: HashMap<Id, Kept>,
     /// An entry lives only while somebody holds or waits for the lock.
     locks: HashMap<Id, Weak<Mutex<()>>>,
+    /// Groups whose file didn't open the last time, or wasn't converted.
+    failed: HashSet<Id>,
 }
 
 impl Files {
@@ -118,9 +120,10 @@ impl Opened {
 }
 
 impl Held<'_> {
-    /// Run `f` on the Group's kept file, or on the one `open` checks and opens.
-    /// A refusal keeps the file: nobody without access can make the server
-    /// check it again. After any other failure it is closed and checked anew.
+    /// Run `f` on the Group's kept file, or on the one `open` checks and opens
+    /// and this brings to the format of this build.
+    /// Any answer keeps the file, a refusal too: nobody can make the server
+    /// check all of it again. After a fault it is closed and checked anew.
     pub(crate) fn with<T>(
         &self,
         spaces: &Path,
@@ -133,7 +136,12 @@ impl Held<'_> {
         let (mut db, file) = match kept {
             Some(kept) => (kept.db, kept.file),
             None => {
-                let db = open()?;
+                let mut db = self.noted("opened", open())?;
+                self.noted(
+                    "brought to this version's format",
+                    upgrade::run(&mut db, &files::space(spaces, self.group)),
+                )?;
+                self.opened.files().failed.remove(&self.group);
                 (
                     db,
                     files::identity(spaces, self.group)?.ok_or(Error::Invalid)?,
@@ -141,9 +149,21 @@ impl Held<'_> {
             }
         };
         let result = f(&mut db);
-        if matches!(result, Ok(_) | Err(Error::Policy(_))) {
+        if result.as_ref().err().is_none_or(Error::is_answer) {
             let used = Instant::now();
             self.opened.keep(self.group, Kept { db, file, used });
+        }
+        result
+    }
+
+    /// Tell whoever runs the server why the Group's file can't be used: once,
+    /// until it can be again. Others hear only that there is a fault.
+    fn noted<T>(&self, step: &str, result: Result<T>) -> Result<T> {
+        if let Some(fault) = result.as_ref().err().filter(|e| !e.is_answer()) {
+            if self.opened.files().failed.insert(self.group) {
+                let group = hex::encode(self.group);
+                eprintln!("Group {group} could not be {step}: {}.", fault.reason());
+            }
         }
         result
     }
@@ -169,6 +189,7 @@ impl Opened {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Service, SoftwareKey};
 
     #[test]
     fn the_file_unused_for_longest_is_closed_first_and_an_idle_one_too() {
@@ -212,5 +233,35 @@ mod tests {
         keep(101, 663);
         assert!(has(0) && has(100) && has(101) && !has(63));
         assert_eq!(opened.files().kept.len(), 3);
+    }
+
+    /// Whoever runs the server reads why a Group's file can't be used: once,
+    /// and again only after it could be used in between. A refusal is no such
+    /// line.
+    #[test]
+    fn a_file_that_fails_is_told_once_until_it_opens_again() {
+        let root = tempfile::tempdir().unwrap();
+        let [owner, stranger] = [3, 4].map(|n| SoftwareKey::from_secret_bytes(&[n; 32]).unwrap());
+        let mut store = Service::open(root.path()).unwrap();
+        let group = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+        let group = group.group;
+        let failed = |store: &Service| store.opened.files().failed.clone();
+        store.opened.close(group);
+        assert!(store.session(group, &stranger).is_err());
+        assert!(failed(&store).is_empty());
+        let file = files::space(&root.path().join("spaces"), group);
+        let away = root.path().join("away");
+        for _ in 0..2 {
+            store.opened.close(group);
+            std::fs::rename(&file, &away).unwrap();
+            for _ in 0..2 {
+                let fault = store.session(group, &owner).err().unwrap();
+                assert!(!fault.is_answer(), "{fault:?}");
+                assert_eq!(failed(&store), HashSet::from([group]));
+            }
+            std::fs::rename(&away, &file).unwrap();
+            assert!(store.session(group, &owner).is_ok());
+            assert!(failed(&store).is_empty());
+        }
     }
 }

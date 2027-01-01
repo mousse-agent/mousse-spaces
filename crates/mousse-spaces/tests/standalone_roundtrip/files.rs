@@ -3,7 +3,10 @@
 //! read back, and what an older client gets.
 use super::*;
 use sha2::{Digest, Sha256};
-use spaces_core::wire::files::{fallback_text, File, CHUNK};
+use spaces_core::wire::{
+    files::{fallback_text, File, CHUNK},
+    messages::{At, LIST},
+};
 
 fn sha(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
@@ -105,9 +108,9 @@ async fn files_upload_resume_send_retry_and_read_over_the_socket() {
 
     // Mina reads the page with the record and the file in two reads.
     let mut reader = e.open(&mina, g.group).await.unwrap();
-    let page = reader.history(g.general, None).await.unwrap();
-    assert_eq!(page.rows.len(), 1);
-    let files = page.rows[0].files.as_ref().unwrap();
+    let page = reader.list(&newest(g.general)).await.unwrap();
+    assert_eq!(page.posts.len(), 1);
+    let files = page.posts[0].said.as_ref().unwrap().files.as_ref().unwrap();
     assert!(files.fallback && files.files[0].name == "plan.pdf");
     let a = reader.file_read(g.general, ack.id, 0, 0).await.unwrap();
     let b = reader
@@ -120,28 +123,13 @@ async fn files_upload_resume_send_retry_and_read_over_the_socket() {
         reader.file_read(g.general, ack.id, 1, 0).await,
         Err(Error::Request)
     ));
-
-    // An older client: no record on its rows (it shows the fallback text),
-    // and file calls answer update_required without reaching the server.
-    let mut old = e.clone();
-    old.declare_features = false;
-    let mut legacy = old.open(&mina, g.group).await.unwrap();
-    assert!(!legacy.supports_files());
-    let page = legacy.history(g.general, None).await.unwrap();
-    assert!(page.rows[0].files.is_none());
-    assert_eq!(page.rows[0].message.text, fallback_text(1));
-    assert_eq!(
-        legacy.file_read(g.general, ack.id, 0, 0).await,
-        Err(Error::UpdateRequired)
-    );
     server.shutdown().await;
 }
 
-/// What a correct client never sends, on the raw request path: file frames
-/// and a send with a file record before `files-v1`, and a record past the
-/// format bound after it.
+/// What a correct client never sends, on the raw request path: a file record
+/// past the format bound.
 #[tokio::test]
-async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record() {
+async fn the_server_refuses_an_oversized_file_record() {
     use spaces_core::wire::{files::RECORD, pack, Value::*};
     let root = tempfile::tempdir().unwrap();
     let mina = key(3);
@@ -150,7 +138,7 @@ async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record(
     drop(store);
     let server = Keys::generate().start(root.path()).await;
     let e = &server.endpoint;
-    // The message bytes are never reached: both checks come first.
+    // The message bytes are never reached: the check comes first.
     let send = |record: Vec<u8>| {
         pack(vec![
             (1, Bytes(vec![0])),
@@ -158,26 +146,6 @@ async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record(
             (4, Array(vec![Bytes(vec![7; 16])])),
         ])
     };
-    let begin = pack(vec![
-        (1, Bytes(g.general.to_vec())),
-        (2, Text("a.png".into())),
-        (3, Text("image/png".into())),
-        (4, Uint(1)),
-        (5, Bytes(vec![0; 32])),
-    ]);
-
-    // Any refusal ends its session, so each case opens its own.
-    let mut old = e.clone();
-    old.declare_features = false;
-    for (kind, body) in [("file.begin", begin.clone()), ("send", send(vec![0; 64]))] {
-        let mut legacy = old.open(&mina, g.group).await.unwrap();
-        assert_eq!(
-            legacy.raw_exchange_for_tests(kind, body).await.err(),
-            Some(Error::Request),
-            "{kind}"
-        );
-    }
-
     let mut client = e.open(&mina, g.group).await.unwrap();
     assert!(client.supports_files());
     assert_eq!(
@@ -187,12 +155,6 @@ async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record(
             .err(),
         Some(Error::Limit)
     );
-    // A connection with files-v1 takes the same file frame.
-    let mut fresh = e.open(&mina, g.group).await.unwrap();
-    assert!(fresh
-        .raw_exchange_for_tests("file.begin", begin)
-        .await
-        .is_ok());
     server.shutdown().await;
 }
 
@@ -216,37 +178,7 @@ async fn only_a_files_session_sends_a_chunk_past_the_old_frame_bound() {
     let over = MESSAGE + 4096;
 
     // A refusal or a close ends its session, so each case opens its own.
-    let mut old = e.clone();
-    old.declare_features = false;
-    for (kind, body) in [
-        ("send", padded(MESSAGE)),
-        ("history", padded(over)),
-        ("send", padded(over)),
-        ("file.part", padded(CHUNK)),
-    ] {
-        let mut legacy = old.open(&mina, g.group).await.unwrap();
-        assert!(!legacy.supports_files());
-        let got = legacy
-            .raw_exchange_for_tests(kind, body.clone())
-            .await
-            .err();
-        if body.len() < MESSAGE + 1024 {
-            assert!(
-                got.is_some() && got != Some(Error::Transport),
-                "{kind}: {got:?}"
-            );
-        } else {
-            assert_eq!(got, Some(Error::Transport), "legacy {kind}");
-        }
-    }
-
-    for kind in [
-        "history",
-        "file.begin",
-        "file.read",
-        "command.part",
-        "react",
-    ] {
+    for kind in [LIST, "file.begin", "file.read", "command.part", "react"] {
         let mut client = e.open(&mina, g.group).await.unwrap();
         assert!(client.supports_files());
         assert_eq!(
@@ -300,7 +232,7 @@ async fn only_a_files_session_sends_a_chunk_past_the_old_frame_bound() {
 }
 
 /// An oversized frame ends only its own connection: a fresh one from the
-/// same device then begins, sends parts, sends with files and reads history.
+/// same device then begins, sends parts, sends with files and reads messages.
 #[tokio::test]
 async fn after_an_oversized_frame_a_fresh_connection_works() {
     use spaces_core::wire::{pack, Value::*, MESSAGE};
@@ -314,7 +246,7 @@ async fn after_an_oversized_frame_a_fresh_connection_works() {
     let mut closed = e.open(&mina, g.group).await.unwrap();
     let over = pack(vec![(1, Bytes(vec![0; MESSAGE + 4096]))]);
     assert_eq!(
-        closed.raw_exchange_for_tests("history", over).await.err(),
+        closed.raw_exchange_for_tests(LIST, over).await.err(),
         Some(Error::Transport)
     );
 
@@ -346,10 +278,11 @@ async fn after_an_oversized_frame_a_fresh_connection_works() {
         .acknowledge()
         .await
         .unwrap();
-    let page = client.history(g.general, None).await.unwrap();
-    assert_eq!(page.rows.len(), 1);
-    assert_eq!(page.rows[0].message.id, ack.id);
-    assert_eq!(page.rows[0].files.as_ref().unwrap().files[0].name, "a.txt");
+    let page = client.list(&newest(g.general)).await.unwrap();
+    assert_eq!(page.posts.len(), 1);
+    assert_eq!(page.posts[0].id(), ack.id);
+    let files = &page.posts[0].said.as_ref().unwrap().files;
+    assert_eq!(files.as_ref().unwrap().files[0].name, "a.txt");
     server.shutdown().await;
 }
 
@@ -357,7 +290,7 @@ async fn after_an_oversized_frame_a_fresh_connection_works() {
 /// client follows the cursor through the shorter pages, and a message whose
 /// file record alone nearly fills a frame comes back on a page of its own.
 #[tokio::test]
-async fn trimmed_history_pages_skip_nothing_and_a_full_record_gets_its_own_page() {
+async fn trimmed_pages_skip_nothing_and_a_full_record_gets_its_own_page() {
     use spaces_core::wire::files::{MAX_NAME, MAX_TYPE};
     let root = tempfile::tempdir().unwrap();
     let mina = key(3);
@@ -420,26 +353,26 @@ async fn trimmed_history_pages_skip_nothing_and_a_full_record_gets_its_own_page(
     }
     let mut seen = Vec::new();
     let mut pages = Vec::new();
-    let mut before = None;
+    let mut ask = newest(g.general);
     loop {
-        let page = client.history(g.general, before).await.unwrap();
+        let page = client.list(&ask).await.unwrap();
         assert_eq!(page.head, 14);
-        assert!(!page.rows.is_empty());
-        pages.push(page.rows.iter().map(|r| r.seq).collect::<Vec<_>>());
-        for row in &page.rows {
-            assert_eq!(row.files.is_some(), big.contains(&row.seq), "{}", row.seq);
-            seen.push(row.seq);
+        assert!(!page.posts.is_empty());
+        pages.push(page.posts.iter().map(|p| p.seq).collect::<Vec<_>>());
+        for post in page.posts.iter().rev() {
+            let files = &post.said.as_ref().unwrap().files;
+            assert_eq!(files.is_some(), big.contains(&post.seq), "{}", post.seq);
+            seen.push(post.seq);
         }
-        let last = page.rows.last().unwrap().seq;
-        if last == 1 {
+        if !page.older {
             break;
         }
-        before = Some(last);
+        ask.at = At::Before(page.from);
     }
     // Every message once, newest first, with no gap.
     assert_eq!(seen, (1..=14).rev().collect::<Vec<_>>());
     // Two full records never share a page: 14 comes back alone, and a page
-    // shorter than twelve rows was followed on.
+    // that holds fewer than were asked for was followed on.
     assert_eq!(pages[0], [14]);
     assert!(pages.len() >= 3, "{pages:?}");
     server.shutdown().await;
