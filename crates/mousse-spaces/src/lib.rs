@@ -504,6 +504,7 @@ impl Server {
                 work: Default::default(),
                 unbounded: true,
                 parts: true,
+                guarded: true,
             }),
             public,
             pin,
@@ -543,6 +544,16 @@ impl Server {
         Arc::get_mut(&mut self.engine)
             .expect("before serving")
             .parts = false;
+        self
+    }
+    /// Act as a server from before `guarded-send-v1`: never echo it, so no
+    /// bot sends a revision to commit at. Integration tests only, like
+    /// [`Self::without_unbounded_echo`].
+    #[cfg(feature = "test-legacy-server")]
+    pub fn without_guarded_echo(mut self) -> Self {
+        Arc::get_mut(&mut self.engine)
+            .expect("before serving")
+            .guarded = false;
         self
     }
     /// Tighten or relax the slow-subscriber bounds.
@@ -1781,6 +1792,7 @@ mod tests {
             work: Default::default(),
             unbounded: false,
             parts: true,
+            guarded: true,
         };
         let mut state = State::New;
         let client_id = [9u8; 32];
@@ -1977,6 +1989,7 @@ mod tests {
             work: Default::default(),
             unbounded: false,
             parts: true,
+            guarded: true,
         };
         const KINDS: [&str; 9] = [
             "file.part",
@@ -2064,6 +2077,7 @@ mod tests {
             work: Default::default(),
             unbounded: false,
             parts: true,
+            guarded: true,
         };
         let hello = |names: Vec<Value>| {
             let mut state = State::New;
@@ -2156,6 +2170,7 @@ mod tests {
             work: Default::default(),
             unbounded: false,
             parts: true,
+            guarded: true,
         };
         let ask = |state: &mut State, n: u8, kind: &str, body: Vec<u8>| {
             engine.respond(

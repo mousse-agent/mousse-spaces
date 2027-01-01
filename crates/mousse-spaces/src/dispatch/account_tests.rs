@@ -58,6 +58,7 @@ impl Harness {
             work: Default::default(),
             unbounded: false,
             parts: true,
+            guarded: true,
         };
         Self {
             _dir: dir,
