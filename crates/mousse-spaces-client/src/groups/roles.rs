@@ -487,6 +487,11 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     if super::reactions::offered(&client) {
         methods.extend(super::reactions::METHODS);
     }
+    // A reply may name its revision only where this Group's server echoed
+    // `guarded-send-v1`; the send checks it again on its own connection.
+    if client.supports_guarded() {
+        methods.push("groups.bots.reply.guarded");
+    }
     let mut personal = false;
     if client.supports_roles() {
         methods.extend(["groups.roles.list", "groups.rights.read"]);

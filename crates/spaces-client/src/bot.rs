@@ -411,19 +411,23 @@ impl BotClient<'_> {
         draft: &Draft,
         reply_to: Option<Id>,
     ) -> Result<InFlight<'_>> {
-        self.transmit_authorized(draft, reply_to, None).await
+        self.transmit_authorized(draft, reply_to, None, None).await
     }
 
     /// Send a reply naming the mention it answers, with the bot owner's
     /// answer authorization (`spaces_core::wire::answer`, PENDING REVIEW),
-    /// which a personal bot's reply needs: send field 4.
+    /// which a personal bot's reply needs: send field 4. With `expected`
+    /// (send field 9) it commits only while the Group is at that revision,
+    /// else `Stale`; `Unsupported`, with nothing sent, where the server did
+    /// not echo `guarded-send-v1`.
     pub async fn transmit_authorized(
         &mut self,
         draft: &Draft,
         reply_to: Option<Id>,
         authorization: Option<&[u8]>,
+        expected: Option<u64>,
     ) -> Result<InFlight<'_>> {
-        let body = self.reply_body(draft, reply_to, authorization)?;
+        let body = self.reply_body(draft, reply_to, authorization, expected)?;
         let request = random()?;
         self.transport.write("send", request, body).await?;
         Ok(InFlight {
@@ -443,8 +447,10 @@ impl BotClient<'_> {
         draft: &Draft,
         reply_to: Option<Id>,
         authorization: Option<&[u8]>,
+        expected: Option<u64>,
     ) -> Result<()> {
-        self.reply_body(draft, reply_to, authorization).map(|_| ())
+        self.reply_body(draft, reply_to, authorization, expected)
+            .map(|_| ())
     }
 
     /// The `send` body of a reply, after every local check.
@@ -453,16 +459,25 @@ impl BotClient<'_> {
         draft: &Draft,
         reply_to: Option<Id>,
         authorization: Option<&[u8]>,
+        expected: Option<u64>,
     ) -> Result<Vec<u8>> {
         self.check(draft)?;
         crate::check_unbounded(&self.transport, draft)?;
         if authorization.is_some_and(|a| a.len() > spaces_core::wire::answer::MAX) {
             return Err(Error::Invalid);
         }
+        // Never sent where it would not be enforced: the reply is not sent.
+        if expected.is_some() && !self.transport.server_guarded {
+            return Err(Error::Unsupported);
+        }
+        if expected.is_some_and(|rev| rev > spaces_core::wire::MAX) {
+            return Err(Error::Invalid);
+        }
         let body = match (reply_to, authorization) {
-            (None, None) => draft.send_body(),
-            // An authorization always names the mention it answers.
-            (None, Some(_)) => return Err(Error::Invalid),
+            (None, None) if expected.is_none() => draft.send_body(),
+            // An authorization, or a revision, always comes with the mention
+            // the reply answers.
+            (None, _) => return Err(Error::Invalid),
             (Some(id), authorization) => {
                 // A server without roles would refuse the extra field.
                 if !self.transport.server_roles {
@@ -479,6 +494,9 @@ impl BotClient<'_> {
                 }
                 if let Some(Bytes(raw)) = f.optional(5) {
                     fields.push((5, bytes(&raw)));
+                }
+                if let Some(rev) = expected {
+                    fields.push((9, Uint(rev)));
                 }
                 pack(fields)
             }
