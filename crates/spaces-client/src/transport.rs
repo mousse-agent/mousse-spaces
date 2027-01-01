@@ -120,6 +120,9 @@ pub(crate) struct Transport {
     /// The server echoed `long-names-v1`: it sends and takes names past the
     /// old limits on this connection.
     pub(crate) server_long_names: bool,
+    /// The server echoed `guarded-send-v1`: a bot's `send` may name the
+    /// Group revision it commits at only.
+    pub(crate) server_guarded: bool,
     /// The server echoed `role-pages`: `role.list` reads in pages.
     pub(crate) server_role_pages: bool,
     /// The server echoed `sealed-unbounded-v1` (S1): it takes device
@@ -631,6 +634,7 @@ impl Transport {
             server_changes: false,
             server_account: false,
             named: false,
+            server_guarded: false,
             features_asked: false,
         }
     }
@@ -738,6 +742,7 @@ impl Transport {
         t.server_unbounded = has_feature(spaces_core::wire::FEATURE_UNBOUNDED);
         t.server_long_names = has_feature(spaces_core::wire::FEATURE_LONG_NAMES);
         t.server_role_pages = has_feature(spaces_core::wire::FEATURE_ROLE_PAGES);
+        t.server_guarded = has_feature(spaces_core::wire::FEATURE_GUARDED_SEND);
         t.server_sealed = has_feature(spaces_core::wire::private::SEALED_UNBOUNDED);
         t.server_private_pages = has_feature(spaces_core::wire::FEATURE_PRIVATE_PAGES);
         // A longer name only to a server that takes it: any other would

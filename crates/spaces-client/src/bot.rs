@@ -372,7 +372,9 @@ impl BotClient<'_> {
 
     /// Send a reply to the question `to` names. If the acknowledgement is
     /// lost, reconnect with `open_bot` and call `reply_status` before sending
-    /// the same draft again.
+    /// the same draft again. Where `to` names a revision, `Stale` when the
+    /// Group is at another, and `Unsupported`, with nothing sent, where the
+    /// server did not echo `guarded-send-v1`.
     pub async fn transmit(&mut self, draft: &Draft, to: &Reply) -> Result<InFlight<'_>> {
         let body = self.reply_body(draft, to)?;
         let request = random()?;
@@ -393,6 +395,10 @@ impl BotClient<'_> {
 
     fn reply_body(&self, draft: &Draft, to: &Reply) -> Result<Vec<u8>> {
         self.own(draft)?;
+        // Never sent where it would not be enforced.
+        if to.expected.is_some() && !self.transport.server_guarded {
+            return Err(Error::Unsupported);
+        }
         let mut fields = draft.send_fields();
         fields.extend(to.fields());
         let body = pack(fields);

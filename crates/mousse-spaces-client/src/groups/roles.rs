@@ -541,6 +541,11 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     let policy_verified = term.is_some() && genesis.and_then(|g| g.owner_term) == term;
     let mut methods = vec!["groups.features", "groups.audience"];
     methods.extend(super::messages::METHODS);
+    // A reply may name its revision only where this Group's server echoed
+    // `guarded-send-v1`; the send checks it again on its own connection.
+    if client.supports_guarded() {
+        methods.push("groups.bots.reply.guarded");
+    }
     let mut personal = false;
     if let Some(d) = d.as_ref().filter(|_| client.supports_roles()) {
         methods.extend(["groups.roles.list", "groups.rights.read"]);

@@ -7995,7 +7995,21 @@ async fn a_personal_bot_asked_by_another_bot_needs_both_people_in_its_grant() {
     let on = json!({"groupId":mh,"botId":notes,"channelId":general,"replyTo":to,"version":"0"});
     let checked = ask(&mut m, "groups.bots.check", &on);
     assert_eq!(checked["result"], json!({"current":true}), "{checked}");
-    let answered = answer(&mut m, "answer-1", to.as_str());
+    // Guarded, the owner's authorization and the revision go together: at
+    // any other revision nothing commits, at the Group's it is answered.
+    let now = ask(&mut m, "groups.info", &at)["result"]["revision"].clone();
+    let earlier = (now.as_str().unwrap().parse::<u64>().unwrap() - 1).to_string();
+    let guarded = |m: &mut Pipe, rev: &Value| {
+        ask(
+            m,
+            "groups.bots.reply",
+            &json!({"groupId":mh,"botId":notes,"opId":"answer-1","channelId":general,
+                "text":"Answer","replyTo":to,"version":"0","expectedRevision":rev}),
+        )
+    };
+    let stale = guarded(&mut m, &json!(earlier));
+    assert_eq!(stale["error"], "stale_revision", "{stale}");
+    let answered = guarded(&mut m, &now);
     assert!(answered["result"]["sequence"].is_string(), "{answered}");
 
     // Only Kim, the calling bot's owner: Lee, the root's author, may not.
@@ -10528,4 +10542,262 @@ async fn a_picture_reaches_everybody_connected_and_stays_out_of_the_clients_file
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+/// A reply checked at one revision (`expectedRevision`) is refused once the
+/// Group has moved on, and nothing is kept: the same opId goes once its
+/// readers are checked again, and a repeat then answers from its receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_reply_commits_only_at_the_revision_it_names() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
+    let general = hex::encode(ids[0]);
+    let asked = mention(&mut p, &handle, &general, &bot, "ask-1");
+    // This Group's server guards replies, and says so for this Group.
+    assert!(offers_guarded(&mut p, &handle));
+    let checked = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    // A bot joins the Group meanwhile: it reads #general.
+    let register = json!({"groupId":handle,"opId":"bot-2","expectedRevision":checked,
+        "name":"Other"});
+    assert!(p.call("groups.bots.register", &register)["result"].is_object());
+    let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    assert_ne!(now, checked);
+
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
+        "text":"On it","replyTo":asked,"version":"0","expectedRevision":checked});
+    assert_eq!(
+        p.call("groups.bots.reply", &reply)["error"],
+        "stale_revision"
+    );
+    let status = json!({"groupId":handle,"botId":bot,"opId":"reply-1"});
+    assert_eq!(
+        p.call("groups.bots.reply.status", &status)["error"],
+        "unknown_operation"
+    );
+    let mut again = reply.clone();
+    again["expectedRevision"] = now;
+    let sent = p.call("groups.bots.reply", &again)["result"].clone();
+    assert_eq!(sent["messageId"].as_str().unwrap().len(), 32, "{sent}");
+    assert_eq!(p.call("groups.bots.reply", &reply)["result"], sent);
+    // A long answer goes as several replies to one mention, each guarded.
+    let mut next = again.clone();
+    next["opId"] = json!("reply-4");
+    next["first"] = sent["messageId"].clone();
+    next["text"] = json!("And the rest");
+    let piece = p.call("groups.bots.reply", &next);
+    assert!(piece["result"]["sequence"].is_string(), "{piece}");
+
+    // Only a plain decimal.
+    for bad in [json!("01"), json!("-1"), json!(""), json!(7)] {
+        let mut odd = reply.clone();
+        odd["opId"] = json!("reply-2");
+        odd["expectedRevision"] = bad;
+        assert_eq!(
+            p.call("groups.bots.reply", &odd)["error"],
+            "invalid_request"
+        );
+    }
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A reply kept in flight, as after a lost acknowledgement, is retried under
+/// its opId at a revision that is no longer the Group's: refused, with its
+/// row kept, then sent once at the new revision as the same message. A reply
+/// whose earlier try landed meanwhile is answered from its status, whatever
+/// revision the retry names, and never posted twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_retry_of_a_reply_in_flight_is_posted_once() {
+    use sha2::{Digest, Sha256};
+    use spaces_core::wire::{bytes, pack, text, Value::Array};
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
+    let general = hex::encode(ids[0]);
+    let asked = mention(&mut p, &handle, &general, &bot, "ask-1");
+    let asked_id: [u8; 16] = hex::decode(asked.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let checked = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    close(p);
+    let scope = handle.as_str().unwrap();
+    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let secret: Vec<u8> = database(dir)
+        .query_row("SELECT secret FROM bot_keys WHERE bot=?", [bot_id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let bot_key =
+        mousse_net_core::identity::SoftwareKey::from_secret_bytes(&secret.try_into().unwrap())
+            .unwrap();
+    let mut runner = e.open_bot(&bot_key, group).await.unwrap();
+    let in_flight = runner.prepare_reply(ids[0], REPLY, vec![], None).unwrap();
+    let landed = runner.prepare_reply(ids[0], REPLY, vec![], None).unwrap();
+    let asks = [(1, text(REPLY)), (2, Array(vec![])), (3, bytes(&asked_id))];
+    let digest: [u8; 32] = Sha256::digest(pack(asks.into())).into();
+    // Both were kept before they were sent, as `groups.bots.reply` keeps them.
+    let db = database(dir);
+    for (op, draft) in [("reply-1", &in_flight), ("reply-2", &landed)] {
+        db.execute(
+            "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
+             VALUES(?,?,?,?,?,?,?)",
+            rusqlite::params![
+                scope,
+                bot_id,
+                op,
+                ids[0],
+                digest,
+                draft.id(),
+                draft.outline().encode()
+            ],
+        )
+        .unwrap();
+    }
+    drop(db);
+    // The earlier try of reply-2 commits after its acknowledgement was lost.
+    runner
+        .transmit(&landed, &answering(asked_id))
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    drop(runner);
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    // The Group moves on: another bot joins and reads #general.
+    let register = json!({"groupId":handle,"opId":"bot-2","expectedRevision":checked,
+        "name":"Other"});
+    assert!(p.call("groups.bots.register", &register)["result"].is_object());
+    let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    let reply = |op: &str, rev: &Value| {
+        json!({"groupId":handle,"botId":bot,"opId":op,"channelId":general,
+            "text":REPLY,"replyTo":asked,"version":"0","expectedRevision":rev})
+    };
+    let refused = p.call("groups.bots.reply", &reply("reply-1", &checked));
+    assert_eq!(refused["error"], "stale_revision", "{refused}");
+    // The client holds its database exclusively: read it once it is closed.
+    close(p);
+    let kept = "SELECT count(*) FROM bot_replies WHERE op_id='reply-1' AND seq IS NULL";
+    assert_eq!(count(dir, kept), 1);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let sent = p.call("groups.bots.reply", &reply("reply-1", &now))["result"].clone();
+    assert_eq!(
+        sent["messageId"],
+        json!(hex::encode(in_flight.id())),
+        "{sent}"
+    );
+    let answered = p.call("groups.bots.reply", &reply("reply-2", &checked))["result"].clone();
+    assert_eq!(
+        answered["messageId"],
+        json!(hex::encode(landed.id())),
+        "{answered}"
+    );
+    let page = p.call(
+        "groups.open",
+        &json!({"groupId":handle,"channelId":general}),
+    )["result"]
+        .clone();
+    let posted = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["text"] == REPLY)
+        .count();
+    assert_eq!(posted, 2, "{page}");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A server from before `guarded-send-v1` gets no guarded reply: it is
+/// `unsupported` before anything is sent or kept, and the same opId still
+/// goes unguarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_server_gets_no_guarded_reply() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let server = Loopback::new();
+    let (e, stop, task) = server
+        .serve_older(
+            "127.0.0.1:0".parse().unwrap(),
+            store,
+            mousse_spaces::Server::without_guarded_echo,
+        )
+        .await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    assert!(!offers_guarded(&mut p, &handle));
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+        "name":"Helper"});
+    let bot = p.call("groups.bots.register", &register)["result"]["botId"].clone();
+    let feed = json!({"groupId":handle,"botId":bot});
+    assert!(p.call("groups.bots.mentions", &feed)["result"].is_object());
+    answer_everyone(&mut p, &handle, &bot);
+    let general = hex::encode(g.general);
+    let asked = mention(&mut p, &handle, &general, &bot, "ask-1");
+    let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    let guarded = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
+        "text":"On it","replyTo":asked,"version":"0","expectedRevision":now});
+    assert_eq!(
+        p.call("groups.bots.reply", &guarded)["error"],
+        "unsupported"
+    );
+    // The client holds its database exclusively: read it once it is closed.
+    close(p);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), 0);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let mut plain = guarded.clone();
+    plain.as_object_mut().unwrap().remove("expectedRevision");
+    assert!(p.call("groups.bots.reply", &plain)["result"].is_object());
+
+    // The same server comes back guarding replies: the next connection says
+    // so, and a guarded reply goes.
+    let addr = e.address.loopback().unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let store = Service::open(root.path()).unwrap();
+    let (_, stop, task) = server.serve(addr, store, key(2).public_key()).await;
+    assert!(offers_guarded(&mut p, &handle));
+    let now = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    let mut again = guarded.clone();
+    again["opId"] = json!("reply-2");
+    again["expectedRevision"] = now;
+    let sent = p.call("groups.bots.reply", &again);
+    assert!(sent["result"]["sequence"].is_string(), "{sent}");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Whether `groups.features` offers guarded replies for this Group.
+fn offers_guarded(p: &mut Pipe, handle: &Value) -> bool {
+    let features = p.call("groups.features", &json!({"groupId":handle}));
+    let methods = features["result"]["methods"].as_array().cloned();
+    methods
+        .unwrap_or_else(|| panic!("{features}"))
+        .contains(&json!("groups.bots.reply.guarded"))
 }

@@ -1516,6 +1516,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         self.transport.server_roles
     }
 
+    /// Whether this Group's server echoed `guarded-send-v1`: a bot's reply
+    /// may name the revision it commits at.
+    pub fn supports_guarded(&self) -> bool {
+        self.transport.server_guarded
+    }
+
     /// Every role of the Group, at a revision no older than this session's.
     pub async fn roles(&mut self) -> Result<wire::roles::RoleList> {
         if !self.transport.server_roles {

@@ -52,6 +52,7 @@ fn fixture(unbounded: bool, bots: u8) -> Fixture {
         work: Default::default(),
         unbounded,
         parts: true,
+        guarded: true,
     };
     Fixture {
         _dir: dir,

@@ -1278,6 +1278,7 @@ mod tests {
             work: Default::default(),
             unbounded: false,
             parts: true,
+            guarded: true,
         })
     }
 

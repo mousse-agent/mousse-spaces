@@ -1558,6 +1558,14 @@ impl Session<'_> {
             let parent = context.as_ref().and_then(|c| c.parent);
             let question = match (&actor, reply) {
                 (Principal::Bot(_), Some((reply, rights))) => {
+                    // Who reads the channel now is whom the bot checked, or
+                    // nothing is kept: every change of a channel's readers
+                    // takes a new revision in the transaction that makes it.
+                    if let Some(checked) = reply.expected {
+                        if crate::view::revision(db)? != checked {
+                            return Err(Stale.into());
+                        }
+                    }
                     let on = (self.group, m.channel, Step::Reply);
                     let question = Question::open(db, &actor, on, reply, rights, now)?;
                     if parent != question.parent {

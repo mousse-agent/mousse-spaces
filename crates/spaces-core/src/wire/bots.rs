@@ -6,7 +6,10 @@
 //! bots these are the words of the person's message it began with, its root:
 //! what a bot wrote never changes.
 use super::messages::Current;
-use super::{bytes, count, ensure, flag, optional_bytes, optional_id, pack, Fields, Result, Value};
+use super::{
+    bytes, count, ensure, flag, optional_bytes, optional_count, optional_id, pack, Fields, Result,
+    Value,
+};
 use crate::Id;
 use Value::*;
 
@@ -193,16 +196,21 @@ pub struct Reply {
     pub first: Option<Id>,
     /// The owner's word that a personal bot may answer this (`wire::answer`).
     pub authorization: Option<Vec<u8>>,
+    /// The Group revision its readers were checked at: it is taken only there
+    /// ([`super::FEATURE_GUARDED_SEND`]). Never in a [`CHECK`].
+    pub expected: Option<u64>,
 }
 
 impl Reply {
-    /// Fields 3 the question, 4 the authorization, 6 the version and 7 the
-    /// first message, in a `send` beside the message as well as in a [`CHECK`].
+    /// Fields 3 the question, 4 the authorization, 6 the version, 7 the first
+    /// message and 9 the revision, in a `send` beside the message as well as
+    /// in a [`CHECK`].
     pub fn fields(&self) -> Vec<(u64, Value)> {
         let mut fields = vec![(3, bytes(&self.question))];
         fields.extend(self.authorization.as_ref().map(|raw| (4, bytes(raw))));
         fields.extend(self.version.map(|id| (6, bytes(&id))));
         fields.extend(self.first.map(|id| (7, bytes(&id))));
+        fields.extend(self.expected.map(|revision| (9, Uint(revision))));
         fields
     }
     pub fn read(f: &mut Fields) -> Result<Self> {
@@ -211,6 +219,7 @@ impl Reply {
             version: optional_id(f, 6)?,
             first: optional_id(f, 7)?,
             authorization: optional_bytes(f, 4)?,
+            expected: optional_count(f, 9)?,
         };
         let authorization = reply.authorization.as_ref();
         ensure(authorization.is_none_or(|raw| raw.len() <= super::answer::MAX))?;
@@ -228,5 +237,31 @@ pub fn decode_check(body: &[u8]) -> Result<(Id, Reply)> {
     let mut f = Fields::decode(body)?;
     let check = (f.fixed(1)?, Reply::read(&mut f)?);
     f.finish()?;
+    ensure(check.1.expected.is_none())?;
     Ok(check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_reply_names_the_revision_it_is_taken_at() {
+        let on = Reply {
+            question: [1; 16],
+            expected: Some(7),
+            ..Reply::default()
+        };
+        let mut f = Fields::decode(&pack(on.fields())).unwrap();
+        assert_eq!(Reply::read(&mut f).unwrap(), on);
+        assert!(decode_check(&check([2; 16], &on)).is_err());
+        let acts = Reply {
+            expected: None,
+            ..on
+        };
+        assert_eq!(
+            decode_check(&check([2; 16], &acts)).unwrap(),
+            ([2; 16], acts)
+        );
+    }
 }
