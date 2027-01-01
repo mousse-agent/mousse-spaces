@@ -235,7 +235,7 @@ fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
 /// A bot's `send`: the signed message, its annotation and, as field 3, the
 /// mention it answers.
 /// The signed message, its annotation, the mention it answers, the owner's
-/// authorization, the mentions extension and, as field 8
+/// authorization, the mentions extension and, as field 9
 /// (`guarded-send-v1`), the Group revision it may commit at only.
 type BotSend = (
     Vec<u8>,
@@ -276,7 +276,7 @@ fn bot_send_body(body: &[u8], unbounded: bool) -> Result<BotSend> {
         Some(_) => return Err(wire::Invalid.into()),
     };
     let extension = extension(&mut f, unbounded)?;
-    let expected = match f.optional(8) {
+    let expected = match f.optional(9) {
         None => None,
         Some(Uint(n)) if n <= wire::MAX => Some(n),
         Some(_) => return Err(wire::Invalid.into()),

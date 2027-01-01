@@ -417,7 +417,7 @@ impl BotClient<'_> {
     /// Send a reply naming the mention it answers, with the bot owner's
     /// answer authorization (`spaces_core::wire::answer`, PENDING REVIEW),
     /// which a personal bot's reply needs: send field 4. With `expected`
-    /// (send field 8) it commits only while the Group is at that revision,
+    /// (send field 9) it commits only while the Group is at that revision,
     /// else `Stale`; `Unsupported`, with nothing sent, where the server did
     /// not echo `guarded-send-v1`.
     pub async fn transmit_authorized(
@@ -496,7 +496,7 @@ impl BotClient<'_> {
                     fields.push((5, bytes(&raw)));
                 }
                 if let Some(rev) = expected {
-                    fields.push((8, Uint(rev)));
+                    fields.push((9, Uint(rev)));
                 }
                 pack(fields)
             }
