@@ -136,7 +136,7 @@ pub const FEATURE_LONG_NAMES: &str = "long-names-v1";
 /// then may a bot's `mentions` request carry field 3 = 1, which asks for
 /// those rows too, each with its root as row field 9.
 pub const FEATURE_BOT_ASKS: &str = "bot-asks-v1";
-/// Echoed in `challenge` field 2 by servers that take a bot's `send` field 8
+/// Echoed in `challenge` field 2 by servers that take a bot's `send` field 9
 /// (never declared by clients): the Group revision the reply may commit at.
 /// It commits only while the Group is at exactly that revision, checked in
 /// the transaction that stores it, else `stale_revision` and nothing is kept.
