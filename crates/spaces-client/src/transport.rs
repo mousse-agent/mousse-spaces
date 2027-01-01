@@ -130,6 +130,9 @@ pub(crate) struct Transport {
     /// The server serves bots' mentions of other bots on request
     /// (`bot-asks-v1`).
     pub(crate) server_bot_asks: bool,
+    /// The server echoed `guarded-send-v1`: a bot's `send` may name the
+    /// Group revision it commits at only.
+    pub(crate) server_guarded: bool,
     /// The server echoed `role-pages`: `role.list` reads in pages.
     pub(crate) server_role_pages: bool,
     /// The server echoed `sealed-unbounded-v1` (S1): it takes device
@@ -645,6 +648,7 @@ impl Transport {
             server_account: false,
             named: false,
             server_bot_asks: false,
+            server_guarded: false,
             features_asked: false,
         }
     }
@@ -747,6 +751,7 @@ impl Transport {
             return Err(Error::Unsupported);
         }
         t.server_bot_asks = has_feature(spaces_core::wire::FEATURE_BOT_ASKS);
+        t.server_guarded = has_feature(spaces_core::wire::FEATURE_GUARDED_SEND);
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;
