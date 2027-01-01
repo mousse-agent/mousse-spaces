@@ -179,7 +179,9 @@ impl BotSession<'_> {
             .send_authorized(signed, Some(meta), reply_to, authorization, now)
     }
 
-    /// [`Self::send_full`] with the mentions extension (`wire::mentions`).
+    /// [`Self::send_full`] with the mentions extension (`wire::mentions`),
+    /// committed only while the Group is at the `expected` revision, if one
+    /// is named (`guarded-send-v1`), else `stale_revision`.
     #[allow(clippy::too_many_arguments)]
     pub fn send_extended(
         &self,
@@ -189,12 +191,14 @@ impl BotSession<'_> {
         reply_to: Option<Id>,
         answers: Option<&mut dyn crate::Answers>,
         authorization: Option<&[u8]>,
+        expected: Option<u64>,
         now: u64,
     ) -> Result<crate::Ack> {
         let extra = crate::exchange::Extra {
             extension,
             files: None,
             body: None,
+            expected,
         };
         self.0.send_records(
             signed,

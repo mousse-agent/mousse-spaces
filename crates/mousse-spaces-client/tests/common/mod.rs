@@ -104,6 +104,18 @@ impl Loopback {
         self.run(server.without_parts_echo())
     }
 
+    /// [`Self::serve`] as a server from before `guarded-send-v1`.
+    #[allow(dead_code)]
+    pub async fn serve_without_guarded(
+        &self,
+        addr: SocketAddr,
+        store: Service,
+        creator: PublicKey,
+    ) -> Running {
+        let server = self.bind(addr, store, Some(creator)).await;
+        self.run(server.without_guarded_echo())
+    }
+
     /// Serve at `addr` with a known creator.
     pub async fn serve(&self, addr: SocketAddr, store: Service, creator: PublicKey) -> Running {
         self.run(self.bind(addr, store, Some(creator)).await)
