@@ -332,13 +332,12 @@ fn a_bot_reply_with_forty_mentions_keeps_its_bot_id() {
         .unwrap();
     let bot = g.store.bot(&proof(g.group, &k)).unwrap();
     let ack = bot
-        .send_extended(&raw, &meta, Some(&ext), Some([1; 16]), None, None, 1)
+        .send_extended(&raw, &meta, Some(&ext), Some([1; 16]), None, None, None, 1)
         .unwrap();
-    assert_eq!(
-        bot.send_extended(&raw, &meta, Some(&ext), Some([1; 16]), None, None, 1)
-            .unwrap(),
-        ack
-    );
+    let again = bot
+        .send_extended(&raw, &meta, Some(&ext), Some([1; 16]), None, None, None, 1)
+        .unwrap();
+    assert_eq!(again, ack);
     // Only Jo's mention invoked a bot.
     let mut expected = vec![0; 41];
     expected[40] = 1;
