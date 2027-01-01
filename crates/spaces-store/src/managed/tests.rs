@@ -835,8 +835,15 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
     )
     .unwrap();
     drop(db);
+    let revision = || -> i64 {
+        Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT revision FROM space", [], |r| r.get(0))
+            .unwrap()
+    };
 
     // Revoking pending applicant ep2 cancels its request AND blocks subsequent Decide approval.
+    let before = revision();
     let out = store
         .revoke_endpoint(req.space_id, [0xe2; 32], 3_000)
         .unwrap();
@@ -844,6 +851,8 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
     assert_eq!(out.canceled_requests, 1);
     assert_eq!(out.unmapped_legacy_devices, 1);
     assert!(!out.purged);
+    // No device went, so nobody reads anything else: the revision stays.
+    assert_eq!(revision(), before);
     // Lost-ACK retry is idempotent.
     let retry = store
         .revoke_endpoint(req.space_id, [0xe2; 32], 3_001)
@@ -867,11 +876,15 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
 
     // Revoking owner's only device ep1 succeeds (hosted last-device rule), disables runner bot,
     // and keeps owner's member row active so a new linked endpoint recovers ownership!
+    let before = revision();
     let out_owner = store
         .revoke_endpoint(req.space_id, [0xe1; 32], 4_000)
         .unwrap();
     assert_eq!(out_owner.revoked_devices, 1);
     assert_eq!(out_owner.disabled_bots, 1);
+    // The bot no longer reads its channels: a new revision, so a send
+    // checked against the old readers is refused.
+    assert_eq!(revision(), before + 1);
     assert_eq!(out_owner.unmapped_legacy_devices, 1);
     assert!(matches!(
         store.open_or_bind(make_grant(&owner, [0x70; 32], [0xe1; 32]), 4_001),
